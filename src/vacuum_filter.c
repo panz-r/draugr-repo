@@ -234,9 +234,16 @@ vacuum_filter_t *vacuum_filter_create(size_t capacity, uint8_t bucket_size,
     /* Compute entries per set: max entries that fit in 64 bytes (512 bits) */
     size_t entries_per_set = 512 / fp_bits;
 
-    /* Compute AR sizes, then cap to largest power of 2 <= num_buckets.
-     * Round num_buckets up to a multiple of the largest AR so that all
-     * chunks are full and XOR-based alternate indexing stays in bounds. */
+    /* Phase 1: overflow guard — shrink num_buckets until num_entries and
+     * num_buckets both fit uint32_t.  This runs BEFORE AR computation so
+     * that AR sizes are derived from a safe num_buckets and can never be
+     * invalidated by a later shrinking step. */
+    while (num_buckets > UINT32_MAX ||
+           num_buckets * bucket_size > UINT32_MAX)
+        num_buckets /= 2;
+    if (num_buckets < 1) return NULL;
+
+    /* Phase 2: compute AR sizes against the safe num_buckets. */
     size_t ar[VACUUM_NUM_AR];
     compute_ar_sizes(ar, capacity, bucket_size);
 
@@ -255,15 +262,15 @@ vacuum_filter_t *vacuum_filter_create(size_t capacity, uint8_t bucket_size,
     size_t largest_ar = 0;
     for (int i = 0; i < VACUUM_NUM_AR; i++)
         if (ar[i] > largest_ar) largest_ar = ar[i];
-    num_buckets = ((num_buckets + largest_ar - 1) / largest_ar) * largest_ar;
 
-    /* Cap num_buckets so derived values fit their struct fields:
-     *   num_buckets  fits uint32_t
-     *   num_entries  = num_buckets * bucket_size fits uint32_t
-     * Halving preserves the power-of-two alignment with largest_ar. */
-    while (num_buckets > UINT32_MAX ||
-           num_buckets * bucket_size > UINT32_MAX)
-        num_buckets /= 2;
+    /* Phase 3: round num_buckets up to a multiple of largest_ar so all
+     * chunks are full and XOR-based alternate indexing stays in bounds.
+     * If rounding up overflows uint32_t, round down instead. */
+    size_t rounded = ((num_buckets + largest_ar - 1) / largest_ar) * largest_ar;
+    if (rounded <= UINT32_MAX && rounded * bucket_size <= UINT32_MAX)
+        num_buckets = rounded;
+    else
+        num_buckets = (num_buckets / largest_ar) * largest_ar;
 
     if (num_buckets < 1) return NULL;
 
