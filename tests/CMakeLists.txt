@@ -202,6 +202,10 @@ add_executable(test_infinifilter test_infinifilter.c)
 target_link_libraries(test_infinifilter draugr m)
 add_test(NAME infinifilter_tests COMMAND test_infinifilter)
 
+add_executable(test_memento_filter test_memento_filter.c)
+target_link_libraries(test_memento_filter draugr m)
+add_test(NAME memento_filter_tests COMMAND test_memento_filter)
+
 add_executable(test_fingerprint_oracle test_fingerprint_oracle.c)
 target_link_libraries(test_fingerprint_oracle draugr m)
 add_test(NAME fingerprint_oracle_tests COMMAND test_fingerprint_oracle)
