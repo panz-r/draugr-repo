@@ -198,6 +198,10 @@ add_executable(test_collision test_collision.c)
 target_link_libraries(test_collision draugr m)
 add_test(NAME cqf_collision COMMAND test_collision)
 
+add_executable(test_infinifilter test_infinifilter.c)
+target_link_libraries(test_infinifilter draugr m)
+add_test(NAME infinifilter_tests COMMAND test_infinifilter)
+
 add_executable(test_fingerprint_oracle test_fingerprint_oracle.c)
 target_link_libraries(test_fingerprint_oracle draugr m)
 add_test(NAME fingerprint_oracle_tests COMMAND test_fingerprint_oracle)
