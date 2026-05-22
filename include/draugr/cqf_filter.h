@@ -131,6 +131,17 @@ static inline double cqf_filter_bits_per_item(const cqf_filter_t *cf) {
 }
 double cqf_filter_estimated_fpr(const cqf_filter_t *cf);
 
+/* ============================================================================
+ * Hash helpers (exposed for testing)
+ *
+ * These decompose a hash the same way as the internal insert/lookup/delete:
+ *   quotient = hash >> remainder_bits  (mask with num_slots-1 for the slot)
+ *   remainder = hash & ((1 << remainder_bits) - 1)
+ * ============================================================================ */
+
+uint64_t cqf_quotient(uint64_t hash, uint8_t remainder_bits);
+uint64_t cqf_remainder(uint64_t hash, uint8_t remainder_bits);
+
 #ifdef __cplusplus
 }
 #endif

@@ -42,7 +42,8 @@ static inline uint64_t select64(uint64_t word, uint64_t k)
     uint64_t lo = 0, hi = 63;
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2;
-        uint64_t low_bits = word & ((1ULL << (mid + 1)) - 1);
+        uint64_t low_bits = (mid == 63) ? word
+            : (word & ((1ULL << (mid + 1)) - 1));
         if ((uint64_t)__builtin_popcountll(low_bits) >= k)
             hi = mid;
         else
@@ -194,11 +195,12 @@ static uint64_t rank_occ(const rsqf_filter_t *rf, uint64_t pos)
 
 static uint64_t select_run(const rsqf_filter_t *rf, uint64_t k)
 {
+    /* k=0: no runend to select. Return 0 as sentinel. */
     if (k == 0) return 0;
     const uint64_t *rp = run_prefix_const(rf);
     const uint64_t *run = run_bits_const(rf);
     uint64_t nb = rf->num_blocks;
-    if (k > rp[nb]) return rf->num_slots - 1;
+    if (k > rp[nb]) { assert(0 && "select_run: k exceeds total runs"); return rf->num_slots - 1; }
     uint64_t lo = 0, hi = nb;
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2;
@@ -249,13 +251,14 @@ static uint64_t rank_select(const rsqf_filter_t *rf, uint64_t q)
     const uint64_t *run = run_bits_const(rf);
     uint64_t ns = rf->num_slots;
     uint64_t need = d;
+    uint64_t max_iter = rf->num_slots;
 
-    while (need > 0) {
+    while (need > 0 && max_iter-- > 0) {
         pos++;
         if (pos >= ns) pos = 0;
 
         uint64_t wi = pos / 64;
-        if (wi >= rf->num_blocks) break;
+        assert(wi < rf->num_blocks && "rank_select: pos exceeded slot array");
         uint64_t bi = pos % 64;
         uint64_t word = run[wi] >> bi;
 
@@ -267,6 +270,9 @@ static uint64_t rank_select(const rsqf_filter_t *rf, uint64_t q)
             pos = (wi + 1) * 64 - 1;
         }
     }
+
+    if (need > 0)
+        return select_run(rf, rank_occ(rf, q));
 
     return pos;
 }
@@ -322,8 +328,45 @@ static void move_slot_right(rsqf_filter_t *rf, uint64_t dst, uint64_t src)
     move_phys_occ(rf, src, dst);
     if (rb) set_bit(run, dst); else clear_bit(run, dst);
     clear_bit(run, src);
-    clear_bit(phys_occ_bits(rf), src);
     rem_set(tbl, src, rbits, mask, 0);
+}
+
+static void move_slot_left(rsqf_filter_t *rf, uint64_t dst, uint64_t src)
+{
+    uint64_t *tbl = rem_table(rf);
+    uint64_t *run = run_bits(rf);
+    uint8_t rbits = rf->remainder_bits;
+    uint64_t mask = rf->remainder_mask;
+    uint64_t v = rem_get(tbl, src, rbits, mask);
+    bool rb = test_bit(run, src);
+    rem_set(tbl, dst, rbits, mask, v);
+    move_phys_occ(rf, src, dst);
+    if (rb) set_bit(run, dst); else clear_bit(run, dst);
+    clear_bit(run, src);
+    rem_set(tbl, src, rbits, mask, 0);
+}
+
+/* Circular right-shift: open a gap at 'from' by shifting data in the
+ * circular range [from, ..., to] one position right (mod ns).
+ * 'from' = insertion point (freed by the shift).
+ * 'to' = free slot (receives data from its predecessor).
+ * When from < to: contiguous backward iteration.
+ * When from > to: wrapped backward iteration. */
+static void shift_range_right(rsqf_filter_t *rf, uint64_t from, uint64_t to)
+{
+    uint64_t ns = rf->num_slots;
+    if (from < to) {
+        for (uint64_t i = to; i > from; i--)
+            move_slot_right(rf, i, i - 1);
+    } else if (from > to) {
+        uint64_t count = (to + ns - from) % ns;
+        uint64_t pos = to;
+        for (uint64_t k = 0; k < count; k++) {
+            uint64_t prev = (pos == 0) ? ns - 1 : pos - 1;
+            move_slot_right(rf, pos, prev);
+            pos = prev;
+        }
+    }
 }
 
 /* ============================================================================
@@ -351,8 +394,9 @@ static void update_offsets_from(rsqf_filter_t *rf, uint64_t first_block)
     uint64_t *run_p = run_prefix(rf);
     uint64_t nb = rf->num_blocks;
 
-    /* Pass 1: prefix sums from first_block onward.
-     * Preceding entries are assumed correct (maintained by previous calls). */
+    /* Pass 1: prefix sums — must always cascade to nb because occ/run
+     * bit changes shift the cumsums for all subsequent blocks.
+     * This is a tight loop (popcount + add), very fast in practice. */
     if (first_block == 0) {
         occ_p[0] = 0;
         run_p[0] = 0;
@@ -362,44 +406,64 @@ static void update_offsets_from(rsqf_filter_t *rf, uint64_t first_block)
         run_p[b + 1] = run_p[b] + __builtin_popcountll(run[b]);
     }
 
-    /* Pass 2: block offsets from first_block onward */
-    for (uint64_t b = first_block; b < nb; b++) {
+    /* Pass 2: block offsets — always recompute ALL blocks.
+     * A shift can change the runend of the first occupied quotient
+     * in a block that lies outside the directly-shifted range, so
+     * incremental recomputation is unsafe.  Full recomputation is
+     * linear in num_blocks and negligible in practice. */
+    for (uint64_t b = 0; b < nb; b++) {
         uint64_t blk_start = b * RSQF_SLOTS_PER_BLOCK;
         uint64_t o = 0;
         if (occ_p[b + 1] > occ_p[b]) {
             uint64_t end = select_run(rf, occ_p[b] + 1);
-            if (end > blk_start)
+            if (end >= blk_start)
                 o = end - blk_start;
+            else
+                o = 255;
         }
-        /* 254 = max guaranteed-correct offset; 255 = overflow sentinel
-         * (rank_select falls back to select_run when it sees 255). */
         off[b] = (uint8_t)(o > 254 ? 255 : o);
     }
 }
 
-static uint64_t run_start(const rsqf_filter_t *rf, uint64_t k)
+static uint64_t run_start_from_end(const rsqf_filter_t *rf,
+                                   uint64_t rend, uint64_t rk)
 {
-    uint64_t ns = rf->num_slots;
-    if (k == 1)
-        return 0;  /* first run always starts at slot 0 (Pandey et al. §3.1) */
-    return (select_run(rf, k - 1) + 1) % ns;
+    if (rk <= 1) return 0;
+
+    const uint64_t *run = run_bits_const(rf);
+    uint64_t ns  = rf->num_slots;
+    uint64_t nb  = rf->num_blocks;
+
+    uint64_t p  = (rend == 0) ? ns - 1 : rend - 1;
+    uint64_t wi = p / 64;
+    uint64_t bi = p % 64;
+
+    /* Mask for bits 0..bi of word wi.  When bi=63 the naïve
+     * (1ULL << 64) - 1 is undefined behaviour, so branch. */
+    uint64_t lo = (bi == 63) ? run[wi]
+                : run[wi] & ((1ULL << (bi + 1)) - 1);
+    if (lo) {
+        uint64_t bit = 63 - __builtin_clzll(lo);
+        return (wi * 64 + bit + 1) % ns;
+    }
+
+    uint64_t i = (wi == 0) ? nb - 1 : wi - 1;
+    while (i != wi) {
+        if (run[i]) {
+            uint64_t bit = 63 - __builtin_clzll(run[i]);
+            return (i * 64 + bit + 1) % ns;
+        }
+        i = (i == 0) ? nb - 1 : i - 1;
+    }
+    return 0;
 }
 
 /* ============================================================================
  * Find the run for a given quotient q.
  *
- * Uses rank/select for O(log nblocks) lookup instead of scanning.
- *
- * When occ[q] is set: the k-th occupied quotient (k = rank_occ(q))
- * maps directly to the k-th runend via select_run(k).
- *
- * When occ[q] is clear but run[q] is set: q is a runend whose
- * occupied quotient lies elsewhere.  rank_occ(q) gives the count of
- * occupied quotients before q — the rk-th runend is the one that
- * ends at q.  If rk == 0 the run wraps around and q belongs to the
- * last run (rank_occ(ns-1)).  The old O(num_slots) backward scan
- * for the "no preceding quotient" fallback is unreachable under the
- * invariant popcount(occ) == popcount(run).
+ * Uses rank/select for the runend, then backward-scans from the runend
+ * to find the previous runend and derive the run start — avoiding a
+ * second binary search.
  *
  * Returns true if a run exists for q, false if q has no entries.
  * ============================================================================ */
@@ -408,25 +472,13 @@ static bool find_run(const rsqf_filter_t *rf, uint64_t q,
                      uint64_t *start, uint64_t *end)
 {
     const uint64_t *occ = occ_bits_const(rf);
-    const uint64_t *run = run_bits_const(rf);
-    uint64_t ns = rf->num_slots;
 
-    if (!test_bit(occ, q)) {
-        if (!test_bit(run, q))
-            return false;
-        /* occ[q]=0 but run[q]=1: q is a runend whose occupied
-         * quotient is elsewhere.  Use rank/select to find it. */
-        uint64_t rk = rank_occ(rf, q);
-        if (rk == 0)
-            rk = rank_occ(rf, ns - 1); /* wraparound — last run */
-        *end = select_run(rf, rk);
-        *start = run_start(rf, rk);
-        return true;
-    }
+    if (!test_bit(occ, q))
+        return false;
 
-    /* Common path: occ[q] is set — use O(1) offset-guided lookup */
+    uint64_t rk = rank_occ(rf, q);
     *end = rank_select(rf, q);
-    *start = run_start(rf, rank_occ(rf, q));
+    *start = run_start_from_end(rf, *end, rk);
 
     return true;
 }
@@ -455,6 +507,10 @@ rsqf_filter_t *rsqf_filter_create(size_t capacity, uint8_t fp_bits)
     if (fp_bits < RSQF_MIN_FINGERPRINT_BITS) fp_bits = RSQF_MIN_FINGERPRINT_BITS;
     if (fp_bits > RSQF_MAX_FINGERPRINT_BITS) fp_bits = RSQF_MAX_FINGERPRINT_BITS;
 
+    /* Guard: capacity must not cause next_power_of_2 to overflow. */
+    if (capacity > (UINT64_MAX / 2))
+        return NULL;
+
     uint64_t num_slots = next_power_of_2(capacity);
     uint64_t num_blocks = (num_slots + RSQF_SLOTS_PER_BLOCK - 1) / RSQF_SLOTS_PER_BLOCK;
     num_slots = num_blocks * RSQF_SLOTS_PER_BLOCK;
@@ -462,6 +518,14 @@ rsqf_filter_t *rsqf_filter_create(size_t capacity, uint8_t fp_bits)
     uint8_t qb = 0;
     uint64_t tmp = num_slots;
     while (tmp > 1) { tmp >>= 1; qb++; }
+
+    /* Guard: remainder_bits + quotient_bits must fit in a 64-bit hash. */
+    if ((uint64_t)fp_bits + qb > 64)
+        return NULL;
+
+    /* Guard: num_slots * fp_bits must not overflow. */
+    if (num_slots > 0 && fp_bits > 0 && num_slots > UINT64_MAX / fp_bits)
+        return NULL;
 
     uint64_t total_remainder_bits = num_slots * fp_bits;
     uint64_t remainder_words = (total_remainder_bits + 63) / 64;
@@ -471,7 +535,13 @@ rsqf_filter_t *rsqf_filter_create(size_t capacity, uint8_t fp_bits)
     uint64_t raw_meta = num_blocks * (5 * sizeof(uint64_t) + sizeof(uint8_t)) + 2 * sizeof(uint64_t);
     uint64_t meta_sz = (raw_meta + 7) & ~7ULL;
     uint64_t tbl_bytes = remainder_words * sizeof(uint64_t);
-    size_t total_bytes = sizeof(rsqf_filter_t) + meta_sz + tbl_bytes;
+
+    /* Guard: total allocation must not overflow size_t. */
+    size_t total_bytes;
+    size_t hdr = sizeof(rsqf_filter_t);
+    if (meta_sz > SIZE_MAX - hdr || tbl_bytes > SIZE_MAX - hdr - meta_sz)
+        return NULL;
+    total_bytes = hdr + (size_t)meta_sz + (size_t)tbl_bytes;
 
     rsqf_filter_t *rf = (rsqf_filter_t *)malloc(total_bytes);
     if (!rf) return NULL;
@@ -483,7 +553,7 @@ rsqf_filter_t *rsqf_filter_create(size_t capacity, uint8_t fp_bits)
     rf->quotient_bits = qb;
     rf->entries_per_set = (uint16_t)((RSQF_SET_BYTES * 8) / fp_bits);
     rf->num_sets = (uint16_t)((num_slots + rf->entries_per_set - 1) / rf->entries_per_set);
-    rf->remainder_mask = (1ULL << fp_bits) - 1;
+    rf->remainder_mask = (fp_bits >= 64) ? ~0ULL : (1ULL << fp_bits) - 1;
 
     memset(rf + 1, 0, meta_sz + tbl_bytes);
     return rf;
@@ -513,8 +583,6 @@ bool rsqf_filter_lookup(const rsqf_filter_t *rf, uint64_t hash)
     uint64_t q = (hash >> rf->remainder_bits) & (rf->num_slots - 1);
     uint64_t rem = hash & rf->remainder_mask;
 
-    if (q >= rf->num_slots) return false;
-
     uint64_t rstart, rend;
     if (!find_run(rf, q, &rstart, &rend))
         return false;
@@ -536,17 +604,23 @@ bool rsqf_filter_lookup(const rsqf_filter_t *rf, uint64_t hash)
 
     if (rstart <= rend) {
         for (uint64_t i = rstart; i <= rend; i++) {
+            if (!test_bit(phys_occ_bits_const(rf), i))
+                continue;
             uint64_t v = rem_get(tbl, i, rbits, mask);
             if (v == rem)
                 return true;
         }
     } else {
         for (uint64_t i = rstart; i < rf->num_slots; i++) {
+            if (!test_bit(phys_occ_bits_const(rf), i))
+                continue;
             uint64_t v = rem_get(tbl, i, rbits, mask);
             if (v == rem)
                 return true;
         }
         for (uint64_t i = 0; i <= rend; i++) {
+            if (!test_bit(phys_occ_bits_const(rf), i))
+                continue;
             uint64_t v = rem_get(tbl, i, rbits, mask);
             if (v == rem)
                 return true;
@@ -577,22 +651,11 @@ rsqf_err_t rsqf_filter_insert(rsqf_filter_t *rf, uint64_t hash)
     bool has_run = find_run(rf, q, &rstart, &rend);
 
     if (!has_run) {
-        if (slot_is_free(rf, q)) {
-            /* Slot q is free — place the new run directly at q */
-            rem_set(tbl, q, rbits, mask, rem);
-            track_phys_occ(rf, q, rem);
-            set_bit(occ, q);
-            set_bit(run, q);
-            rf->count++;
-            update_offsets_from(rf, q / RSQF_SLOTS_PER_BLOCK);
-            return RSQF_OK;
-        }
-
-        /* Slot q is occupied by data from another run.
-         * To preserve the runend-SELECT = occ-RANK invariant, we must
-         * NOT create a new run at position q (which would reorder runends
-         * in SELECT).  Instead, insert after the preceding run's runend,
-         * the same approach as the CQF. */
+        /* New quotient: insert after the preceding run's runend to
+         * preserve the runend-SELECT = occ-RANK ordering invariant.
+         * Placing directly at slot q when free would insert the runend
+         * between existing runends, breaking the rank→position mapping
+         * for all subsequent quotients. */
 
         uint64_t ns = rf->num_slots;
         /* Count occs up to q (q itself is not occ, so this is the count
@@ -601,56 +664,21 @@ rsqf_err_t rsqf_filter_insert(rsqf_filter_t *rf, uint64_t hash)
         uint64_t s = (rk > 0) ? select_run(rf, rk) : 0;
         uint64_t ins_pos = (rk > 0) ? (s + 1) % ns : 0;
 
-        if (rk > 0 && ins_pos == 0)
-            return RSQF_ERR_FULL;
-
-        /* Find the actual end of the cluster (contiguous data from q). */
-        uint64_t rend = q;
+        /* Find the first free slot starting from ins_pos (may wrap). */
+        uint64_t n = ins_pos;
         {
-            uint64_t steps = 0;
-            while (steps < ns) {
-                uint64_t next = (rend + 1) % ns;
-                if (slot_is_free(rf, next))
-                    break;
-                rend = next;
-                steps++;
+            uint64_t scan_start = n;
+            while (n < ns && !slot_is_free(rf, n)) n++;
+            if (n >= ns) {
+                n = 0;
+                while (n < scan_start && !slot_is_free(rf, n)) n++;
+                if (n >= scan_start) return RSQF_ERR_FULL;
             }
-            if (steps >= ns)
-                return RSQF_ERR_FULL;
         }
 
-        /* Find the first free slot at or after rend+1 */
-        uint64_t scan_start = (rend + 1) % ns;
-        uint64_t n = scan_start;
-        {
-            uint64_t pos = scan_start;
-            while (pos < ns && !slot_is_free(rf, pos)) pos++;
-            if (pos >= ns) {
-                pos = 0;
-                while (pos < scan_start && !slot_is_free(rf, pos)) pos++;
-                if (pos >= scan_start) return RSQF_ERR_FULL;
-            }
-            n = pos;
-        }
-
-        /* Shift [ins_pos, n) right by 1 to open ins_pos.
-         * inv: n >= ins_pos because n >= rend+1 >= s+1 = ins_pos. */
-        if (n > ins_pos) {
-            for (uint64_t i = n; i > ins_pos; i--)
-                move_slot_right(rf, i, i - 1);
-        } else if (ins_pos > n) {
-            if (test_bit(run, ns - 1))
-                return RSQF_ERR_FULL;
-            uint64_t last_rem = rem_get(tbl, ns - 1, rbits, mask);
-            bool last_run_bit = test_bit(run, ns - 1);
-            for (uint64_t i = ns - 1; i > ins_pos; i--)
-                move_slot_right(rf, i, i - 1);
-            for (uint64_t i = n; i > 0; i--)
-                move_slot_right(rf, i, i - 1);
-            rem_set(tbl, 0, rbits, mask, last_rem);
-            track_phys_occ(rf, 0, last_rem);
-            if (last_run_bit) set_bit(run, 0); else clear_bit(run, 0);
-        }
+        /* Shift [ins_pos, n) right by 1 to open ins_pos. */
+        if (n != ins_pos)
+            shift_range_right(rf, ins_pos, n);
 
         /* Create the new run at ins_pos (preserving runend SELECT order). */
         rem_set(tbl, ins_pos, rbits, mask, rem);
@@ -658,13 +686,7 @@ rsqf_err_t rsqf_filter_insert(rsqf_filter_t *rf, uint64_t hash)
         set_bit(occ, q);
         set_bit(run, ins_pos);
         rf->count++;
-        /* Wraparound shifts touch slot 0 → full recompute;
-         * otherwise only prefixes/offsets from the min affected block. */
-        {
-            uint64_t fb = (ins_pos > n) ? 0
-                : ((q < ins_pos ? q : ins_pos) / RSQF_SLOTS_PER_BLOCK);
-            update_offsets_from(rf, fb);
-        }
+        update_offsets_from(rf, 0);
         return RSQF_OK;
     }
 
@@ -693,96 +715,31 @@ rsqf_err_t rsqf_filter_insert(rsqf_filter_t *rf, uint64_t hash)
         }
     }
 
-    /* When s wraps to 0 (rend == ns-1), inserting at position 0
-     * can break SELECT ordering. Reject when:
-     *   - occ_was_set: the same run's runend moves from ns-1 (highest
-     *     SELECT position) to 0 (lowest), reordering all ranks.
-     *   - !occ_was_set and q is not the lowest occ: the new runend
-     *     at 0 gets SELECT rank 1 but belongs to a non-lowest q.
-     * This applies to ALL branches (n==s, n>s, s>n) because shifting
-     * does not fix the ordering — the new run bit at 0 still preempts
-     * existing run bits at higher positions in SELECT order. */
-    if (s == 0 && rend == rf->num_slots - 1) {
-        bool occ_was_set = test_bit(occ, q);
-        if (occ_was_set) return RSQF_ERR_FULL;
-        uint64_t rk = rank_occ(rf, q);
-        if (rk > 0) return RSQF_ERR_FULL;
-    }
-
     if (n == s) {
-        bool occ_was_set = test_bit(occ, q);
         rem_set(tbl, s, rbits, mask, rem);
         track_phys_occ(rf, s, rem);
-        if (occ_was_set) {
-            uint64_t prev_slot = (s == 0) ? rf->num_slots - 1 : s - 1;
-            clear_bit(run, prev_slot);
-        }
+        uint64_t prev_slot = (s == 0) ? rf->num_slots - 1 : s - 1;
+        clear_bit(run, prev_slot);
         set_bit(run, s);
-        set_bit(occ, q);
         rf->count++;
-        update_offsets_from(rf, (q < s ? q : s) / RSQF_SLOTS_PER_BLOCK);
+        update_offsets_from(rf, 0);
         return RSQF_OK;
     }
 
-    /* Handle shift: move [s, free_slot) circularly right by 1.
-     * move_slot_right atomically transfers remainder + runend bit. */
-    if (n > s) {
-        /* Simple shift: [s, n) -> [s+1, n), all in one contiguous range */
-        for (uint64_t i = n; i > s; i--)
-            move_slot_right(rf, i, i - 1);
-    } else if (s > n) {
-        /* Wraparound shift: [s, ns) -> [s+1, ns), then [0, n) -> [0, n+1),
-         * with slot ns-1 wrapping to slot 0.  If ns-1 has the runend bit
-         * set, the shift would place it at position 0, reordering runends
-         * and breaking the linear rank → select mapping — reject. */
-        if (test_bit(run, rf->num_slots - 1))
-            return RSQF_ERR_FULL;
-        uint64_t last_data = rem_get(tbl, rf->num_slots - 1, rbits, mask);
-        bool last_run_bit = test_bit(run, rf->num_slots - 1);
-        /* First shift [s, ns-1] right by 1 — source is i-1, dest is i.
-         * Slot ns-1's original content is saved. */
-        for (uint64_t i = rf->num_slots - 1; i > s; i--)
-            move_slot_right(rf, i, i - 1);
-        /* Shift [0, n-1] right by 1. Then write saved ns-1 data into slot 0
-         * using move_slot_right semantics (clears source slot). */
-        for (uint64_t i = n; i > 0; i--)
-            move_slot_right(rf, i, i - 1);
-        rem_set(tbl, 0, rbits, mask, last_data);
-        track_phys_occ(rf, 0, last_data);
-        if (last_run_bit) set_bit(run, 0); else clear_bit(run, 0);
-    }
+    /* Handle shift: move [s, n) circularly right by 1. */
+    if (n != s)
+        shift_range_right(rf, s, n);
 
     /* Write the new fingerprint at s, which is now free */
     rem_set(tbl, s, rbits, mask, rem);
     track_phys_occ(rf, s, rem);
-    /*
-     * Runend bookkeeping:
-     *
-     * For an existing occupied quotient (occ[q] already set): the run
-     * extends from rend+1 to s. Move the runend from s-1 to s by
-     * clearing the old and setting the new.
-     *
-     * For a new occupied quotient (occ[q] was not set): the entry is
-     * appended to the preceding run. The old runend belongs to that
-     * preceding run and must NOT be cleared. A new runend at s is
-     * added so that SELECT(run, rank(q)) returns the correct slot.
-     * This preserves popcount(occ) == popcount(run).
-     */
-    {
-        uint64_t prev_slot = (s == 0) ? rf->num_slots - 1 : s - 1;
-        bool occ_was_set = test_bit(occ, q);
-        if (occ_was_set) {
-            clear_bit(run, prev_slot);
-        }
-    }
+    /* Move the runend from s-1 to s (occ[q] is always set when has_run). */
+    uint64_t prev_slot = (s == 0) ? rf->num_slots - 1 : s - 1;
+    clear_bit(run, prev_slot);
     set_bit(run, s);
-    set_bit(occ, q);
+    /* occ[q] already set (has_run implies test_bit(occ, q) was true). */
     rf->count++;
-    {
-        uint64_t fb = (s > n) ? 0
-            : ((q < s ? q : s) / RSQF_SLOTS_PER_BLOCK);
-        update_offsets_from(rf, fb);
-    }
+    update_offsets_from(rf, 0);
     return RSQF_OK;
 }
 
@@ -805,13 +762,17 @@ rsqf_err_t rsqf_filter_delete(rsqf_filter_t *rf, uint64_t hash)
     uint64_t *tbl = rem_table(rf);
     uint8_t rbits = rf->remainder_bits;
     uint64_t mask = rf->remainder_mask;
+    uint64_t ns = rf->num_slots;
 
+    /* Find the entry to delete within the run */
     bool found = false;
     uint64_t del_pos = 0;
     uint64_t scan_count = (rend >= rstart) ? rend - rstart + 1
-                                          : rf->num_slots - rstart + rend + 1;
+                                          : ns - rstart + rend + 1;
     for (uint64_t k = 0; k < scan_count; k++) {
-        uint64_t idx = (rstart + k) % rf->num_slots;
+        uint64_t idx = (rstart + k) % ns;
+        if (!test_bit(phys_occ_bits_const(rf), idx))
+            continue;
         if (rem_get(tbl, idx, rbits, mask) == rem) {
             del_pos = idx;
             found = true;
@@ -820,55 +781,74 @@ rsqf_err_t rsqf_filter_delete(rsqf_filter_t *rf, uint64_t hash)
     }
     if (!found) return RSQF_ERR_NOT_FOUND;
 
-    /* Shift left to fill gap */
-    uint64_t shift_count = (rend >= del_pos) ? rend - del_pos
-                         : rf->num_slots - del_pos + rend;
-    for (uint64_t k = 0; k < shift_count; k++) {
-        uint64_t src = (del_pos + k + 1) % rf->num_slots;
-        uint64_t dst = (del_pos + k) % rf->num_slots;
-        uint64_t v = rem_get(tbl, src, rbits, mask);
-        rem_set(tbl, dst, rbits, mask, v);
-        move_phys_occ(rf, src, dst);
-        if (test_bit(run, src)) {
-            set_bit(run, dst);
-            clear_bit(run, src);
-        }
-    }
-    rem_set(tbl, rend, rbits, mask, 0);
-    clear_bit(phys_occ_bits(rf), rend);
-    clear_bit(run, rend);
-
-    uint64_t *occ = occ_bits(rf);
-    /* Determine if the run is now empty, and its new runend.
-     * We rely on phys_occ, not data values, so rem=0 is treated correctly. */
-    bool run_nonempty = false;
-    uint64_t last_occupied = rend;
-    uint64_t full_len = (rend >= rstart) ? rend - rstart + 1
-                     : rf->num_slots - rstart + rend + 1;
-    for (uint64_t k = 0; k < full_len; k++) {
-        uint64_t idx = (rstart + k) % rf->num_slots;
-        if (test_bit(phys_occ_bits_const(rf), idx)) {
-            run_nonempty = true;
-            last_occupied = idx;
-        }
-    }
-
-    if (!run_nonempty) {
-        clear_bit(occ, q);
-        clear_bit(run, rend);
-    } else {
-        for (uint64_t p = rstart; ; p = (p + 1) % rf->num_slots) {
-            clear_bit(run, p);
-            if (p == rend) break;
-        }
-        set_bit(run, last_occupied);
-    }
-    rf->count--;
+    /* Find the end of the occupied data (cluster end) by scanning
+     * forward from rend until a free slot. This is the last slot
+     * that needs to participate in the left-shift. */
+    uint64_t cluster_end = rend;
+    bool found_free = false;
     {
-        uint64_t fb = (rstart > rend) ? 0
-            : ((q < rstart ? q : rstart) / RSQF_SLOTS_PER_BLOCK);
-        update_offsets_from(rf, fb);
+        uint64_t scan = (rend + 1) % ns;
+        for (uint64_t steps = 0; steps < ns; steps++) {
+            if (slot_is_free(rf, scan)) { found_free = true; break; }
+            cluster_end = scan;
+            scan = (scan + 1) % ns;
+        }
     }
+    if (!found_free) {
+        /* All slots occupied — the last slot is ns-1.
+         * Do NOT wrap to del_pos-1: a circular shift would break
+         * the packed-from-slot-0 invariant by moving the runend
+         * at slot 0 past runends at higher slots. */
+        cluster_end = ns - 1;
+    }
+
+    /* Pre-shift runend update: adjust the runend bit for q's run
+     * BEFORE the cluster shift, so the shift simply carries the
+     * (already-correct) runend along with the data. */
+    uint64_t *occ = occ_bits(rf);
+
+    if (scan_count == 1) {
+        /* Run becomes empty – clear occupied bit and the runend */
+        clear_bit(occ, q);
+        clear_bit(run, del_pos);
+    } else if (del_pos == rend) {
+        /* Deleting the runend – move runend to the previous occupied slot */
+        uint64_t new_rend = rstart;
+        uint64_t cur = (del_pos == 0) ? ns - 1 : del_pos - 1;
+        while (1) {
+            if (test_bit(phys_occ_bits_const(rf), cur)) {
+                new_rend = cur;
+                break;
+            }
+            if (cur == rstart) break;
+            cur = (cur == 0) ? ns - 1 : cur - 1;
+        }
+        set_bit(run, new_rend);
+        clear_bit(run, del_pos);
+    }
+    /* else: del_pos != rend – runend stays at rend, no bit change needed.
+     * The shift will move the runend bit along with the data. */
+
+    /* Shift the cluster left to close the gap */
+    if (del_pos != cluster_end) {
+        uint64_t shift_count = (cluster_end >= del_pos) ? cluster_end - del_pos
+                             : ns - del_pos + cluster_end;
+        for (uint64_t k = 0; k < shift_count; k++) {
+            uint64_t src = (del_pos + k + 1) % ns;
+            uint64_t dst = (del_pos + k) % ns;
+            move_slot_left(rf, dst, src);
+        }
+    }
+
+    /* Clear the now-vacant slot at cluster_end */
+    rem_set(tbl, cluster_end, rbits, mask, 0);
+    clear_bit(phys_occ_bits(rf), cluster_end);
+
+    rf->count--;
+
+    /* Full metadata rebuild */
+    update_offsets_from(rf, 0);
+
     return RSQF_OK;
 }
 
@@ -961,31 +941,30 @@ bool rsqf_filter_validate_debug(const rsqf_filter_t *rf)
 uint64_t rsqf_filter_repair_offsets(rsqf_filter_t *rf)
 {
     if (!rf) return UINT64_MAX;
-    const uint64_t *occ_p = occ_prefix_const(rf);
-    uint8_t *off = off_array(rf);
-    uint64_t fixed = 0;
 
-    for (uint64_t b = 0; b < rf->num_blocks; b++) {
-        uint64_t s = b * RSQF_SLOTS_PER_BLOCK;
-        uint64_t o = 0;
-        if (occ_p[b + 1] > occ_p[b]) {
-            /* First occupied quotient in this block */
-            uint64_t end = select_run(rf, occ_p[b] + 1);
-            if (end > s) o = end - s;
-        }
-        uint8_t clamped = (uint8_t)(o > 254 ? 255 : o);
-        if (off[b] != clamped) { off[b] = clamped; fixed++; }
+    uint64_t nb = rf->num_blocks;
+    uint8_t *old_off = off_array(rf);
+    uint8_t *saved = (uint8_t *)malloc(nb);
+    if (!saved) return UINT64_MAX;
+    memcpy(saved, old_off, nb);
+
+    update_offsets_from(rf, 0);
+
+    uint64_t changed = 0;
+    for (uint64_t b = 0; b < nb; b++) {
+        if (old_off[b] != saved[b]) changed++;
     }
-    return fixed;
+    free(saved);
+    return changed;
 }
 
 /* ============================================================================
  * Hash helpers
  * ============================================================================ */
 
-uint64_t rsqf_quotient(uint64_t hash, uint8_t quotient_bits)
+uint64_t rsqf_quotient(uint64_t hash, uint8_t remainder_bits)
 {
-    return hash >> (64 - quotient_bits);
+    return hash >> remainder_bits;
 }
 
 uint64_t rsqf_remainder(uint64_t hash, uint8_t remainder_bits)

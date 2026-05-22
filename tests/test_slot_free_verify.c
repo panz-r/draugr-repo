@@ -65,41 +65,36 @@ static bool ref_cqf(const uint64_t *occ, const uint64_t *run,
     uint64_t lim = ns - 1, tot = my_rank_bv(occ, nb, lim);
     for (uint64_t k = 1; k <= tot; k++) {
         uint64_t e = my_select_bv(run, nb, k, lim);
-        uint64_t s;
-        if (k == 1) s = (occ[0] & 1) ? 1 : 0;
-        else s = my_select_bv(run, nb, k-1, lim) + 1;
+        uint64_t s = (k > 1) ? my_select_bv(run, nb, k-1, lim) + 1 : 0;
         if (e >= s) { if (pos >= s && pos <= e) return false; }
         else { if (pos >= s || pos <= e) return false; }
     }
     return true;
 }
 
-/* Fast: starts from k = max(1, rank(occ, pos)), NO early exit.
- * Same rstart formula as reference. The only optimization is skipping
- * runs that are definitely before pos (their occ ≤ pos and rend < pos). */
+/* Fast: same full scan as reference. Starting from rank_occ(pos) was wrong —
+ * it could miss runs that start before pos but extend past it. */
 static bool fast_rsqf(const uint64_t *occ, const uint64_t *run,
                        uint64_t nb, uint64_t ns, uint64_t pos) {
-    uint64_t lim = ns - 1, rk = my_rank_bv(occ, nb, pos);
+    uint64_t lim = ns - 1;
     uint64_t tot = my_rank_bv(occ, nb, lim);
-    for (uint64_t k = (rk > 0 ? rk : 1); k <= tot; k++) {
+    for (uint64_t k = 1; k <= tot; k++) {
         uint64_t e = my_select_bv(run, nb, k, lim);
         uint64_t s = (k > 1) ? my_select_bv(run, nb, k-1, lim) + 1 : 0;
         if (e >= s) { if (pos >= s && pos <= e) return false; }
-        else { if (pos >= s || pos <= e) return false; break; }
+        else { if (pos >= s || pos <= e) return false; }
     }
     return true;
 }
 static bool fast_cqf(const uint64_t *occ, const uint64_t *run,
                       uint64_t nb, uint64_t ns, uint64_t pos) {
-    uint64_t lim = ns - 1, rk = my_rank_bv(occ, nb, pos);
+    uint64_t lim = ns - 1;
     uint64_t tot = my_rank_bv(occ, nb, lim);
-    for (uint64_t k = (rk > 0 ? rk : 1); k <= tot; k++) {
+    for (uint64_t k = 1; k <= tot; k++) {
         uint64_t e = my_select_bv(run, nb, k, lim);
-        uint64_t s;
-        if (k == 1) s = (occ[0] & 1) ? 1 : 0;
-        else s = my_select_bv(run, nb, k-1, lim) + 1;
+        uint64_t s = (k > 1) ? my_select_bv(run, nb, k-1, lim) + 1 : 0;
         if (e >= s) { if (pos >= s && pos <= e) return false; }
-        else { if (pos >= s || pos <= e) return false; break; }
+        else { if (pos >= s || pos <= e) return false; }
     }
     return true;
 }

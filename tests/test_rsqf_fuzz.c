@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <assert.h>
 #include <time.h>
 
 #define MAX_FPS 4096
@@ -20,6 +21,7 @@
 
 typedef struct {
     uint64_t fp;
+    uint64_t count;
 } ref_entry_t;
 
 typedef struct {
@@ -27,27 +29,34 @@ typedef struct {
     int n;
 } ref_t;
 
-static int ref_lookup(ref_t *r, uint64_t fp) {
+static ref_entry_t *ref_find(ref_t *r, uint64_t fp) {
     for (int i = 0; i < r->n; i++)
-        if (r->entries[i].fp == fp) return 1;
-    return 0;
+        if (r->entries[i].fp == fp) return &r->entries[i];
+    return NULL;
 }
 
 static void ref_insert(ref_t *r, uint64_t fp) {
-    if (ref_lookup(r, fp)) return;
+    ref_entry_t *e = ref_find(r, fp);
+    if (e) { e->count++; return; }
     assert(r->n < MAX_FPS);
     r->entries[r->n].fp = fp;
+    r->entries[r->n].count = 1;
     r->n++;
 }
 
 static int ref_delete(ref_t *r, uint64_t fp) {
-    for (int i = 0; i < r->n; i++) {
-        if (r->entries[i].fp == fp) {
-            r->entries[i] = r->entries[--r->n];
-            return 1;
-        }
+    ref_entry_t *e = ref_find(r, fp);
+    if (!e || e->count == 0) return 0;
+    e->count--;
+    if (e->count == 0) {
+        *e = r->entries[--r->n];
     }
-    return 0;
+    return 1;
+}
+
+static int ref_contains(ref_t *r, uint64_t fp) {
+    ref_entry_t *e = ref_find(r, fp);
+    return e ? (e->count > 0) : 0;
 }
 
 static int run_fuzz(uint32_t seed, int max_ops, uint8_t rbits,
@@ -102,7 +111,7 @@ static int run_fuzz(uint32_t seed, int max_ops, uint8_t rbits,
         case 9: {
             /* Lookup (10% probability) */
             bool found = rsqf_filter_lookup(rf, fp);
-            bool in_ref = ref_lookup(&ref, fp);
+            bool in_ref = ref_contains(&ref, fp);
             /* No false negatives */
             if (in_ref) assert(found);
             ops++;

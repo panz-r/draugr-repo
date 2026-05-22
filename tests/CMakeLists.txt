@@ -94,6 +94,24 @@ add_custom_target(htc-cbmc-core
     USES_TERMINAL
 )
 
+add_custom_target(htc-cbmc-harness
+    COMMAND cbmc -D__CBMC__ --unwind 10 --bounds-check --pointer-check --div-by-zero-check
+            --unsigned-overflow-check --conversion-check
+            -I${CMAKE_SOURCE_DIR}/include
+            -DHTC_CFG_DISABLE_FRONT_CACHE
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_harness.c --function main
+    COMMENT "CBMC: htc bounded verification (2-bucket harness)"
+    USES_TERMINAL
+)
+
+add_custom_target(htc-cbmc-tiny
+    COMMAND cbmc -D__CBMC__ -DDRAUGR_USE_MALLOC --unwind 5 --bounds-check
+            -I${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_tiny.c --function main
+    COMMENT "CBMC: minimal htc verification (tiny config)"
+    USES_TERMINAL
+)
+
 add_custom_target(htc-cbmc-mutation-skip-stash
     COMMAND cbmc -D__CBMC__ -DMUTATION_SKIP_STASH --unwind 6 --bounds-check
             ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
@@ -177,6 +195,14 @@ add_executable(test_vacuum test_vacuum.c)
 target_link_libraries(test_vacuum draugr m)
 add_test(NAME vacuum_filter_tests COMMAND test_vacuum)
 
+add_executable(test_vacuum_fuzz test_vacuum_fuzz.c)
+target_link_libraries(test_vacuum_fuzz draugr m)
+add_test(NAME vacuum_fuzz_tests COMMAND test_vacuum_fuzz)
+
+add_executable(test_vacuum_boundary test_vacuum_boundary.c)
+target_link_libraries(test_vacuum_boundary draugr m)
+add_test(NAME vacuum_boundary_tests COMMAND test_vacuum_boundary)
+
 add_executable(test_rsqf test_rsqf.c)
 target_link_libraries(test_rsqf draugr m)
 add_test(NAME rsqf_filter_tests COMMAND test_rsqf)
@@ -221,6 +247,31 @@ add_test(NAME rank_select_tests COMMAND test_rank_select)
 add_executable(test_amq test_amq.c)
 target_link_libraries(test_amq draugr m)
 add_test(NAME amq_filter_tests COMMAND test_amq)
+
+# CQF fuzzer with reference multiset
+add_executable(test_cqf_fuzz test_cqf_fuzz.c)
+target_link_libraries(test_cqf_fuzz draugr m)
+add_test(NAME cqf_fuzz_tests COMMAND test_cqf_fuzz)
+
+# RSQF fuzzer with reference multiset
+add_executable(test_rsqf_fuzz test_rsqf_fuzz.c)
+target_link_libraries(test_rsqf_fuzz draugr m)
+add_test(NAME rsqf_fuzz_tests COMMAND test_rsqf_fuzz)
+
+# Slot free verification (fast vs reference slot_is_free) for RSQF and CQF
+add_executable(test_rsqf_cqf_slot_free_verify test_slot_free_verify.c)
+target_link_libraries(test_rsqf_cqf_slot_free_verify draugr m)
+add_test(NAME rsqf_cqf_slot_free_verify_tests COMMAND test_rsqf_cqf_slot_free_verify)
+
+# CQF mutation testing harness (no mutation flags = baseline pass)
+add_executable(test_cqf_mutation test_cqf_mutation.c)
+target_link_libraries(test_cqf_mutation draugr m)
+add_test(NAME cqf_mutation_tests COMMAND test_cqf_mutation)
+
+# Reference model trace generator (C-side validation only)
+add_executable(test_reference_model test_reference_model.c)
+target_link_libraries(test_reference_model draugr m)
+add_test(NAME reference_model_tests COMMAND test_reference_model)
 
 # Concurrent filter test
 add_executable(test_htc_filter test_htc_filter.c)
@@ -271,6 +322,15 @@ target_compile_definitions(test_bugs PRIVATE DRAUGR_USE_MALLOC)
 target_link_options(test_bugs PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
 target_link_libraries(test_bugs m)
 add_test(NAME ht_bugs_tests COMMAND test_bugs)
+
+# Property-based hash table testing (uses --wrap allocator interception)
+add_executable(test_property test_property.c)
+target_sources(test_property PRIVATE ${WRAP_TEST_COMMON})
+target_include_directories(test_property PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(test_property PRIVATE DRAUGR_USE_MALLOC)
+target_link_options(test_property PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
+target_link_libraries(test_property m)
+add_test(NAME ht_property_tests COMMAND test_property)
 
 set(PROPERTY_UTILS property_utils.c)
 

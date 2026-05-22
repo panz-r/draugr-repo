@@ -10,6 +10,7 @@
  */
 
 #include "draugr/htc.h"
+#include "draugr/htc_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

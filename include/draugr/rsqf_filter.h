@@ -225,9 +225,13 @@ double rsqf_filter_estimated_fpr(const rsqf_filter_t *rf);
 
 /* ============================================================================
  * Hash helpers (exposed for testing)
+ *
+ * These decompose a hash the same way as the internal insert/lookup/delete:
+ *   quotient = hash >> remainder_bits  (mask with num_slots-1 for the slot)
+ *   remainder = hash & ((1 << remainder_bits) - 1)
  * ============================================================================ */
 
-uint64_t rsqf_quotient(uint64_t hash, uint8_t quotient_bits);
+uint64_t rsqf_quotient(uint64_t hash, uint8_t remainder_bits);
 uint64_t rsqf_remainder(uint64_t hash, uint8_t remainder_bits);
 
 #ifdef __cplusplus

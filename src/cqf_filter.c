@@ -22,6 +22,7 @@
 #include <string.h>
 #include <math.h>
 #include <assert.h>
+
 /* ============================================================================
  * Rank/select helpers (same as RSQF)
  * ============================================================================ */
@@ -34,6 +35,7 @@ static inline uint64_t rank64(uint64_t word, uint64_t pos)
 
 static inline uint64_t select64(uint64_t word, uint64_t k)
 {
+    /* k=0 returns 64 as sentinel (no valid 0th bit). Callers check k>0 first. */
     uint64_t pop = __builtin_popcountll(word);
     if (k == 0 || k > pop) return 64;
     uint64_t lo = 0, hi = 63;
@@ -97,6 +99,9 @@ static inline const uint64_t *run_prefix_const(const cqf_filter_t *cf)
 {
     return occ_prefix_const(cf) + (cf->num_blocks + 1);
 }
+/* Per-block offset bytes. Allocated as part of the memory layout but never
+ * read by any CQF operation (dead metadata). Kept for layout compatibility
+ * with the RSQF structure. */
 static inline uint8_t *off_array(cqf_filter_t *cf)
 {
     return (uint8_t *)(run_prefix(cf) + (cf->num_blocks + 1));
@@ -182,6 +187,17 @@ static bool slot_is_free(const cqf_filter_t *cf, uint64_t pos)
     return !test_bit(phys_occ_bits_const(cf), pos);
 }
 
+/* O(num_blocks): count occupied physical slots. */
+static uint64_t phys_occ_count(const cqf_filter_t *cf)
+{
+    const uint64_t *pocc = phys_occ_bits_const(cf);
+    uint64_t nb = cf->num_blocks;
+    uint64_t c = 0;
+    for (uint64_t b = 0; b < nb; b++)
+        c += __builtin_popcountll(pocc[b]);
+    return c;
+}
+
 /* Track physical occupancy: set phys_occ[pos] whenever data is written. */
 static inline void track_phys_occ(cqf_filter_t *cf, uint64_t pos, uint64_t v)
 {
@@ -240,19 +256,17 @@ static uint64_t select_run_fast(const cqf_filter_t *cf, uint64_t k)
     return block * 64 + select64(run[block], k - rp[block]);
 }
 
-/* ============================================================================
- * Circular run_start: the k-th run starts after the (k-1)-th runend (mod ns).
- * For k=1, start is after the last runend (circular array).
- * ============================================================================ */
-
-static uint64_t run_start_cqf(const cqf_filter_t *cf, uint64_t k)
+/* Find the start of the rk-th run.
+ * Runs are packed contiguously from slot 0, so the start of run rk
+ * is one slot after the end of run rk-1.  O(log num_blocks). */
+static uint64_t run_start_cqf(const cqf_filter_t *cf, uint64_t rk)
 {
-    if (k == 1) return 0;
-    return (select_run_fast(cf, k - 1) + 1) % cf->num_slots;
+    if (rk <= 1) return 0;
+    return (select_run_fast(cf, rk - 1) + 1) % cf->num_slots;
 }
 
 /* ============================================================================
- * Find run for a quotient
+ * Find run for a quotient  (paper Algorithm 1)
  * ============================================================================ */
 
 static bool find_run(const cqf_filter_t *cf, uint64_t q,
@@ -260,28 +274,15 @@ static bool find_run(const cqf_filter_t *cf, uint64_t q,
 {
     const uint64_t *occ = occ_bits_const(cf);
 
-    if (!test_bit(occ, q)) {
-        if (!test_bit(run_bits_const(cf), q))
-            return false;
-        uint64_t search = q;
-        for (uint64_t i = 0; i < cf->num_slots; i++) {
-            if (search == 0) search = cf->num_slots;
-            search--;
-            if (test_bit(occ, search)) {
-                uint64_t prev_rk = rank_occ_fast(cf, search);
-                *end = select_run_fast(cf, prev_rk);
-                *start = run_start_cqf(cf, prev_rk);
-                return true;
-            }
-        }
-        *end = q;
-        *start = run_start_cqf(cf, 1);
-        return true;
-    }
+    if (!test_bit(occ, q))
+        return false;
 
     uint64_t rk = rank_occ_fast(cf, q);
     *end = select_run_fast(cf, rk);
-    *start = run_start_cqf(cf, rk);
+    /* First run (rk=1) always starts at slot 0 — runs are packed from
+     * slot 0 in rank order (Pandey et al. §3.1). select_run_fast(0)
+     * returns 0 as sentinel, so (0+1)%ns would give 1, which is wrong. */
+    *start = (rk <= 1) ? 0 : (select_run_fast(cf, rk - 1) + 1) % cf->num_slots;
 
     return true;
 }
@@ -304,28 +305,30 @@ static bool find_run(const cqf_filter_t *cf, uint64_t q,
 static int cqf_encode(uint64_t C, uint64_t x, uint8_t rbits, uint64_t *enc_buf, int max_buf);
 
 /* Worst-case encoding buffer: rbits=2, UINT64_MAX needs at most 64 base-2 digits.
- * Buffer includes margin for a possible prepended zero digit. */
-enum { CQF_ENC_BUF = 128 };
+ * 256 gives 4x margin for a possible prepended zero digit and future extensions. */
+enum { CQF_ENC_BUF = 256 };
 
 /* Number of r-bit slots needed to encode count C for remainder x.
- * Layout per Scheme 4.1 (Table 3 in paper):
- *   x = 0, C >= 3: [0, 0, enc..., 0, 0]         — 4 + n slots
- *   x > 0, C >= 3: [x, enc..., x]               — 2 + n slots
- *   C = 1: [x]; C = 2: [x, x]
- * Note: n = number of encoding symbols from cqf_encode.
- * C=3 (x=0) uses n=1 via cqf_encode(C-3=0) → one symbol [1],
- * giving layout [0,0,1,0,0] — 5 slots. This avoids the
- * ambiguity of [0,0,0] being confused with back-to-back rem=0 entries. */
+ * Layout per paper Table 3:
+ *   C = 1:         [x]              — 1 slot
+ *   C = 2:         [x, x]           — 2 slots
+ *   x = 0, C = 3:  [0, 0, 0]        — 3 slots
+ *   x = 0, C > 3:  [0, enc..., 0, 0] — 3 + n slots
+ *   x > 0, C >= 3: [x, 0, enc..., x] — 3 + n slots  (0 marker disambiguates from C=1)
+ * n = number of encoding symbols from cqf_encode. */
 static uint64_t cqf_enc_slots(uint64_t C, uint64_t x, uint8_t rbits)
 {
+    if (C == 0) return UINT64_MAX;
     if (C <= 1) return 1;
     if (C == 2) return 2;
+    if (x == 0 && C == 3) return 3;
     uint64_t enc_buf[CQF_ENC_BUF];
     int n = cqf_encode(C, x, rbits, enc_buf, CQF_ENC_BUF);
+    if (n < 0) return UINT64_MAX;   /* encoding overflow — caller must handle */
     if (x == 0)
-        return 4 + (uint64_t)n;
+        return 3 + (uint64_t)n;   /* [0, enc..., 0, 0] */
     else
-        return 2 + (uint64_t)n;
+        return 3 + (uint64_t)n;   /* [x, 0, enc..., x] */
 }
 
 /* Encode count C for remainder x into enc_buf (r-bit values between markers).
@@ -333,19 +336,24 @@ static uint64_t cqf_enc_slots(uint64_t C, uint64_t x, uint8_t rbits)
  * enc_buf must have space for at least CQF_ENC_BUF entries. */
 static int cqf_encode(uint64_t C, uint64_t x, uint8_t rbits, uint64_t *enc_buf, int max_buf)
 {
+    assert(rbits >= 2);
     if (C <= 2) return 0;
 
     if (x == 0) {
-        if (C <= 2) return 0;
+        if (C <= 3) return 0;  /* C=3 uses [0,0,0], no encoding symbols */
         uint64_t base = (1ULL << rbits) - 1;
-        uint64_t val = C - 3;
+        uint64_t val = C - 4;
         int n = 0;
-        if (val == 0) { enc_buf[n++] = 1; }
+        if (val == 0) {
+            if (n >= max_buf) return -1;
+            enc_buf[n++] = 1;
+        }
         while (val > 0 && n < max_buf) {
-            int d = (int)(val % base);
-            enc_buf[n++] = (uint64_t)(d + 1);
+            uint64_t d = val % base;
+            enc_buf[n++] = d + 1;
             val /= base;
         }
+        if (val > 0) return -1;  /* encoding truncated — buffer too small */
         /* Reverse to MSB-first order (encoder builds LSB-first) */
         for (int i = 0; i < n / 2; i++) {
             uint64_t t = enc_buf[i]; enc_buf[i] = enc_buf[n - 1 - i]; enc_buf[n - 1 - i] = t;
@@ -360,61 +368,65 @@ static int cqf_encode(uint64_t C, uint64_t x, uint8_t rbits, uint64_t *enc_buf, 
              * For x=1, digit 0 maps to symbol 2 (since 0 < x-1 is false). */
             uint64_t sym;
             if ((uint64_t)0 < x - 1) sym = 1; else sym = 2;
+            if (n >= max_buf) return -1;
             enc_buf[n++] = sym;
         }
         while (val > 0 && n < max_buf) {
-            int d = (int)(val % base);
+            uint64_t d = val % base;
             uint64_t sym;
-            if ((uint64_t)d < x - 1)
-                sym = (uint64_t)(d + 1);
+            if (d < x - 1)
+                sym = d + 1;
             else
-                sym = (uint64_t)(d + 2);
+                sym = d + 2;
             enc_buf[n++] = sym;
             val /= base;
         }
+        if (val > 0) return -1;  /* encoding truncated — buffer too small */
         /* Reverse to MSB-first order (encoder builds LSB-first) */
         for (int i = 0; i < n / 2; i++) {
             uint64_t t = enc_buf[i]; enc_buf[i] = enc_buf[n - 1 - i]; enc_buf[n - 1 - i] = t;
-        }
-        if (n > 0 && enc_buf[0] >= x) {
-            if (n >= max_buf) return 0;
-            for (int i = n; i > 0; i--) enc_buf[i] = enc_buf[i - 1];
-            enc_buf[0] = 0;
-            n++;
         }
         return n;
     }
 }
 
-/* Write the full encoded entry for count C of remainder x at position pos in tbl.
- * Returns the number of slots written. */
+/* Write the full encoded entry for count C of remainder x at position pos.
+ * Uses ns for modular wrapping so entries spanning the array boundary
+ * are written correctly.  Returns the number of slots written.
+ *   x=0: C=1→[0], C=2→[0,0], C=3→[0,0,0], C>3→[0,enc(C-4),0,0]
+ *   x>0: C=1→[x], C=2→[x,x], C>2→[x,0,enc(C-3),x]  (0 marker disambiguates) */
 static uint64_t cqf_write_entry(uint64_t *tbl, uint64_t pos, uint64_t x,
-                                 uint64_t C, uint8_t rbits, uint64_t mask)
+                                 uint64_t C, uint8_t rbits, uint64_t mask,
+                                 uint64_t ns)
 {
-    rem_set(tbl, pos, rbits, mask, x);
+    rem_set(tbl, pos % ns, rbits, mask, x);
     if (C <= 1) return 1;
-    if (C == 2) { rem_set(tbl, pos + 1, rbits, mask, x); return 2; }
-    uint64_t enc_buf[CQF_ENC_BUF];
-    int n = cqf_encode(C, x, rbits, enc_buf, CQF_ENC_BUF);
-    /* For x > 0: [x, enc..., x] */
-    /* For x == 0, C == 3: [0, 0, 0] */
-    /* For x == 0, C > 3: [0, enc..., 0, 0] */
+    if (C == 2) { rem_set(tbl, (pos + 1) % ns, rbits, mask, x); return 2; }
     if (x == 0) {
-        if (C <= 2) {
-            if (C == 2) rem_set(tbl, pos + 1, rbits, mask, (uint64_t)0);
-            return C;
+        if (C == 3) {
+            rem_set(tbl, (pos + 1) % ns, rbits, mask, (uint64_t)0);
+            rem_set(tbl, (pos + 2) % ns, rbits, mask, (uint64_t)0);
+            return 3;
         }
-        rem_set(tbl, pos + 1, rbits, mask, (uint64_t)0);
+        /* C > 3: [0, enc(C-4), 0, 0] */
+        uint64_t enc_buf[CQF_ENC_BUF];
+        int n = cqf_encode(C, 0, rbits, enc_buf, CQF_ENC_BUF);
+        if (n < 0) return 0;
         for (int i = 0; i < n; i++)
-            rem_set(tbl, pos + 2 + (uint64_t)i, rbits, mask, enc_buf[i]);
-        rem_set(tbl, pos + 2 + (uint64_t)n, rbits, mask, (uint64_t)0);
-        rem_set(tbl, pos + 3 + (uint64_t)n, rbits, mask, (uint64_t)0);
-        return 4 + (uint64_t)n;
+            rem_set(tbl, (pos + 1 + (uint64_t)i) % ns, rbits, mask, enc_buf[i]);
+        rem_set(tbl, (pos + 1 + (uint64_t)n) % ns, rbits, mask, (uint64_t)0);
+        rem_set(tbl, (pos + 2 + (uint64_t)n) % ns, rbits, mask, (uint64_t)0);
+        return 3 + (uint64_t)n;
     } else {
+        /* C > 2: [x, 0, enc(C-3), x] — 0 marker disambiguates from C=1 */
+        uint64_t enc_buf[CQF_ENC_BUF];
+        int n = cqf_encode(C, x, rbits, enc_buf, CQF_ENC_BUF);
+        if (n < 0) return 0;
+        rem_set(tbl, (pos + 1) % ns, rbits, mask, (uint64_t)0);
         for (int i = 0; i < n; i++)
-            rem_set(tbl, pos + 1 + (uint64_t)i, rbits, mask, enc_buf[i]);
-        rem_set(tbl, pos + 1 + (uint64_t)n, rbits, mask, x);
-        return 2 + (uint64_t)n;
+            rem_set(tbl, (pos + 2 + (uint64_t)i) % ns, rbits, mask, enc_buf[i]);
+        rem_set(tbl, (pos + 2 + (uint64_t)n) % ns, rbits, mask, x);
+        return 3 + (uint64_t)n;
     }
 }
 
@@ -432,25 +444,29 @@ static uint64_t decode_count(const uint64_t *enc_buf, int n_slots,
     }
 
     if (x == 0) {
-        /* Encoding is in base (2^r - 1), symbols mapped from digit+1
+        /* Encoding is in base (2^r - 1), encodes C-4.
+         * Symbols mapped from digit+1 (so always >= 1).
+         * The [0,0] terminator never appears among encoding digits
+         * because symbols are >= 1, so the decoder's forward scan
+         * for the terminator cannot misidentify an encoding boundary.
          * enc_buf[0..n_slots-1] is MOST-to-LEAST significant */
         uint64_t base = (1ULL << rbits) - 1;
         uint64_t val = 0;
         for (int i = 0; i < n_slots; i++) {
             val = val * base + (enc_buf[i] - 1);
         }
-        return val + 3; /* C = decoded + 3 */
+        return val + 4; /* C = decoded(C-4) + 4 */
     } else {
-        /* Encoding is in base (2^r - 2), symbols mapped via digit table
-         * enc_buf[0..n_slots-1] is MOST-to-LEAST significant */
+        /* Encoding is in base (2^r - 2), symbols mapped via digit table.
+         * Encoding digits skip 0 and x (symbols in {1..x-1, x+1..2^r-1}),
+         * so x never appears as an encoding digit. The decoder's forward
+         * scan for the terminator (x) is therefore unambiguous. */
         uint64_t base = (1ULL << rbits) - 2;
         uint64_t val = 0;
         for (int i = 0; i < n_slots; i++) {
             uint64_t sym = enc_buf[i];
             uint64_t digit;
-            if (sym == 0) {
-                digit = 0; /* prepended 0 */
-            } else if (sym < x) {
+            if (sym < x) {
                 digit = sym - 1;
             } else {
                 digit = sym - 2;
@@ -461,50 +477,28 @@ static uint64_t decode_count(const uint64_t *enc_buf, int n_slots,
     }
 }
 
-/* ============================================================================
- * Update offsets for affected blocks
- * ============================================================================ */
+/* Recompute prefix sums for occupieds and runends (full scan). */
 
-static void update_offsets(cqf_filter_t *cf)
+static inline uint64_t block_of(uint64_t slot)
+{
+    return slot / 64;
+}
+
+static void update_prefix_sums_from(cqf_filter_t *cf, uint64_t first_block)
 {
     const uint64_t *occ = occ_bits_const(cf);
     const uint64_t *run = run_bits_const(cf);
     uint64_t *occ_p = occ_prefix(cf);
     uint64_t *run_p = run_prefix(cf);
-    uint8_t *off = off_array(cf);
     uint64_t nb = cf->num_blocks;
-    uint64_t ns = cf->num_slots;
 
-    uint64_t occ_seen = 0;
-    uint64_t rw = 0;
-    uint64_t rw_consumed = 0;
-    occ_p[0] = 0;
-    run_p[0] = 0;
-
-    for (uint64_t b = 0; b < nb; b++) {
-        uint64_t blk_start = b * CQF_SLOTS_PER_BLOCK;
-        uint64_t blk_occ = __builtin_popcountll(occ[b]);
-
-        occ_seen += blk_occ;
-        occ_p[b + 1] = occ_seen;
+    if (first_block == 0) {
+        occ_p[0] = 0;
+        run_p[0] = 0;
+    }
+    for (uint64_t b = first_block; b < nb; b++) {
+        occ_p[b + 1] = occ_p[b] + __builtin_popcountll(occ[b]);
         run_p[b + 1] = run_p[b] + __builtin_popcountll(run[b]);
-
-        uint64_t o = 0;
-        if (occ_seen > 0) {
-            while (rw < nb) {
-                uint64_t w_pop = __builtin_popcountll(run[rw]);
-                if (rw_consumed + w_pop >= occ_seen)
-                    break;
-                rw++;
-                rw_consumed += w_pop;
-            }
-            uint64_t end = (rw < nb)
-                ? rw * CQF_SLOTS_PER_BLOCK + select64(run[rw], occ_seen - rw_consumed)
-                : ns - 1;
-            if (end > blk_start)
-                o = end - blk_start;
-        }
-        off[b] = (uint8_t)(o > 255 ? 255 : o);
     }
 }
 
@@ -532,38 +526,39 @@ static void shift_range_right(cqf_filter_t *cf, uint64_t from, uint64_t to)
             if (test_bit(run, i - 1)) {
                 set_bit(run, i);
                 clear_bit(run, i - 1);
+            } else {
+                clear_bit(run, i);
             }
             rem_set(tbl, i - 1, rbits, mask, 0);
         }
-        update_offsets(cf);
+        /* Explicitly clear the freed slot (last iteration already cleared it,
+         * but this makes the intent obvious and robust to loop changes). */
+        rem_set(tbl, from, rbits, mask, 0);
+        clear_bit(phys_occ_bits(cf), from);
     } else if (from > to) {
-        uint64_t last_val = rem_get(tbl, ns - 1, rbits, mask);
-        bool last_run = test_bit(run, ns - 1);
-        for (uint64_t i = ns - 1; i > from; i--) {
-            uint64_t v = rem_get(tbl, i - 1, rbits, mask);
-            rem_set(tbl, i, rbits, mask, v);
-            move_phys_occ(cf, i - 1, i);
-            if (test_bit(run, i - 1)) {
-                set_bit(run, i);
-                clear_bit(run, i - 1);
+        /* Wrapped shift: elements [from+1, ns-1, 0, ..., to] shift right by 1.
+         * Walk counterclockwise from 'to' back to 'from+1', copying each
+         * slot from its predecessor.  This frees slot 'from'. */
+        uint64_t count = (to + ns - from) % ns;
+        uint64_t pos = to;
+        for (uint64_t k = 0; k < count; k++) {
+            uint64_t prev = (pos == 0) ? ns - 1 : pos - 1;
+            uint64_t v = rem_get(tbl, prev, rbits, mask);
+            rem_set(tbl, pos, rbits, mask, v);
+            move_phys_occ(cf, prev, pos);
+            if (test_bit(run, prev)) {
+                set_bit(run, pos);
+                clear_bit(run, prev);
+            } else {
+                clear_bit(run, pos);
             }
-            rem_set(tbl, i - 1, rbits, mask, 0);
+            rem_set(tbl, prev, rbits, mask, 0);
+            pos = prev;
         }
-        for (uint64_t i = to; i > 0; i--) {
-            uint64_t v = rem_get(tbl, i - 1, rbits, mask);
-            rem_set(tbl, i, rbits, mask, v);
-            move_phys_occ(cf, i - 1, i);
-            if (test_bit(run, i - 1)) {
-                set_bit(run, i);
-                clear_bit(run, i - 1);
-            }
-            rem_set(tbl, i - 1, rbits, mask, 0);
-        }
-        rem_set(tbl, 0, rbits, mask, last_val);
-        if (last_run) set_bit(run, 0); else clear_bit(run, 0);
-        clear_bit(run, ns - 1);
-        clear_bit(phys_occ_bits(cf), ns - 1);
-        update_offsets(cf);
+        /* Explicitly clear the freed slot (last iteration already cleared it,
+         * but this makes the intent obvious and robust to loop changes). */
+        rem_set(tbl, from, rbits, mask, 0);
+        clear_bit(phys_occ_bits(cf), from);
     }
 }
 
@@ -577,6 +572,7 @@ cqf_filter_t *cqf_filter_create(size_t capacity, uint8_t fp_bits)
     if (fp_bits == 0) fp_bits = CQF_DEFAULT_FINGERPRINT_BITS;
     if (fp_bits < CQF_MIN_FINGERPRINT_BITS) fp_bits = CQF_MIN_FINGERPRINT_BITS;
     if (fp_bits > CQF_MAX_FINGERPRINT_BITS) fp_bits = CQF_MAX_FINGERPRINT_BITS;
+    if (fp_bits < 2) fp_bits = 2;   /* minimum for counter encoding */
 
     uint64_t num_slots = 1;
     while (num_slots < capacity) num_slots *= 2;
@@ -591,6 +587,8 @@ cqf_filter_t *cqf_filter_create(size_t capacity, uint8_t fp_bits)
     /* Fingerprint = (q << rbits) | rem must fit in 64 bits.
      * q has qb bits, rem has rbits bits → need qb + rbits <= 64 */
     if ((uint64_t)qb + rbits > 64) return NULL;
+    if (num_slots > 0 && rbits > 0 && num_slots > UINT64_MAX / rbits)
+        return NULL;
     uint64_t total_remainder_bits = num_slots * rbits;
     uint64_t remainder_words = (total_remainder_bits + 63) / 64;
     /* Assert invariants: num_slots must be a multiple of 64 (block size) */
@@ -658,7 +656,7 @@ static bool cqf_decode_entry(const cqf_filter_t *cf,
 cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
 {
     if (!cf) return CQF_ERR_INVALID_PARAM;
-    if (cf->count >= cf->num_slots * 16) return CQF_ERR_FULL;
+    if (phys_occ_count(cf) >= cf->num_slots) return CQF_ERR_FULL;
 
     uint64_t q = (hash >> cf->remainder_bits) & (cf->num_slots - 1);
     uint64_t rem = hash & cf->remainder_mask;
@@ -678,25 +676,33 @@ cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
         uint64_t s = select_run_fast(cf, rk);
 
         /* If occ[q] is not set, create a new run for q.
-         * The physical entry goes right after the previous runend
-         * (s+1, or slot 0 for the very first run).
-         * Circular: find a free slot via phys_occ to absorb shift overflow. */
+         * Always insert right after the rk-th runend (s) to maintain
+         * the sorted order of runs. Using ins_pos=q when q>s can place
+         * the new run after later quotients' runs, breaking rank/select. */
         if (!test_bit(occ, q)) {
-            uint64_t total_occ_rk = rank_occ_fast(cf, cf->num_slots - 1);
-            uint64_t last_slot_occ = total_occ_rk > 0
-                ? select_run_fast(cf, total_occ_rk)
-                : s;
-            uint64_t ins_pos = (rk == 0) ? 0 : ((s + 1) % cf->num_slots);
-            uint64_t scan_start = (last_slot_occ + 1) % cf->num_slots;
-            uint64_t free_slot = scan_start;
+            uint64_t ins_pos;
+            uint64_t total_occ = rank_occ_fast(cf, cf->num_slots - 1);
+
+            if (total_occ == 0) {
+                ins_pos = 0;
+            } else if (rk == 0) {
+                /* q is smaller than all existing quotients.
+                 * Insert at the current start of the first run
+                 * (the cluster start) to keep runs in sorted order. */
+                ins_pos = run_start_cqf(cf, 1);
+            } else {
+                ins_pos = (s + 1) % cf->num_slots;
+            }
+
+            /* Find first unused slot from ins_pos onward */
+            uint64_t free_slot;
             {
-                uint64_t n = scan_start;
-                while (n < cf->num_slots && !slot_is_free(cf, n)) n++;
-                if (n >= cf->num_slots) {
-                    n = 0;
-                    while (n < scan_start && !slot_is_free(cf, n)) n++;
-                    if (n >= scan_start) return CQF_ERR_FULL;
+                uint64_t n = ins_pos;
+                for (uint64_t tries = 0; tries < cf->num_slots; tries++) {
+                    if (slot_is_free(cf, n)) break;
+                    n = (n + 1) % cf->num_slots;
                 }
+                if (!slot_is_free(cf, n)) return CQF_ERR_FULL;
                 free_slot = n;
             }
             if (ins_pos != free_slot)
@@ -706,15 +712,19 @@ cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
             set_bit(run, ins_pos);
             set_bit(occ, q);
             cf->count++;
-            cf->distinct_count++;
-            update_offsets(cf);
+            if (cf->distinct_count < UINT64_MAX) cf->distinct_count++;
+            {
+                uint64_t min_b = block_of(q);
+                if (block_of(ins_pos) < min_b) min_b = block_of(ins_pos);
+                if (block_of(free_slot) < min_b) min_b = block_of(free_slot);
+                if (ins_pos > free_slot) min_b = 0;
+                update_prefix_sums_from(cf, min_b);
+            }
             return CQF_OK;
         }
 
         /* Existing run: find boundaries */
-        rstart = (rk > 1)
-            ? select_run_fast(cf, rk - 1) + 1
-            : 0;
+        rstart = run_start_cqf(cf, rk);
         rend = s;
     }
 
@@ -723,91 +733,93 @@ cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
         uint64_t scan_pos = rstart;
         uint64_t dec_rem, dec_cnt;
         uint64_t ins_pos = (rend + 1) % cf->num_slots;
-        bool wrapped = (rstart > rend);
-        bool wrapped_once = false;
+        uint64_t run_len = (rend >= rstart) ? rend - rstart + 1
+                                            : cf->num_slots - rstart + rend + 1;
+        uint64_t consumed = 0;
 
-        while (1) {
-            if (!wrapped && scan_pos > rend) break;
-            if (wrapped && scan_pos < rstart && scan_pos > rend) break;
+        while (consumed < run_len) {
             uint64_t saved_pos = scan_pos;
-            if (!cqf_decode_entry(cf, rend, &scan_pos, &dec_rem, &dec_cnt)) {
-                if (wrapped && !wrapped_once) {
-                    /* First segment [rstart, ns-1] exhausted before
-                     * reaching ns. Wrap to 0 for second segment [0, rend]. */
-                    scan_pos = 0;
-                    wrapped_once = true;
-                    continue;
-                }
+            if (!cqf_decode_entry(cf, rend, &scan_pos, &dec_rem, &dec_cnt))
                 break;
-            }
-            if (wrapped && !wrapped_once && scan_pos >= cf->num_slots) {
-                scan_pos = 0;
-                wrapped_once = true;
-            }
+            consumed += (scan_pos - saved_pos + cf->num_slots) % cf->num_slots;
             if (dec_rem == rem) {
                 /* Found: increment counter */
                 uint64_t new_count = dec_cnt + 1;
                 if (new_count == 0) return CQF_ERR_OVERFLOW;
                 uint64_t new_slots = cqf_enc_slots(new_count, rem, rbits);
-                uint64_t old_slots = scan_pos - saved_pos;
+                if (new_slots == UINT64_MAX) return CQF_ERR_OVERFLOW;
+                uint64_t old_slots = (scan_pos - saved_pos + cf->num_slots) % cf->num_slots;
 
                 if (new_slots == old_slots) {
                     if (new_count > 2) {
                         uint64_t new_enc[CQF_ENC_BUF];
                         int n = cqf_encode(new_count, rem, rbits, new_enc, CQF_ENC_BUF);
+                        if (n < 0) return CQF_ERR_OVERFLOW;
                         if (n > 0) {
-                            if (rem == 0 && dec_cnt >= 3) {
+                            uint64_t ns_enc = cf->num_slots;
+                            if (rem == 0 && dec_cnt > 3) {
+                                /* Paper encoding: [0, enc..., 0, 0]. Update at offset 1. */
                                 for (int e = 0; e < n; e++)
-                                    rem_set(tbl, saved_pos + 2 + (uint64_t)e, rbits, mask, new_enc[e]);
+                                    rem_set(tbl, (saved_pos + 1 + (uint64_t)e) % ns_enc, rbits, mask, new_enc[e]);
                             } else if (rem != 0 && dec_cnt > 2) {
+                                /* [x, 0, enc..., x]. Symbols start at offset 2. */
                                 for (int e = 0; e < n; e++)
-                                    rem_set(tbl, saved_pos + 1 + (uint64_t)e, rbits, mask, new_enc[e]);
+                                    rem_set(tbl, (saved_pos + 2 + (uint64_t)e) % ns_enc, rbits, mask, new_enc[e]);
                             }
                         }
                     }
                     cf->count++;
-                    update_offsets(cf);
+                    /* No occ/run bit changes — only remainder data updated.
+                     * Prefix sums are unaffected. */
                     return CQF_OK;
                 }
 
-                /* Resize entry: shift subsequent data */
+                /* Resize entry: shift subsequent data. */
                 uint64_t ns_local = cf->num_slots;
                 uint64_t data_after = saved_pos + old_slots;
                 uint64_t new_data_start = saved_pos + new_slots;
-                uint64_t shift_limit;
-                if (new_slots < old_slots) {
-                    shift_limit = rend;
-                } else {
-                    uint64_t total_occ_rk = rank_occ_fast(cf, ns_local - 1);
-                    shift_limit = total_occ_rk > 0
-                        ? select_run_fast(cf, total_occ_rk)
-                        : rend;
-                }
+                uint64_t total_occ_rk = rank_occ_fast(cf, ns_local - 1);
+                uint64_t shift_limit = total_occ_rk > 0
+                    ? select_run_fast(cf, total_occ_rk)
+                    : rend;
 
-                /* Tail slots: distance from data_after to shift_limit (inclusive).
-                 * For wrapped runs, use circular distance; for non-wrapped, linear. */
+                /* Tail slots: number of used slots from data_after to shift_limit.
+                 * When data_after points right past shift_limit (entry ends at
+                 * last runend), there is nothing to shift. */
                 uint64_t tail_slots;
-                if (rstart <= rend) {
-                    tail_slots = (data_after <= shift_limit) ? shift_limit - data_after + 1 : 0;
+                uint64_t da_mod = data_after % ns_local;
+                uint64_t after_limit = (shift_limit + 1) % ns_local;
+                if (da_mod == after_limit) {
+                    tail_slots = 0;
+                } else if (da_mod <= shift_limit) {
+                    tail_slots = shift_limit - da_mod + 1;
                 } else {
-                    uint64_t da_mod = data_after % ns_local;
-                    uint64_t sl_mod = shift_limit % ns_local;
-                    if (da_mod <= sl_mod)
-                        tail_slots = sl_mod - da_mod + 1;
-                    else
-                        tail_slots = ns_local - da_mod + sl_mod + 1;
+                    tail_slots = ns_local - da_mod + shift_limit + 1;
                 }
 
-                /* Fullness check: expansion must not exceed capacity */
+                /* Fullness check: expansion must have enough free slots. */
                 if (new_slots > old_slots) {
-                    uint64_t check_last = new_data_start + tail_slots;
-                    if (rstart <= rend && check_last > 0 && check_last > ns_local)
+                    uint64_t expansion = new_slots - old_slots;
+                    uint64_t scan_from = (shift_limit + 1) % ns_local;
+                    uint64_t found = 0;
+                    for (uint64_t s = 0; s < ns_local && found < expansion; s++) {
+                        if (slot_is_free(cf, (scan_from + s) % ns_local))
+                            found++;
+                        else
+                            found = 0;
+                    }
+                    if (found < expansion)
                         return CQF_ERR_FULL;
                 }
 
                 if (tail_slots > 0) {
                     if (new_data_start < data_after) {
-                        /* Contraction: shift left */
+                        /* Contraction: shift left. Iterate FORWARD because
+                         * dst = src - gap (dst < src). Forward iteration
+                         * reads each source before any destination overwrites
+                         * it (standard memmove logic). Safe because data is
+                         * packed contiguously from slot 0, so shift ranges
+                         * don't wrap around the circular buffer. */
                         for (uint64_t k = 0; k < tail_slots; k++) {
                             uint64_t src = (data_after + k) % ns_local;
                             uint64_t dst = (new_data_start + k) % ns_local;
@@ -818,9 +830,11 @@ cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
                             } else {
                                 clear_bit(run, dst);
                             }
+                            rem_set(tbl, src, rbits, mask, 0);
+                            clear_bit(phys_occ_bits(cf), src);
                         }
                     } else {
-                        /* Expansion: shift right */
+                        /* Expansion: shift right, iterate backward */
                         for (uint64_t k = tail_slots; k > 0; k--) {
                             uint64_t src = (data_after + k - 1) % ns_local;
                             uint64_t dst = (new_data_start + k - 1) % ns_local;
@@ -831,61 +845,82 @@ cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
                             } else {
                                 clear_bit(run, dst);
                             }
+                            rem_set(tbl, src, rbits, mask, 0);
+                            clear_bit(phys_occ_bits(cf), src);
                         }
+                    }
+                }
+
+                /* Clear stale gap slots between shifted tail and old entry end.
+                 * After contraction, the shift moved tail_slots items to
+                 * [new_data_start, new_data_start + tail_slots - 1]. If
+                 * tail_slots < old_slots - new_slots, there are gap slots at
+                 * [new_data_start + tail_slots, data_after - 1] that were part
+                 * of the old entry's footprint but never overwritten. */
+                if (new_data_start < data_after &&
+                    tail_slots < old_slots - new_slots) {
+                    uint64_t gap_count = old_slots - new_slots - tail_slots;
+                    for (uint64_t p = 0; p < gap_count; p++) {
+                        uint64_t pos = (new_data_start + tail_slots + p) % ns_local;
+                        rem_set(tbl, pos, rbits, mask, 0);
+                        clear_bit(run, pos);
+                        clear_bit(phys_occ_bits(cf), pos);
                     }
                 }
 
                 /* Clear old entry area — only the new entry's footprint.
                  * Shifted tail data beyond new_data_start is preserved. */
-                for (uint64_t p = saved_pos; p < new_data_start; p++) {
-                    rem_set(tbl, p, rbits, mask, 0);
-                    clear_bit(run, p);
-                    clear_bit(phys_occ_bits(cf), p);
+                for (uint64_t p = 0; p < new_data_start - saved_pos; p++) {
+                    uint64_t pos = (saved_pos + p) % ns_local;
+                    rem_set(tbl, pos, rbits, mask, 0);
+                    clear_bit(run, pos);
+                    clear_bit(phys_occ_bits(cf), pos);
                 }
 
                 /* Write new entry with updated count */
-                uint64_t slots_written = cqf_write_entry(tbl, saved_pos, rem, new_count, rbits, mask);
-                for (uint64_t p = saved_pos; p < saved_pos + slots_written; p++)
-                    track_phys_occ(cf, p, rem_get(tbl, p, rbits, mask));
+                uint64_t slots_written = cqf_write_entry(tbl, saved_pos, rem, new_count, rbits, mask, ns_local);
+                if (slots_written == 0) return CQF_ERR_OVERFLOW;
+                for (uint64_t p = 0; p < slots_written; p++) {
+                    uint64_t pos = (saved_pos + p) % ns_local;
+                    track_phys_occ(cf, pos, rem_get(tbl, pos, rbits, mask));
+                }
 
-                /* Update runend: the shift already moved all run bits,
-                 * including this run's runend. Just ensure the bit is
-                 * set at the correct new position. */
+                /* Update runend: if rend was NOT overwritten by the shift
+                 * destination, update manually. The shift destination is
+                 * [new_data_start, new_data_start + tail_slots - 1]. */
+                uint64_t rend_in_dst_ins;
                 {
-                    uint64_t new_rend = (rend + new_slots >= old_slots)
-                        ? (rend - old_slots + new_slots) % ns_local
-                        : (rend - old_slots + new_slots + ns_local) % ns_local;
-                    clear_bit(run, new_rend);
+                    uint64_t dst_start = new_data_start % ns_local;
+                    uint64_t dst_end = (new_data_start + tail_slots - 1) % ns_local;
+                    if (tail_slots == 0) {
+                        rend_in_dst_ins = false;
+                    } else if (dst_start <= dst_end) {
+                        rend_in_dst_ins = (rend >= dst_start && rend <= dst_end);
+                    } else {
+                        rend_in_dst_ins = (rend >= dst_start || rend <= dst_end);
+                    }
+                }
+                if (!rend_in_dst_ins) {
+                    clear_bit(run, rend);
+                }
+                /* Always recompute and set the new runend. */
+                uint64_t new_rend;
+                {
+                    uint64_t old_len = (rend >= rstart) ? rend - rstart + 1
+                                                        : ns_local - rstart + rend + 1;
+                    uint64_t new_len = old_len + new_slots - old_slots;
+                    new_rend = (rstart + new_len - 1) % ns_local;
                     set_bit(run, new_rend);
                 }
 
-                /* Clear stale slots (contraction) */
-                if (new_slots < old_slots) {
-                    uint64_t new_last_slot = tail_slots > 0
-                        ? (new_data_start + tail_slots - 1) % ns_local
-                        : (new_data_start - 1) % ns_local;
-                    if (new_last_slot + 1 <= shift_limit) {
-                        for (uint64_t p = new_last_slot + 1; p <= shift_limit; p++) {
-                            rem_set(tbl, p, rbits, mask, 0);
-                            clear_bit(run, p);
-                            clear_bit(phys_occ_bits(cf), p);
-                        }
-                    } else if (new_last_slot + 1 < ns_local || shift_limit > 0) {
-                        for (uint64_t p = new_last_slot + 1; p < ns_local; p++) {
-                            rem_set(tbl, p, rbits, mask, 0);
-                            clear_bit(run, p);
-                            clear_bit(phys_occ_bits(cf), p);
-                        }
-                        for (uint64_t p = 0; p <= shift_limit; p++) {
-                            rem_set(tbl, p, rbits, mask, 0);
-                            clear_bit(run, p);
-                            clear_bit(phys_occ_bits(cf), p);
-                        }
-                    }
-                }
-
                 cf->count++;
-                update_offsets(cf);
+                {
+                    uint64_t min_b = block_of(saved_pos);
+                    if (block_of(rstart) < min_b) min_b = block_of(rstart);
+                    if (block_of(rend) < min_b) min_b = block_of(rend);
+                    if (block_of(new_rend) < min_b) min_b = block_of(new_rend);
+                    update_prefix_sums_from(cf, min_b);
+                }
                 return CQF_OK;
             }
             if (dec_rem > rem) {
@@ -898,33 +933,34 @@ cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
         /* Not found: insert new distinct entry at sorted position.
          * Scan for a free slot (circular) to absorb the shift overflow. */
         {
-            uint64_t total_occ_rk = rank_occ_fast(cf, cf->num_slots - 1);
-            uint64_t last_occ_rend = total_occ_rk > 0
-                ? select_run_fast(cf, total_occ_rk)
-                : rend;
-            uint64_t scan_start = (last_occ_rend + 1) % cf->num_slots;
-            uint64_t free_slot = scan_start;
+            uint64_t free_slot;
             {
-                uint64_t n = scan_start;
-                while (n < cf->num_slots && !slot_is_free(cf, n)) n++;
-                if (n >= cf->num_slots) {
-                    n = 0;
-                    while (n < scan_start && !slot_is_free(cf, n)) n++;
-                    if (n >= scan_start) return CQF_ERR_FULL;
+                uint64_t n = ins_pos;
+                for (uint64_t tries = 0; tries < cf->num_slots; tries++) {
+                    if (slot_is_free(cf, n)) break;
+                    n = (n + 1) % cf->num_slots;
                 }
+                if (!slot_is_free(cf, n)) return CQF_ERR_FULL;
                 free_slot = n;
             }
             if (ins_pos != free_slot)
                 shift_range_right(cf, ins_pos, free_slot);
             rem_set(tbl, ins_pos, rbits, mask, rem);
             track_phys_occ(cf, ins_pos, rem);
-            if ((rend + 1) % cf->num_slots == ins_pos) {
-                clear_bit(run, rend);
-                set_bit(run, ins_pos);
-            }
+            /* The shift moved the old runend from rend to (rend+1)%ns.
+             * Clear the stale bit and set the new runend. */
+            clear_bit(run, rend);
+            set_bit(run, (rend + 1) % cf->num_slots);
             cf->count++;
-            cf->distinct_count++;
-            update_offsets(cf);
+            if (cf->distinct_count < UINT64_MAX) cf->distinct_count++;
+            {
+                uint64_t min_b = block_of(q);
+                if (block_of(ins_pos) < min_b) min_b = block_of(ins_pos);
+                if (block_of(rend) < min_b) min_b = block_of(rend);
+                if (block_of(free_slot) < min_b) min_b = block_of(free_slot);
+                if (ins_pos > free_slot) min_b = 0;
+                update_prefix_sums_from(cf, min_b);
+            }
             return CQF_OK;
         }
     }
@@ -959,32 +995,20 @@ cqf_err_t cqf_filter_delete(cqf_filter_t *cf, uint64_t hash)
     /* Scan run using unified cqf_decode_entry (supports wrapped runs) */
     {
         uint64_t scan_pos = rstart;
-        bool wrapped = (rstart > rend);
-        bool wrapped_once = false;
         uint64_t ns = cf->num_slots;
         uint64_t dec_rem, dec_cnt;
-
-        while (true) {
-            if (!wrapped && scan_pos > rend) break;
-            if (wrapped && scan_pos < rstart && scan_pos > rend) break;
-
+        uint64_t run_len = (rend >= rstart) ? rend - rstart + 1
+                                            : ns - rstart + rend + 1;
+        uint64_t consumed = 0;
+        while (consumed < run_len) {
             uint64_t saved_pos = scan_pos;
-            if (!cqf_decode_entry(cf, rend, &scan_pos, &dec_rem, &dec_cnt)) {
-                if (wrapped && !wrapped_once) {
-                    scan_pos = 0;
-                    wrapped_once = true;
-                    continue;
-                }
+            if (!cqf_decode_entry(cf, rend, &scan_pos, &dec_rem, &dec_cnt))
                 break;
-            }
-            if (wrapped && !wrapped_once && scan_pos >= ns) {
-                scan_pos = 0;
-                wrapped_once = true;
-            }
+            consumed += (scan_pos - saved_pos + ns) % ns;
             if (dec_rem == rem) {
                 found_i = saved_pos;
                 old_count = dec_cnt;
-                old_slots = scan_pos - saved_pos;
+                old_slots = (scan_pos - saved_pos + cf->num_slots) % cf->num_slots;
                 goto delete_found;
             }
             if (dec_rem > rem) break;
@@ -997,27 +1021,36 @@ delete_found:
     uint64_t new_count = old_count - 1;
 
     if (new_count == 0) {
-        /* Remove the entry entirely: shift all data after the entry
-         * left by old_slots to close the gap. */
+        /* Remove the entry entirely: shift ALL subsequent data (including
+         * later runs) left by old_slots to keep the array packed. */
         uint64_t ns_local = cf->num_slots;
         uint64_t *pocc = phys_occ_bits(cf);
         uint64_t data_after = found_i + old_slots;
 
-        /* Distance from data_after to rend (inclusive).
-         * For non-wrapped runs, if data_after > rend there is no tail data.
-         * For wrapped runs, compute circular distance. */
+        /* Full shift range */
+        uint64_t total_occ_rk = rank_occ_fast(cf, ns_local - 1);
+        uint64_t last_rend = total_occ_rk > 0
+            ? select_run_fast(cf, total_occ_rk)
+            : rend;
+
         uint64_t tail_slots;
-        if (rstart <= rend) {
-            tail_slots = (data_after <= rend) ? rend - data_after + 1 : 0;
-        } else {
-            uint64_t da_mod = data_after % ns_local;
-            if (da_mod <= rend)
-                tail_slots = rend - da_mod + 1;
-            else
-                tail_slots = ns_local - da_mod + rend + 1;
+        uint64_t da_mod = data_after % ns_local;
+        {
+            uint64_t after_limit = (last_rend + 1) % ns_local;
+            if (da_mod == after_limit) {
+                tail_slots = 0;
+            } else if (da_mod <= last_rend) {
+                tail_slots = last_rend - da_mod + 1;
+            } else {
+                tail_slots = ns_local - da_mod + last_rend + 1;
+            }
         }
 
         if (tail_slots > 0) {
+            /* Shift left (contraction). Iterate FORWARD because dst < src.
+             * so each destination is at a lower index than its source. Processing
+             * lower indices first ensures we read each source before overwriting
+             * it with a previous destination's data. */
             for (uint64_t k = 0; k < tail_slots; k++) {
                 uint64_t src = (data_after + k) % ns_local;
                 uint64_t dst = (found_i + k) % ns_local;
@@ -1030,96 +1063,89 @@ delete_found:
                 } else {
                     clear_bit(run, dst);
                 }
+                rem_set(tbl, src, rbits, mask, 0);
+                clear_bit(pocc, src);
             }
         }
 
-        /* Clear stale slots at the old end of the run (supports wrapped runs) */
-        uint64_t stale_start = tail_slots > 0
-            ? (found_i + tail_slots) % ns_local
-            : found_i;
-        uint64_t stale_end = rend;
-        if (tail_slots > 0) {
-            if (stale_start <= stale_end) {
-                for (uint64_t p = stale_start; p <= stale_end; p++) {
-                    rem_set(tbl, p, rbits, mask, (uint64_t)0);
-                    clear_bit(run, p);
-                    clear_bit(pocc, p);
-                }
+        /* Clear the gap: old entry slots not overwritten by the shift.
+         * Shift destination covers [found_i, found_i + tail_slots - 1].
+         * Remaining entry slots [found_i + tail_slots, data_after - 1]
+         * need clearing when old_slots > tail_slots. */
+        {
+            uint64_t gap = (old_slots > tail_slots) ? old_slots - tail_slots : 0;
+            for (uint64_t p = 0; p < gap; p++) {
+                uint64_t pos = (found_i + tail_slots + p) % ns_local;
+                rem_set(tbl, pos, rbits, mask, 0);
+                clear_bit(run, pos);
+                clear_bit(pocc, pos);
+            }
+        }
+
+        /* Handle run emptiness and runend.
+         * The shift moved tail data into [found_i, found_i + tail_slots - 1].
+         * If rend falls within that destination range, the shift already
+         * placed a new run bit there — do NOT clear it.
+         * Otherwise, rend's run bit is stale and must be removed/updated. */
+        uint64_t rend_in_dst;
+        {
+            uint64_t dst_start = found_i % ns_local;
+            uint64_t dst_end = (found_i + tail_slots - 1) % ns_local;
+            if (tail_slots == 0) {
+                rend_in_dst = false;
+            } else if (dst_start <= dst_end) {
+                rend_in_dst = (rend >= dst_start && rend <= dst_end);
             } else {
-                for (uint64_t p = stale_start; p < ns_local; p++) {
-                    rem_set(tbl, p, rbits, mask, (uint64_t)0);
-                    clear_bit(run, p);
-                    clear_bit(pocc, p);
-                }
-                for (uint64_t p = 0; p <= stale_end; p++) {
-                    rem_set(tbl, p, rbits, mask, (uint64_t)0);
-                    clear_bit(run, p);
-                    clear_bit(pocc, p);
-                }
+                rend_in_dst = (rend >= dst_start || rend <= dst_end);
             }
         }
 
-        /* Check if run is now empty.
-         * For wrapped runs, rstart == found_i alone isn't sufficient;
-         * also check that no data remains via circular distance. */
-        uint64_t full_distance = (rstart <= rend)
-            ? rend - rstart + 1
-            : ns_local - rstart + rend + 1;
-        bool run_empty = (old_slots >= full_distance);
-        if (run_empty) {
+        uint64_t old_len = (rend >= rstart) ? rend - rstart + 1
+                                           : ns_local - rstart + rend + 1;
+        uint64_t new_rend = UINT64_MAX;
+        if (old_slots >= old_len) {
+            /* Run is empty. */
+            if (!rend_in_dst)
+                clear_bit(run, rend);
             clear_bit(occ, q);
-            /* Clear the run bit — the entire run is being removed */
-            if (rstart <= rend) {
-                for (uint64_t p = rstart; p <= rend; p++)
-                    clear_bit(run, p);
-            } else {
-                for (uint64_t p = rstart; p < ns_local; p++)
-                    clear_bit(run, p);
-                for (uint64_t p = 0; p <= rend; p++)
-                    clear_bit(run, p);
-            }
         } else {
-            /* New runend: the last slot of the shifted run */
-            uint64_t new_rend;
-            if (tail_slots > 0)
-                new_rend = (found_i + tail_slots - 1) % ns_local;
-            else if (found_i > 0)
-                new_rend = found_i - 1;
-            else
-                new_rend = ns_local - 1;
-            /* Clear all run bits in the old range, set at new_rend */
-            if (rstart <= rend) {
-                for (uint64_t p = rstart; p <= rend; p++)
-                    clear_bit(run, p);
-            } else {
-                for (uint64_t p = rstart; p < ns_local; p++)
-                    clear_bit(run, p);
-                for (uint64_t p = 0; p <= rend; p++)
-                    clear_bit(run, p);
+            /* Run still has entries. */
+            if (!rend_in_dst) {
+                clear_bit(run, rend);
             }
+            uint64_t new_len = old_len - old_slots;
+            new_rend = (rstart + new_len - 1) % ns_local;
             set_bit(run, new_rend);
         }
+        if (cf->distinct_count > 0) cf->distinct_count--;
         cf->count--;
-        if (run_empty) cf->distinct_count--;
-        update_offsets(cf);
+        {
+            uint64_t min_b = block_of(q);
+            if (block_of(rstart) < min_b) min_b = block_of(rstart);
+            if (new_rend != UINT64_MAX && block_of(new_rend) < min_b)
+                min_b = block_of(new_rend);
+            update_prefix_sums_from(cf, min_b);
+        }
         return CQF_OK;
     }
 
     uint64_t new_slots = cqf_enc_slots(new_count, rem, rbits);
+    if (new_slots == UINT64_MAX) return CQF_ERR_OVERFLOW;
 
     if (new_slots == old_slots && old_count > 2) {
         /* Same size — just update encoding */
         uint64_t new_enc[CQF_ENC_BUF];
         int n = cqf_encode(new_count, rem, rbits, new_enc, CQF_ENC_BUF);
+        if (n < 0) return CQF_ERR_OVERFLOW;
         if (n > 0) {
-            if (rem == 0 && old_count >= 3) {
-                /* For x=0: layout is [0, 0, enc..., 0, 0].
-                 * First enc symbol is at found_i + 2 (after leading 0). */
+            if (rem == 0 && old_count > 3) {
+                /* Paper encoding: [0, enc..., 0, 0]. Update at offset 1. */
                 for (int e = 0; e < n; e++)
-                    rem_set(tbl, found_i + 2 + (uint64_t)e, rbits, mask, new_enc[e]);
+                    rem_set(tbl, (found_i + 1 + (uint64_t)e) % cf->num_slots, rbits, mask, new_enc[e]);
             } else if (rem != 0 && old_count > 2) {
+                /* [x, 0, enc..., x]. Symbols start at offset 2. */
                 for (int e = 0; e < n; e++)
-                    rem_set(tbl, found_i + 1 + (uint64_t)e, rbits, mask, new_enc[e]);
+                    rem_set(tbl, (found_i + 2 + (uint64_t)e) % cf->num_slots, rbits, mask, new_enc[e]);
             }
         }
         cf->count--;
@@ -1137,30 +1163,30 @@ delete_found:
     uint64_t data_after = found_i + old_slots;
     uint64_t new_data_start = found_i + new_slots;
 
-    /* Tail slots: distance from data_after to shift_limit (inclusive).
-     * For wrapped runs, use circular distance; for non-wrapped, linear. */
+    /* Tail slots: number of used slots from data_after to shift_limit.
+     * When data_after points right past shift_limit, there is nothing to shift. */
     uint64_t tail_slots;
-    if (rstart <= rend) {
-        tail_slots = (data_after <= shift_limit) ? shift_limit - data_after + 1 : 0;
-    } else {
+    {
         uint64_t da_mod = data_after % ns;
-        uint64_t sl_mod = shift_limit % ns;
-        if (da_mod <= sl_mod)
-            tail_slots = sl_mod - da_mod + 1;
-        else
-            tail_slots = ns - da_mod + sl_mod + 1;
+        uint64_t after_limit = (shift_limit + 1) % ns;
+        if (da_mod == after_limit) {
+            tail_slots = 0;
+        } else if (da_mod <= shift_limit) {
+            tail_slots = shift_limit - da_mod + 1;
+        } else {
+            tail_slots = ns - da_mod + shift_limit + 1;
+        }
     }
 
     /* Shift data after the entry.
-     * Contraction shifts only within the current run.
-     * Expansion shifts all subsequent data right. */
+     * Contraction iterates FORWARD (dst < src, process low indices first).
+     * Expansion iterates backward (dst > src, process high indices first). */
     if (tail_slots > 0) {
-        uint64_t ns_local = ns;
         if (new_data_start < data_after) {
-            /* Contraction: shift left, iterate forward */
+            /* Contraction: shift left, iterate forward (dst < src) */
             for (uint64_t k = 0; k < tail_slots; k++) {
-                uint64_t src = (data_after + k) % ns_local;
-                uint64_t dst = (new_data_start + k) % ns_local;
+                uint64_t src = (data_after + k) % ns;
+                uint64_t dst = (new_data_start + k) % ns;
                 rem_set(tbl, dst, rbits, mask,
                         rem_get(tbl, src, rbits, mask));
                 move_phys_occ(cf, src, dst);
@@ -1170,12 +1196,14 @@ delete_found:
                 } else {
                     clear_bit(run, dst);
                 }
+                rem_set(tbl, src, rbits, mask, 0);
+                clear_bit(phys_occ_bits(cf), src);
             }
         } else {
             /* Expansion: shift right, iterate backward */
             for (uint64_t k = tail_slots; k > 0; k--) {
-                uint64_t src = (data_after + k - 1) % ns_local;
-                uint64_t dst = (new_data_start + k - 1) % ns_local;
+                uint64_t src = (data_after + k - 1) % ns;
+                uint64_t dst = (new_data_start + k - 1) % ns;
                 rem_set(tbl, dst, rbits, mask,
                         rem_get(tbl, src, rbits, mask));
                 move_phys_occ(cf, src, dst);
@@ -1185,62 +1213,79 @@ delete_found:
                 } else {
                     clear_bit(run, dst);
                 }
+                rem_set(tbl, src, rbits, mask, 0);
+                clear_bit(phys_occ_bits(cf), src);
             }
+        }
+    }
+
+    /* Clear stale gap slots between shifted tail and old entry end. */
+    if (new_data_start < data_after &&
+        tail_slots < old_slots - new_slots) {
+        uint64_t gap_count = old_slots - new_slots - tail_slots;
+        for (uint64_t p = 0; p < gap_count; p++) {
+            uint64_t pos = (new_data_start + tail_slots + p) % ns;
+            rem_set(tbl, pos, rbits, mask, 0);
+            clear_bit(run, pos);
+            clear_bit(phys_occ_bits(cf), pos);
         }
     }
 
     /* Clear old entry area — only the new entry's footprint.
      * Shifted tail data beyond new_data_start is preserved. */
-    for (uint64_t p = found_i; p < new_data_start; p++) {
-        rem_set(tbl, p, rbits, mask, (uint64_t)0);
-        clear_bit(run, p);
-        clear_bit(phys_occ_bits(cf), p);
+    for (uint64_t p = 0; p < new_data_start - found_i; p++) {
+        uint64_t pos = (found_i + p) % ns;
+        rem_set(tbl, pos, rbits, mask, (uint64_t)0);
+        clear_bit(run, pos);
+        clear_bit(phys_occ_bits(cf), pos);
     }
 
     /* Write new entry with updated count */
-    uint64_t slots_written = cqf_write_entry(tbl, found_i, rem, new_count, rbits, mask);
-    for (uint64_t p = found_i; p < found_i + slots_written; p++)
-        track_phys_occ(cf, p, rem_get(tbl, p, rbits, mask));
-
-    /* Update runend for the current run.
-     * The shift loop already moved all run bits, including this run's
-     * runend from rend to rend - old_slots + new_slots.  We only need
-     * to ensure the run bit is set at the correct new position. */
-    {
-        uint64_t new_rend = (rend + new_slots >= old_slots)
-            ? (rend - old_slots + new_slots) % ns
-            : (rend - old_slots + new_slots + ns) % ns;
-        clear_bit(run, new_rend);
-        set_bit(run, new_rend);
+    uint64_t slots_written = cqf_write_entry(tbl, found_i, rem, new_count, rbits, mask, ns);
+    if (slots_written == 0) return CQF_ERR_OVERFLOW;
+    for (uint64_t p = 0; p < slots_written; p++) {
+        uint64_t pos = (found_i + p) % ns;
+        track_phys_occ(cf, pos, rem_get(tbl, pos, rbits, mask));
     }
 
-    /* Clear stale slots at end (contraction only) */
-    if (new_slots < old_slots) {
-        uint64_t new_last_slot = tail_slots > 0
-            ? (new_data_start + tail_slots - 1) % ns
-            : (new_data_start - 1) % ns;
-        if (new_last_slot + 1 <= shift_limit) {
-            for (uint64_t p = new_last_slot + 1; p <= shift_limit; p++) {
-                rem_set(tbl, p, rbits, mask, (uint64_t)0);
-                clear_bit(run, p);
-                clear_bit(phys_occ_bits(cf), p);
+    /* Update runend: if rend was NOT overwritten by the shift destination,
+     * update manually. The shift destination is
+     * [new_data_start, new_data_start + tail_slots - 1]. */
+    uint64_t new_rend;
+    {
+        uint64_t rend_in_dst_del;
+        {
+            uint64_t dst_start = new_data_start % ns;
+            uint64_t dst_end = (new_data_start + tail_slots - 1) % ns;
+            if (tail_slots == 0) {
+                rend_in_dst_del = false;
+            } else if (dst_start <= dst_end) {
+                rend_in_dst_del = (rend >= dst_start && rend <= dst_end);
+            } else {
+                rend_in_dst_del = (rend >= dst_start || rend <= dst_end);
             }
-        } else if (new_last_slot + 1 < ns || shift_limit > 0) {
-            for (uint64_t p = new_last_slot + 1; p < ns; p++) {
-                rem_set(tbl, p, rbits, mask, (uint64_t)0);
-                clear_bit(run, p);
-                clear_bit(phys_occ_bits(cf), p);
-            }
-            for (uint64_t p = 0; p <= shift_limit; p++) {
-                rem_set(tbl, p, rbits, mask, (uint64_t)0);
-                clear_bit(run, p);
-                clear_bit(phys_occ_bits(cf), p);
-            }
+        }
+        if (!rend_in_dst_del) {
+            clear_bit(run, rend);
+        }
+        /* Always recompute and set the new runend for q's run. */
+        {
+            uint64_t old_len = (rend >= rstart) ? rend - rstart + 1
+                                               : ns - rstart + rend + 1;
+            uint64_t new_len = old_len + new_slots - old_slots;
+            new_rend = (rstart + new_len - 1) % ns;
+            set_bit(run, new_rend);
         }
     }
 
     cf->count--;
-    update_offsets(cf);
+    {
+        uint64_t min_b = block_of(q);
+        if (block_of(rstart) < min_b) min_b = block_of(rstart);
+        if (block_of(found_i) < min_b) min_b = block_of(found_i);
+        if (block_of(new_rend) < min_b) min_b = block_of(new_rend);
+        update_prefix_sums_from(cf, min_b);
+    }
     return CQF_OK;
 }
 
@@ -1261,26 +1306,17 @@ bool cqf_filter_lookup(const cqf_filter_t *cf, uint64_t hash)
 
     /* Use unified cqf_decode_entry (supports wrapped runs) */
     uint64_t scan_pos = rstart;
-    bool wrapped = (rstart > rend);
-    bool wrapped_once = false;
     uint64_t ns = cf->num_slots;
     uint64_t dec_rem, dec_cnt;
     (void)dec_cnt;
-    while (true) {
-        if (!wrapped && scan_pos > rend) break;
-        if (wrapped && scan_pos < rstart && scan_pos > rend) break;
-        if (!cqf_decode_entry(cf, rend, &scan_pos, &dec_rem, &dec_cnt)) {
-            if (wrapped && !wrapped_once) {
-                scan_pos = 0;
-                wrapped_once = true;
-                continue;
-            }
+    uint64_t run_len = (rend >= rstart) ? rend - rstart + 1
+                                        : ns - rstart + rend + 1;
+    uint64_t consumed = 0;
+    while (consumed < run_len) {
+        uint64_t saved_pos = scan_pos;
+        if (!cqf_decode_entry(cf, rend, &scan_pos, &dec_rem, &dec_cnt))
             break;
-        }
-        if (wrapped && !wrapped_once && scan_pos >= ns) {
-            scan_pos = 0;
-            wrapped_once = true;
-        }
+        consumed += (scan_pos - saved_pos + ns) % ns;
         if (dec_rem == rem)
             return true;
         if (dec_rem > rem)
@@ -1306,33 +1342,19 @@ uint64_t cqf_filter_count_occurrences(const cqf_filter_t *cf, uint64_t hash)
 
     /* Scan run using unified cqf_decode_entry (supports wrapped runs) */
     uint64_t scan_pos = rstart;
-    bool wrapped = (rstart > rend);
-    bool wrapped_once = false;
     uint64_t ns = cf->num_slots;
     uint64_t dec_rem, dec_cnt;
-    while (true) {
-        if (!wrapped && scan_pos > rend) break;
-        if (wrapped && scan_pos < rstart && scan_pos > rend) break;
-        if (!cqf_decode_entry(cf, rend, &scan_pos, &dec_rem, &dec_cnt)) {
-            if (wrapped && !wrapped_once) {
-                scan_pos = 0;
-                wrapped_once = true;
-                continue;
-            }
+    uint64_t run_len = (rend >= rstart) ? rend - rstart + 1
+                                        : ns - rstart + rend + 1;
+    uint64_t consumed = 0;
+    while (consumed < run_len) {
+        uint64_t saved_pos = scan_pos;
+        if (!cqf_decode_entry(cf, rend, &scan_pos, &dec_rem, &dec_cnt))
             break;
-        }
-        if (wrapped && !wrapped_once && scan_pos >= ns) {
-            scan_pos = 0;
-            wrapped_once = true;
-        }
+        consumed += (scan_pos - saved_pos + ns) % ns;
         if (dec_rem == rem)
             return dec_cnt;
-        /* dec_rem > rem means we've passed the entry for non-zero rem.
-         * But for rem=0 searches, dec_rem > 0 is ALWAYS true after the first
-         * non-zero entry, so we must NOT break — we need to keep scanning
-         * to find all entries with rem=0 in the run. The only way a rem=0
-         * search fails is if scan_pos exceeds rend without finding a match. */
-        if (rem != 0 && dec_rem > rem)
+        if (dec_rem > rem)
             break;
     }
     return 0;
@@ -1358,85 +1380,151 @@ static bool cqf_decode_entry(const cqf_filter_t *cf,
     const uint64_t *pocc = phys_occ_bits_const(cf);
     uint8_t rbits = cf->remainder_bits;
     uint64_t mask = cf->remainder_mask;
+    uint64_t ns = cf->num_slots;
 
-    if (*pos > rend) return false;
-    /* Skip stale gap slots (phys_occ=0) left by run contraction.
-     * These are slots whose data was shifted away during deletion
-     * but, because only within-run shifts are done, they remain
-     * inside the [rstart, rend] range of the next run.
-     * Without this check, they'd decode as phantom rem=0 entries. */
-    while (*pos <= rend && !test_bit(pocc, *pos))
-        (*pos)++;
-    if (*pos > rend) return false;
+    /* In a correctly packed run there should be no phys_occ=0 gaps. */
+    if (!test_bit(pocc, *pos))
+        return false;
+
     uint64_t val = rem_get(tbl, *pos, rbits, mask);
-    uint64_t i = *pos + 1;
+    uint64_t i = (*pos + 1) % ns;
     uint64_t cnt = 1;
+
+    /* Helper: circular distance from a to b (number of steps forward). */
+    #define CDIST(a, b) (((b) >= (a)) ? (b) - (a) : ns - (a) + (b))
+
     if (val == 0) {
-        /* rem=0 entry. Count consecutive zeros (copies for C>=2). */
-        while (i <= rend && rem_get(tbl, i, rbits, mask) == 0) {
-            cnt++; i++;
-        }
-        uint64_t zero_cnt = cnt;
-        /* For C>=3 (x=0), the encoding always includes non-zero encoding
-         * symbols between leading [0,0] and trailing [0,0]. So a run of
-         * >2 consecutive zeros cannot be a single entry — it must be
-         * multiple back-to-back C=1/C=2 entries. Consume only 1 as C=1. */
-        if (zero_cnt > 2) {
+        /* Paper Table 3 encoding for x=0:
+         *   C=1: [0]
+         *   C=2: [0, 0]
+         *   C=3: [0, 0, 0]
+         *   C>3: [0, enc(C-4), 0, 0]  where encoding digits >= 1
+         *
+         * Count consecutive zeros to determine C for C<=3.
+         * For C>3, scan for [0,0] terminator after the first zero. */
+        uint64_t max_steps = CDIST(*pos, rend);
+
+        /* Check next slot */
+        if (max_steps == 0) {
+            /* Only one slot in run → C=1 */
             cnt = 1;
-            i = *pos + 1;
-        } else if (zero_cnt == 2 && i <= rend &&
-                   rem_get(tbl, i, rbits, mask) != 0) {
-            /* Possible C>=4 encoding: [0, 0, enc..., 0, 0].
-             * Encoding symbols are never 0 (they are in [1, 2^r-1] for x=0),
-             * terminated by [0, 0]. */
-            int has_term = 0; uint64_t si = i;
-            while (si <= rend) {
-                uint64_t sv = rem_get(tbl, si, rbits, mask);
-                if (sv == 0) {
-                    if (si + 1 <= rend && rem_get(tbl, si + 1, rbits, mask) == 0)
-                        has_term = 1;
-                    break;
+            i = (*pos + 1) % ns;
+        } else {
+            uint64_t next = rem_get(tbl, i, rbits, mask);
+            if (next != 0) {
+                /* One zero followed by non-zero.
+                 * Either C=1 (just this zero) or C>3 ([0,enc...,0,0]).
+                 * Scan for [0,0] terminator to distinguish. */
+                int has_term = 0;
+                uint64_t si = i;
+                uint64_t si_steps = 1;
+                while (si_steps <= max_steps) {
+                    uint64_t sv = rem_get(tbl, si, rbits, mask);
+                    if (sv == 0) {
+                        uint64_t si_next = (si + 1) % ns;
+                        if (si_steps + 1 <= max_steps &&
+                            rem_get(tbl, si_next, rbits, mask) == 0)
+                            has_term = 1;
+                        break;
+                    }
+                    si = (si + 1) % ns;
+                    si_steps++;
                 }
-                si++;
-            }
-            if (has_term) {
-                uint64_t enc_buf[CQF_ENC_BUF]; int n_enc = 0;
-                while (i <= rend) {
-                    uint64_t sym = rem_get(tbl, i, rbits, mask); i++;
-                    if (sym == 0 && i <= rend && rem_get(tbl, i, rbits, mask) == 0)
-                    { i++; break; }
-                    if (n_enc < CQF_ENC_BUF) enc_buf[n_enc++] = sym;
+                if (has_term) {
+                    /* C>3: [0, enc..., 0, 0]. Collect encoding symbols. */
+                    uint64_t enc_buf[CQF_ENC_BUF]; int n_enc = 0;
+                    uint64_t enc_steps = 1;
+                    while (enc_steps <= max_steps) {
+                        uint64_t sym = rem_get(tbl, i, rbits, mask);
+                        i = (i + 1) % ns;
+                        enc_steps++;
+                        if (sym == 0 && enc_steps <= max_steps &&
+                            rem_get(tbl, i, rbits, mask) == 0) {
+                            i = (i + 1) % ns;
+                            break;
+                        }
+                        if (n_enc >= CQF_ENC_BUF) return false;
+                        enc_buf[n_enc++] = sym;
+                    }
+                    cnt = decode_count(enc_buf, n_enc, 0, rbits);
+                } else {
+                    /* C=1: just the single zero */
+                    cnt = 1;
+                    i = (*pos + 1) % ns;
                 }
-                cnt = decode_count(enc_buf, n_enc, 0, rbits);
+            } else {
+                /* Two zeros: C=2 or C=3.
+                 * Check slot after the second zero. */
+                uint64_t pos2 = (i + 1) % ns;
+                if (max_steps >= 2 && rem_get(tbl, pos2, rbits, mask) == 0) {
+                    /* Three zeros: C=3 */
+                    cnt = 3;
+                    i = (pos2 + 1) % ns;
+                } else {
+                    /* Two zeros: C=2 */
+                    cnt = 2;
+                    i = pos2;
+                }
             }
         }
     } else {
-        /* Non-zero remainder. Find the terminating copy of val. */
-        uint64_t j = i;
-        while (j <= rend && rem_get(tbl, j, rbits, mask) != val)
-            j++;
+        /* Non-zero remainder x > 0.
+         * Encoding: C=1→[x], C=2→[x,x], C>2→[x,0,enc...,x]
+         * The 0 marker unambiguously distinguishes C>2 from C=1:
+         *   - 0 is never a counter symbol for x>0 (symbols skip 0 and x)
+         *   - The next entry must have rem > x > 0, so 0 can't be the
+         *     start of the next entry either
+         *   - Therefore, 0 after x always means C>2 counter encoding */
+        uint64_t max_steps = CDIST(*pos, rend);
 
-        if (j > rend) {
+        if (max_steps == 0) {
+            /* Only one slot in run → C=1 */
             cnt = 1;
-            i = *pos + 1;
-        } else if (j == *pos + 1) {
-            cnt = 2;
-            i = j + 1;
+            i = (*pos + 1) % ns;
         } else {
-            uint64_t enc_buf[CQF_ENC_BUF];
-            int n_enc = 0;
-            uint64_t k = *pos + 1;
-            while (k < j) {
-                if (n_enc < CQF_ENC_BUF)
+            uint64_t next = rem_get(tbl, i, rbits, mask);
+            if (next == val) {
+                /* C=2: [x, x] */
+                cnt = 2;
+                i = (i + 1) % ns;
+            } else if (next == 0) {
+                /* C>2: [x, 0, enc..., x]. Scan for terminator val. */
+                uint64_t j = (i + 1) % ns;
+                uint64_t j_steps = 2; /* counted from *pos: x, 0 */
+                while (j_steps <= max_steps &&
+                       rem_get(tbl, j, rbits, mask) != val) {
+                    j = (j + 1) % ns;
+                    j_steps++;
+                }
+                if (j_steps > max_steps ||
+                    rem_get(tbl, j, rbits, mask) != val)
+                    return false;
+
+                /* Collect counter symbols between the 0 marker and terminator */
+                uint64_t enc_buf[CQF_ENC_BUF];
+                int n_enc = 0;
+                uint64_t k = (i + 1) % ns; /* first slot after 0 marker */
+                while (k != j) {
+                    if (n_enc >= CQF_ENC_BUF) return false;
                     enc_buf[n_enc++] = rem_get(tbl, k, rbits, mask);
-                k++;
+                    k = (k + 1) % ns;
+                }
+                cnt = decode_count(enc_buf, n_enc, val, rbits);
+                i = (j + 1) % ns;
+            } else {
+                /* next > val or 0 < next < val: C=1.
+                 * With the new encoding, values != val and != 0 after x
+                 * mean this entry is just [x]. The next slot starts a new
+                 * entry with a larger remainder (strictly-increasing). */
+                cnt = 1;
+                /* i already points to pos+1 */
             }
-            cnt = decode_count(enc_buf, n_enc, val, rbits);
-            i = j + 1;
         }
     }
 
-    uint64_t used_slots = i - *pos;
+    uint64_t used_slots = CDIST(*pos, i);
+    #undef CDIST
+
     uint64_t expected = cqf_enc_slots(cnt, val, rbits);
     if (used_slots != expected)
         return false;
@@ -1479,41 +1567,26 @@ static uint64_t enumerate_pairs(const cqf_filter_t *cf,
 
         uint64_t rk = rank_occ_fast(cf, q);
         uint64_t rend = select_run_fast(cf, rk);
-        uint64_t rstart;
-        if (rk > 1)
-            rstart = select_run_fast(cf, rk - 1) + 1;
-        else
-            rstart = 0;
+        uint64_t rstart = run_start_cqf(cf, rk);
 
         /* Start from rstart (the first slot of the run).
-         * All entries in [rstart, rend] belong to this quotient.
-         * Supports wrapped runs (rstart > rend). */
+         * Use a simple wrapped loop over the run boundaries. */
         uint64_t pos = rstart;
-        bool wrapped = (rstart > rend);
-        bool wrapped_once = false;
         uint64_t ns = cf->num_slots;
         uint64_t rem, cnt;
-        while (true) {
-            if (!wrapped && pos > rend) break;
-            if (wrapped && pos < rstart && pos > rend) break;
-            if (!cqf_decode_entry(cf, rend, &pos, &rem, &cnt)) {
-                if (wrapped && !wrapped_once) {
-                    pos = 0;
-                    wrapped_once = true;
-                    continue;
-                }
+        uint64_t run_len = (rend >= rstart) ? rend - rstart + 1
+                                            : ns - rstart + rend + 1;
+        uint64_t consumed = 0;
+        while (consumed < run_len) {
+            uint64_t saved_pos = pos;
+            if (!cqf_decode_entry(cf, rend, &pos, &rem, &cnt))
                 break;
-            }
+            consumed += (pos - saved_pos + ns) % ns;
             uint64_t fp = (q << rbits) | rem;
             if (fps_out && total < max_pairs) fps_out[total] = fp;
             if (counts_out && total < max_pairs) counts_out[total] = cnt;
             total++;
-            if (wrapped && !wrapped_once && pos >= ns) {
-                pos = 0;
-                wrapped_once = true;
-            }
         }
-
     }
 
     return total;
@@ -1547,6 +1620,7 @@ cqf_filter_t *cqf_filter_merge(const cqf_filter_t *cf1, const cqf_filter_t *cf2)
     uint64_t n1 = enumerate_pairs(cf1, NULL, NULL, 0);
     uint64_t n2 = enumerate_pairs(cf2, NULL, NULL, 0);
     if (n1 == 0 && n2 == 0) return cqf_filter_create(64, cf1->remainder_bits);
+    if (n1 > UINT64_MAX - n2) return NULL;
     uint64_t total_distinct = n1 + n2;
 
     /* Allocate buffers.
@@ -1581,9 +1655,10 @@ cqf_filter_t *cqf_filter_merge(const cqf_filter_t *cf1, const cqf_filter_t *cf2)
             cqf_err_t e = cqf_filter_insert(out, fps[i]);
             if (e != CQF_OK) {
                 cqf_filter_t *new_out = cqf_filter_resize(out, out->num_slots * 2);
-                if (!new_out) { free(fps); free(cnts); return NULL; }
+                if (!new_out) { cqf_filter_destroy(out); free(fps); free(cnts); return NULL; }
                 out = new_out;
                 e = cqf_filter_insert(out, fps[i]);
+                if (e != CQF_OK) { cqf_filter_destroy(out); free(fps); free(cnts); return NULL; }
             }
         }
     }
@@ -1606,6 +1681,7 @@ cqf_filter_t *cqf_filter_merge(const cqf_filter_t *cf1, const cqf_filter_t *cf2)
 cqf_filter_t *cqf_filter_resize(cqf_filter_t *cf, size_t new_capacity)
 {
     if (!cf) return NULL;
+    if (new_capacity > (1ULL << 30)) return NULL;
 
     /* Enumerate pairs into temporary buffers FIRST.
      * This preserves the data even if subsequent steps fail. */
@@ -1614,6 +1690,7 @@ cqf_filter_t *cqf_filter_resize(cqf_filter_t *cf, size_t new_capacity)
 
     if (n == 0) {
         cqf_filter_t *new_cf = cqf_filter_create(new_capacity, rbits);
+        if (new_cf) new_cf->hash_seed = cf->hash_seed;
         cqf_filter_destroy(cf);
         return new_cf;
     }
@@ -1625,7 +1702,8 @@ cqf_filter_t *cqf_filter_resize(cqf_filter_t *cf, size_t new_capacity)
         return NULL; /* cf is still intact */
     }
 
-    enumerate_pairs(cf, fps, cnts, n);
+    uint64_t actual_n = enumerate_pairs(cf, fps, cnts, n);
+    if (actual_n != n) { free(fps); free(cnts); return NULL; }
 
     /* Create new filter BEFORE destroying old one */
     uint64_t capacity = new_capacity > 0 ? (uint64_t)new_capacity : n * 2;
@@ -1638,6 +1716,7 @@ cqf_filter_t *cqf_filter_resize(cqf_filter_t *cf, size_t new_capacity)
         free(fps); free(cnts);
         return NULL; /* cf is still intact */
     }
+    out->hash_seed = cf->hash_seed;
 
     /* Insert pairs BEFORE destroying old filter.
      * This ensures the old filter survives if insertion fails. */
@@ -1648,9 +1727,10 @@ cqf_filter_t *cqf_filter_resize(cqf_filter_t *cf, size_t new_capacity)
                 /* Recursive resize destroys 'out' per its API contract.
                  * If it fails, return NULL — old 'cf' is still intact. */
                 cqf_filter_t *new_out = cqf_filter_resize(out, out->num_slots * 2);
-                if (!new_out) { free(fps); free(cnts); return NULL; }
+                if (!new_out) { cqf_filter_destroy(out); free(fps); free(cnts); return NULL; }
                 out = new_out;
-                cqf_filter_insert(out, fps[i]);
+                e = cqf_filter_insert(out, fps[i]);
+                if (e != CQF_OK) { cqf_filter_destroy(out); free(fps); free(cnts); return NULL; }
             }
         }
     }
@@ -1700,7 +1780,6 @@ bool cqf_filter_validate(const cqf_filter_t *cf)
     if (occ_pop != run_pop) {
         fprintf(stderr, "VALIDATE FAIL: occ_pop=%lu != run_pop=%lu\n",
                 (unsigned long)occ_pop, (unsigned long)run_pop);
-        /* Dump first few run bits */
         for (uint64_t i = 0; i < cf->num_blocks && i < 4; i++) {
             fprintf(stderr, "  block %lu: occ=0x%016lx run=0x%016lx\n",
                     (unsigned long)i, occ[i], run[i]);
@@ -1708,17 +1787,53 @@ bool cqf_filter_validate(const cqf_filter_t *cf)
         return false;
     }
 
+    /* Decode every entry in every run to verify counter integrity */
+    uint64_t total_decoded = 0;
+    uint64_t total_distinct = 0;
     for (uint64_t q = 0; q < cf->num_slots; q++) {
         if (!test_bit(occ, q)) continue;
-        uint64_t rend;
+
         uint64_t rk = rank_occ_fast(cf, q);
-        rend = select_run_fast(cf, rk);
+        uint64_t rend = select_run_fast(cf, rk);
         if (rend >= cf->num_slots) {
             fprintf(stderr, "VALIDATE FAIL: q=%lu rk=%lu rend=%lu >= ns=%lu\n",
                     (unsigned long)q, (unsigned long)rk,
                     (unsigned long)rend, (unsigned long)cf->num_slots);
             return false;
         }
+
+        uint64_t rstart = (rk <= 1) ? 0
+            : (select_run_fast(cf, rk - 1) + 1) % cf->num_slots;
+        uint64_t pos = rstart;
+        uint64_t ns = cf->num_slots;
+        uint64_t run_len = (rend >= rstart) ? rend - rstart + 1
+                                            : ns - rstart + rend + 1;
+        uint64_t consumed = 0;
+        while (consumed < run_len) {
+            uint64_t saved_pos = pos;
+            uint64_t rem, cnt;
+            if (!cqf_decode_entry(cf, rend, &pos, &rem, &cnt)) {
+                fprintf(stderr, "VALIDATE FAIL: decode_entry at q=%lu pos=%lu rend=%lu\n",
+                        (unsigned long)q, (unsigned long)saved_pos,
+                        (unsigned long)rend);
+                return false;
+            }
+            consumed += (pos - saved_pos + ns) % ns;
+            total_decoded += cnt;
+            total_distinct++;
+        }
+    }
+
+    if (cf->count != UINT64_MAX && total_decoded != cf->count) {
+        fprintf(stderr, "VALIDATE FAIL: decoded_total=%lu != count=%lu\n",
+                (unsigned long)total_decoded, (unsigned long)cf->count);
+        return false;
+    }
+
+    if (cf->distinct_count != UINT64_MAX && total_distinct != cf->distinct_count) {
+        fprintf(stderr, "VALIDATE FAIL: decoded_distinct=%lu != distinct_count=%lu\n",
+                (unsigned long)total_distinct, (unsigned long)cf->distinct_count);
+        return false;
     }
 
     return true;
@@ -1726,11 +1841,15 @@ bool cqf_filter_validate(const cqf_filter_t *cf)
 
 /* ============================================================================
  * Hash helpers (exposed for testing)
+ *
+ * These decompose a hash the same way as the internal insert/lookup/delete:
+ *   quotient = hash >> remainder_bits  (mask with num_slots-1 for the slot)
+ *   remainder = hash & ((1 << remainder_bits) - 1)
  * ============================================================================ */
 
-uint64_t cqf_quotient(uint64_t hash, uint8_t quotient_bits)
+uint64_t cqf_quotient(uint64_t hash, uint8_t remainder_bits)
 {
-    return hash >> (64 - quotient_bits);
+    return hash >> remainder_bits;
 }
 
 uint64_t cqf_remainder(uint64_t hash, uint8_t remainder_bits)
