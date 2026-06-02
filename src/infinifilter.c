@@ -223,8 +223,7 @@ static inline void if_slot_set(uint64_t *tbl, uint64_t idx, uint8_t slot_bits,
     uint64_t m = mask << bo;
     tbl[wi] = (tbl[wi] & ~m) | ((v & mask) << bo);
     if (bo + slot_bits > 64) {
-        uint64_t total_bits = idx * slot_bits + slot_bits;
-        assert(wi + 1 < (total_bits + 63) / 64
+        assert(wi + 1 < ((idx * slot_bits + slot_bits) + 63) / 64
                && "if_slot_set: out-of-bounds word access");
         uint64_t m2 = mask >> (64 - bo);
         tbl[wi + 1] = (tbl[wi + 1] & ~m2) | ((v & mask) >> (64 - bo));

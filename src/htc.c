@@ -1753,7 +1753,6 @@ void htc_stats_reset(htc_table_t *t) {
 }
 #endif
 
-#ifndef NDEBUG
 /* ─── Debug invariants ──────────────────────────────────────── */
 uint32_t htc_debug_check_ctrl(const htc_table_t *t) {
     if (!t) return 0;
@@ -2214,6 +2213,8 @@ uint32_t htc_debug_check_transient(const htc_table_t *t) {
 }
 
 /* ─── Explain hash diagnostic (Battery 16 Q33) ────────────── */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
 void htc_debug_explain_hash(const htc_table_t *t_, uint64_t hash)
 {
     htc_table_t *t = (htc_table_t *)t_;
@@ -2327,6 +2328,7 @@ void htc_debug_explain_hash(const htc_table_t *t_, uint64_t hash)
     printf("  must_check_secondary = %s\n", mcs ? "YES" : "NO");
     printf("=== end explain_hash ===\n");
 }
+#pragma GCC diagnostic pop
 
 /* ─── Explain epoch diagnostic (Battery 16 Q15) ───────────── */
 void htc_debug_explain_epoch(const htc_table_t *t)
@@ -2447,7 +2449,6 @@ htc_table_t *htc_debug_rebuild(const htc_table_t *t_, uint32_t flags) {
     return t2;
 }
 
-#endif /* !NDEBUG */
 
 /* =========================================================================
  * Public API — insert / upsert / update / find / remove / size
@@ -2461,8 +2462,9 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
     uint32_t s1 = 0, s2 = 0;
 
     for (int attempt = 0; attempt < 4; attempt++) {
+        htc_epoch_pin(t->epoch);
         htc_table_gen_t *gen = __atomic_load_n(&t->current_gen, HTC_MO_ACQUIRE);
-        if (!gen) return HTC_ERR_OOM;
+        if (!gen) { htc_epoch_unpin(t->epoch); return HTC_ERR_OOM; }
         htc_witness_record(HTC_WIT_LOAD_GEN, hash, 0, 0, 0, 0, 0);
         HTC_SCHED_HOOK(1);  /* after load current generation */
         htc_bucket_t      *buckets = gen->buckets;
@@ -2488,6 +2490,7 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
             if (cur != gen) {
                 HTC_STAT_INC(t->stats.writer_retry_gen_changed);
                 if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+                htc_epoch_unpin(t->epoch);
                 goto retry_nowait;
             }
             if (__atomic_load_n(&cur->state, HTC_MO_ACQUIRE) != HTC_GEN_ACTIVE) {
@@ -2497,6 +2500,7 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
                 else
                     HTC_STAT_INC(t->stats.attempted_write_to_frozen_gen);
                 if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+                htc_epoch_unpin(t->epoch);
                 goto retry_nowait;
             }
         }
@@ -2511,6 +2515,7 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
                             t->arena, hash, tag,
                             HTC_SCAN_PRIMARY) >= 0) {
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+            htc_epoch_unpin(t->epoch);
             return HTC_ERR_DUPLICATE;
         }
         if (htc_must_check_secondary(meta + b1, tag)) {
@@ -2518,12 +2523,14 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
                                 t->arena, hash, tag,
                                 HTC_SCAN_SECONDARY) >= 0) {
                 if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+                htc_epoch_unpin(t->epoch);
                 return HTC_ERR_DUPLICATE;
             }
         }
         htc_stash_t *stash_ptr = t->shards ? &t->shards[htc_shard_of(b1, t->shard_count)].stash : &t->stash;
         if (htc_stash_find(stash_ptr, t->arena, hash, tag) >= 0) {
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+            htc_epoch_unpin(t->epoch);
             return HTC_ERR_DUPLICATE;
         }
 
@@ -2534,6 +2541,7 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
             HTC_STAT_INC_SHARD(t, s1, insert_oom);
             htc_witness_record(HTC_WIT_RETURN_ERR, hash, 0, 0, 0, 3, 0);  /* HTC_ERR_OOM */
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+            htc_epoch_unpin(t->epoch);
             return HTC_ERR_OOM;
         }
 
@@ -2680,6 +2688,7 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
                 HTC_STAT_INC(t->stats.writer_retry_gen_changed);
                 htc_arena_free(t->arena, idx);
                 if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+                htc_epoch_unpin(t->epoch);
                 goto retry_nowait;
             }
             if (__atomic_load_n(&cur->state, HTC_MO_ACQUIRE) != HTC_GEN_ACTIVE) {
@@ -2690,6 +2699,7 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
                     HTC_STAT_INC(t->stats.attempted_write_to_frozen_gen);
                 htc_arena_free(t->arena, idx);
                 if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+                htc_epoch_unpin(t->epoch);
                 goto retry_nowait;
             }
         }
@@ -2699,6 +2709,7 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
          * and re-locked s1/s2, creating a window for a concurrent insert. */
         if (htc_stash_find(stash_ptr, t->arena, hash, tag) >= 0) {
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+            htc_epoch_unpin(t->epoch);
             return HTC_ERR_DUPLICATE;
         }
         if (htc_stash_insert(stash_ptr, slot_word) >= 0) {
@@ -2719,7 +2730,7 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
         HTC_STAT_INC_SHARD(t, s1, stash_grow);
         HTC_STAT_INC(t->stats.grow_reason_stash_full);
         htc_error_t grow_ret = htc_grow(t, true);  /* reseed on pathology */
-        if (grow_ret != HTC_OK) return grow_ret;
+        if (grow_ret != HTC_OK) { htc_epoch_unpin(t->epoch); return grow_ret; }
         continue;
 
 retry_nowait:
@@ -2748,6 +2759,7 @@ insert_done:
 
     HTC_STAT_ADD(t->stats.reclaimed_record_count, htc_epoch_collect(t->epoch, t->arena));
     htc_epoch_advance(t->epoch);
+    htc_epoch_unpin(t->epoch);
 
     double lf = (double)__atomic_load_n(&t->size, __ATOMIC_RELAXED) / (double)t->num_buckets;
     if (lf > t->max_load_factor) {
@@ -2763,8 +2775,9 @@ htc_error_t htc_upsert(htc_table_t *t, uint64_t hash, uint64_t value)
     if (!t) return HTC_ERR_OOM;
 
     for (int attempt = 0; attempt < 4; attempt++) {
+        htc_epoch_pin(t->epoch);
         htc_table_gen_t *gen = __atomic_load_n(&t->current_gen, HTC_MO_ACQUIRE);
-        if (!gen) return HTC_ERR_OOM;
+        if (!gen) { htc_epoch_unpin(t->epoch); return HTC_ERR_OOM; }
 
         uint64_t ph  = htc_placement_hash(hash, gen->seed);
         uint16_t tag = htc_tag16(ph);
@@ -2781,6 +2794,7 @@ htc_error_t htc_upsert(htc_table_t *t, uint64_t hash, uint64_t value)
             htc_table_gen_t *cur = __atomic_load_n(&t->current_gen, HTC_MO_ACQUIRE);
             if (cur != gen || __atomic_load_n(&cur->state, HTC_MO_ACQUIRE) != HTC_GEN_ACTIVE) {
                 if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+                htc_epoch_unpin(t->epoch);
                 continue;
             }
         }
@@ -2796,6 +2810,7 @@ htc_error_t htc_upsert(htc_table_t *t, uint64_t hash, uint64_t value)
             __atomic_store_n(&htc_arena_ptr(t->arena, htc_slot_index(w))->user_value,
                              value, HTC_MO_RELEASE);
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+            htc_epoch_unpin(t->epoch);
             return HTC_OK;
         }
         if (htc_must_check_secondary(&gen->meta[b1], tag)) {
@@ -2806,6 +2821,7 @@ htc_error_t htc_upsert(htc_table_t *t, uint64_t hash, uint64_t value)
                 __atomic_store_n(&htc_arena_ptr(t->arena, htc_slot_index(w))->user_value,
                                  value, HTC_MO_RELEASE);
                 if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+                htc_epoch_unpin(t->epoch);
                 return HTC_OK;
             }
         }
@@ -2821,6 +2837,7 @@ htc_error_t htc_upsert(htc_table_t *t, uint64_t hash, uint64_t value)
             __atomic_store_n(&htc_arena_ptr(t->arena, htc_slot_index(w))->user_value,
                              value, HTC_MO_RELEASE);
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+            htc_epoch_unpin(t->epoch);
             return HTC_OK;
         }
 
@@ -2828,6 +2845,7 @@ htc_error_t htc_upsert(htc_table_t *t, uint64_t hash, uint64_t value)
          * htc_insert acquires its own shard locks and performs duplicate
          * checking.  If a concurrent insert wins, retry the upsert. */
         if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+        htc_epoch_unpin(t->epoch);
         htc_error_t ins = htc_insert(t, hash, value);
         if (ins == HTC_ERR_DUPLICATE) continue;
         return ins;
@@ -3072,8 +3090,9 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
 {
     if (!t) return HTC_ERR_OOM;
 
+    htc_epoch_pin(t->epoch);
     htc_table_gen_t *gen = __atomic_load_n(&t->current_gen, HTC_MO_ACQUIRE);
-    if (!gen) return false;
+    if (!gen) { htc_epoch_unpin(t->epoch); return false; }
 
     uint64_t ph  = htc_placement_hash(hash, gen->seed);
     uint16_t tag = htc_tag16(ph);
@@ -3089,6 +3108,7 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
     htc_table_gen_t *cur = __atomic_load_n(&t->current_gen, HTC_MO_ACQUIRE);
     if (cur != gen || __atomic_load_n(&cur->state, HTC_MO_ACQUIRE) != HTC_GEN_ACTIVE) {
         if (t->shards) htc_unlock_shards(t->shards, s1, s2);
+        htc_epoch_unpin(t->epoch);
         return HTC_ERR_NOT_FOUND;
     }
 
@@ -3119,6 +3139,7 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
             HTC_STAT_ADD(t->stats.reclaimed_record_count, htc_epoch_collect(t->epoch, t->arena));
             htc_epoch_advance(t->epoch);
+            htc_epoch_unpin(t->epoch);
             return HTC_OK;
         }
     }
@@ -3147,6 +3168,7 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
             HTC_STAT_ADD(t->stats.reclaimed_record_count, htc_epoch_collect(t->epoch, t->arena));
             htc_epoch_advance(t->epoch);
+            htc_epoch_unpin(t->epoch);
             return HTC_OK;
         }
     }
@@ -3173,6 +3195,7 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
             HTC_STAT_ADD(t->stats.reclaimed_record_count, htc_epoch_collect(t->epoch, t->arena));
             htc_epoch_advance(t->epoch);
+            htc_epoch_unpin(t->epoch);
             return HTC_OK;
         }
     }
@@ -3203,6 +3226,7 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
                 if (t->shards) htc_unlock_shards(t->shards, s1, s2);
                 HTC_STAT_ADD(t->stats.reclaimed_record_count, htc_epoch_collect(t->epoch, t->arena));
                 htc_epoch_advance(t->epoch);
+                htc_epoch_unpin(t->epoch);
                 return HTC_OK;
             }
         }
@@ -3211,6 +3235,7 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
     if (t->shards) htc_unlock_shards(t->shards, s1, s2);
     HTC_STAT_ADD(t->stats.reclaimed_record_count, htc_epoch_collect(t->epoch, t->arena));
     htc_epoch_advance(t->epoch);
+    htc_epoch_unpin(t->epoch);
     return HTC_ERR_NOT_FOUND;
 }
 

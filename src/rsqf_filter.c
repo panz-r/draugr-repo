@@ -169,8 +169,7 @@ static inline void rem_set(uint64_t *tbl, uint64_t idx, uint8_t rbits,
     uint64_t m = mask << bo;
     tbl[wi] = (tbl[wi] & ~m) | ((v & mask) << bo);
     if (bo + rbits > 64) {
-        uint64_t total_bits = idx * rbits + rbits;
-        assert(wi + 1 < (total_bits + 63) / 64 && "rem_set: out-of-bounds word access");
+        assert(wi + 1 < ((idx * rbits + rbits) + 63) / 64 && "rem_set: out-of-bounds word access");
         uint64_t m2 = mask >> (64 - bo);
         tbl[wi + 1] = (tbl[wi + 1] & ~m2) | ((v & mask) >> (64 - bo));
     }
@@ -593,9 +592,8 @@ bool rsqf_filter_lookup(const rsqf_filter_t *rf, uint64_t hash)
     assert(rend < rf->num_slots && "runend exceeds slot array");
     assert(rstart < rf->num_slots && "runstart exceeds slot array");
     if (rstart > rend) {
-        uint64_t seg1_len = rf->num_slots - rstart;
-        uint64_t seg2_len = rend + 1;
-        assert(seg1_len + seg2_len <= rf->num_slots && "wrapped run exceeds total slots");
+        assert((rf->num_slots - rstart) + (rend + 1) <= rf->num_slots
+               && "wrapped run exceeds total slots");
     }
 
     const uint64_t *tbl = rem_table_const(rf);
