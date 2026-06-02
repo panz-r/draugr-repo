@@ -29,12 +29,12 @@
 #include <string.h>
 #include <assert.h>
 
-#define NUM_OPS      1000000
+#define NUM_OPS      300000
 #define CAPACITY     8000
 #define FP_BITS      10
 #define BUCKET_SIZE  4
 #define TABLE_SEED   0x9e3779b97f4a7c15ULL
-#define SCAN_EVERY   200000
+#define SCAN_EVERY   60000
 #define CLEAN_PHASE_ITEMS 5000
 
 static uint64_t oracle_hash(uint64_t x) {

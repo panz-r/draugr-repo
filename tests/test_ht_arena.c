@@ -16,21 +16,11 @@
 #include "draugr/ht.h"
 #include "draugr/ht_internal.h"
 #include "draugr/arena.h"
+#include "test_ht_hash.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
-
-static uint64_t fnv1a_hash(const void *key, size_t len, void *ctx) {
-    (void)ctx;
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    const uint8_t *p = (const uint8_t *)key;
-    for (size_t i = 0; i < len; i++) {
-        hash ^= p[i];
-        hash *= 0x100000001b3ULL;
-    }
-    return hash;
-}
 
 #define INV_CHECK(t, label) do { \
     const char *_inv_err = ht_check_invariants(t); \
@@ -650,7 +640,7 @@ static void test_arena_null_fallback(void) {
 
 /* ─── Main ────────────────────────────────────────────────────── */
 
-int main(void) {
+int run_ht_arena_tests(void) {
     printf("=== ht + arena integration tests ===\n");
 
     test_arena_basic_crud();

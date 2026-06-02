@@ -18,7 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <assert.h>
 
 /* ─── Test configuration ────────────────────────────────────── */
@@ -272,7 +271,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
     int n_tests = 100;
-    uint64_t base_seed = (uint64_t)time(NULL) ^ 0x123456789ABCDEFULL;
+    uint64_t base_seed = 0x123456789ABCDEFULL;
 
     if (argc > 1) n_tests = atoi(argv[1]);
     if (argc > 2) base_seed = strtoull(argv[2], NULL, 10);

@@ -1,7 +1,7 @@
 #include "draugr/htc.h"
 #include <stdio.h>
 #include <assert.h>
-int main(void) {
+int run_amq_tests(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
     /* Test with cuckoo filter */

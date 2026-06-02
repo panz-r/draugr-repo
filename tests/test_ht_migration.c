@@ -3,6 +3,7 @@
  */
 
 #include "draugr/ht.h"
+#include "test_ht_hash.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,33 +17,11 @@
     } \
 } while (0)
 
-static uint64_t fnv1a_hash(const void *key, size_t len, void *ctx) {
-    (void)ctx;
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    const uint8_t *p = (const uint8_t *)key;
-    for (size_t i = 0; i < len; i++) {
-        hash ^= p[i];
-        hash *= 0x100000001b3ULL;
-    }
-    return hash;
-}
-
-static uint64_t fixed_hash(const void *key, size_t len, void *ctx) {
-    (void)key; (void)len; (void)ctx;
-    return 42;
-}
-
-static uint64_t selective_zero_hash(const void *key, size_t len, void *ctx) {
-    (void)ctx;
-    const char *k = (const char *)key;
-    if (len > 0 && k[0] == 'z') return 0;
-    return fnv1a_hash(key, len, ctx);
-}
-
 // Test incremental resize with interleaved inserts, deletes, and lookups
 static int test_migration_interleaved(void) {
     printf("Test: migration with interleaved ops...\n");
-    
+    srand(12345);
+
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.5,  // Trigger resize at 50% load
@@ -192,7 +171,8 @@ static int test_migration_interleaved(void) {
 // Test multiple sequential resizes with interleaved lookups
 static int test_sequential_resizes(void) {
     printf("Test: sequential resizes with interleaved ops...\n");
-    
+    srand(23456);
+
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.5,
@@ -1516,7 +1496,7 @@ static int test_migration_inc_remove_collision(void) {
 }
 
 // Wrapper main
-int main(void) {
+int run_ht_migration_tests(void) {
     printf("=== Migration Tests ===\n\n");
 
     srand(12345);

@@ -10,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
-#include <time.h>
 
 #define N_STEPS    2000
 #define N_KEYS     200
@@ -115,11 +114,11 @@ static int test_seed(uint64_t seed, FILE *log) {
     return 0;
 }
 
-int main(int argc, char **argv) {
+int run_htc_kv_property_tests(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     int n_tests = 100;
     if (argc > 1) n_tests = atoi(argv[1]);
-    uint64_t seed = (uint64_t)time(NULL);
+    uint64_t seed = 0xDEADBEEFULL;
     if (argc > 2) seed = strtoull(argv[2], NULL, 10);
 
     printf("htc_kv property tests: %d runs, seed=0x%lx\n", n_tests, seed);

@@ -3,7 +3,7 @@
 static void test_multi_table_isolation(void) {
     printf("\n=== Property: Multi-Table Isolation ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEAD0001ULL);
+    uint64_t sm_state = ( 0xDEAD0001ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -51,7 +51,7 @@ static void test_multi_table_isolation(void) {
 static void test_long_running_accumulation(void) {
     printf("\n=== Property: Long-Running Accumulation ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADBEEFULL);
+    uint64_t sm_state = ( 0xDEADBEEFULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -120,7 +120,7 @@ cleanup:
 static void test_batch_vs_interleaved(void) {
     printf("\n=== Property: Batch vs Interleaved Operations ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADBEEF0001ULL);
+    uint64_t sm_state = ( 0xDEADBEEF0001ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -195,7 +195,7 @@ cleanup:
 static void test_collision_stress(void) {
     printf("\n=== Property: Collision Stress ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xCAFEBABULL);
+    uint64_t sm_state = ( 0xCAFEBABULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -259,7 +259,7 @@ cleanup:
 static void test_delete_reinsert_cycling(void) {
     printf("\n=== Property: Delete-Reinsert Cycling ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADBEEF0002ULL);
+    uint64_t sm_state = ( 0xDEADBEEF0002ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -309,7 +309,7 @@ cleanup:
 static void test_progressive_load_factor(void) {
     printf("\n=== Property: Progressive Load Factor ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADBEEF0003ULL);
+    uint64_t sm_state = ( 0xDEADBEEF0003ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -359,7 +359,7 @@ static void test_progressive_load_factor(void) {
 static void test_memory_pattern_verification(void) {
     printf("\n=== Property: Memory Pattern Verification ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADBEEF0004ULL);
+    uint64_t sm_state = ( 0xDEADBEEF0004ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -409,7 +409,7 @@ cleanup:
 static void test_iterator_during_modification_stress(void) {
     printf("\n=== Property: Iterator Modification Stress ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADBEEF0005ULL);
+    uint64_t sm_state = ( 0xDEADBEEF0005ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -466,7 +466,7 @@ cleanup:
 static void test_table_copy_semantics(void) {
     printf("\n=== Property: Table Copy Semantics ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADBEEF0006ULL);
+    uint64_t sm_state = ( 0xDEADBEEF0006ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -522,7 +522,7 @@ cleanup:
 static void test_edge_value_combinations(void) {
     printf("\n=== Property: Edge Value Combinations ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xFEEDFEEDULL);
+    uint64_t sm_state = ( 0xFEEDFEEDULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -587,7 +587,7 @@ cleanup:
 static void test_tombstone_accumulation_cleanup(void) {
     printf("\n=== Property: Tombstone Accumulation ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADBEEF0007ULL);
+    uint64_t sm_state = ( 0xDEADBEEF0007ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -634,7 +634,7 @@ cleanup:
 // Main
 // ============================================================================
 
-int main(void) {
+int run_ht_property_b_tests(void) {
     alloc_mock_reset();
     
     printf("========================================\n");

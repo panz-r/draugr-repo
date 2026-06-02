@@ -31,6 +31,7 @@
  */
 
 #include "draugr/ht.h"
+#include "test_ht_hash.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,43 +44,6 @@
         return 1; \
     } \
 } while (0)
-
-// ============================================================================
-// Hash helpers
-// ============================================================================
-
-static uint64_t fnv1a_hash(const void *key, size_t len, void *ctx) {
-    (void)ctx;
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    const uint8_t *p = (const uint8_t *)key;
-    for (size_t i = 0; i < len; i++) {
-        hash ^= p[i];
-        hash *= 0x100000001b3ULL;
-    }
-    return hash;
-}
-
-static uint64_t zero_hash(const void *key, size_t len, void *ctx) {
-    (void)key; (void)len; (void)ctx;
-    return 0;
-}
-
-static uint64_t one_hash(const void *key, size_t len, void *ctx) {
-    (void)key; (void)len; (void)ctx;
-    return 1;
-}
-
-static uint64_t fixed_hash(const void *key, size_t len, void *ctx) {
-    (void)key; (void)len; (void)ctx;
-    return 42;
-}
-
-static uint64_t selective_zero_hash(const void *key, size_t len, void *ctx) {
-    (void)ctx;
-    const char *k = (const char *)key;
-    if (len > 0 && k[0] == 'z') return 0;
-    return fnv1a_hash(key, len, ctx);
-}
 
 static uint64_t case_insensitive_hash(const void *key, size_t len, void *ctx) {
     (void)ctx;
@@ -3393,7 +3357,7 @@ static int test_overflow_remove_all(void) {
 // Main
 // ============================================================================
 
-int main(void) {
+int run_ht_edge_cases_a_tests(void) {
     printf("=== Edge Case Tests A ===\n\n");
 
     int fails = 0;

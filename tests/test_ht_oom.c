@@ -8,95 +8,8 @@
  *   3. State invariants still hold after OOM
  */
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <assert.h>
-
-#include "draugr/ht.h"
+#include "property_utils.h"
 #include "draugr/ht_cache.h"
-#include "draugr/ht_internal.h"
-
-extern void *__real_malloc(size_t size);
-extern void *__real_calloc(size_t nmemb, size_t size);
-extern void *__real_realloc(void *ptr, size_t size);
-extern void __real_free(void *ptr);
-
-static struct {
-    int max_alloc_calls;
-    int alloc_count;
-    int alloc_num_to_fail;
-    bool fail_by_size;
-    size_t fail_size_threshold;
-    int fail_count;
-} mock = {-1, 0, -1, false, 0, 0};
-
-void alloc_mock_reset(void) {
-    mock.max_alloc_calls = -1;
-    mock.alloc_count = 0;
-    mock.alloc_num_to_fail = -1;
-    mock.fail_by_size = false;
-    mock.fail_size_threshold = SIZE_MAX;
-    mock.fail_count = 0;
-}
-
-int alloc_mock_get_count(void) { return mock.alloc_count; }
-int alloc_mock_get_fail_count(void) { return mock.fail_count; }
-
-void alloc_mock_set_max_alloc_calls(int n) { mock.max_alloc_calls = n; }
-void alloc_mock_set_max_alloc_size(size_t threshold) { mock.fail_by_size = true; mock.fail_size_threshold = threshold; }
-void alloc_mock_set_alloc_num_to_fail(int n) { mock.alloc_num_to_fail = n; }
-
-static bool should_fail(size_t size) {
-    if (mock.max_alloc_calls > 0 && mock.alloc_count >= mock.max_alloc_calls) return true;
-    if (mock.fail_by_size && size >= mock.fail_size_threshold) return true;
-    if (mock.alloc_num_to_fail >= 0 && mock.alloc_count == mock.alloc_num_to_fail) return true;
-    return false;
-}
-
-void *__wrap_malloc(size_t size) {
-    mock.alloc_count++;
-    if (should_fail(size)) {
-        mock.fail_count++;
-        return NULL;
-    }
-    return __real_malloc(size);
-}
-
-void *__wrap_calloc(size_t nmemb, size_t size) {
-    mock.alloc_count++;
-    if (should_fail(nmemb * size)) {
-        mock.fail_count++;
-        return NULL;
-    }
-    return __real_calloc(nmemb, size);
-}
-
-void *__wrap_realloc(void *ptr, size_t size) {
-    mock.alloc_count++;
-    if (should_fail(size)) {
-        mock.fail_count++;
-        return NULL;
-    }
-    return __real_realloc(ptr, size);
-}
-
-void __wrap_free(void *ptr) {
-    __real_free(ptr);
-}
-
-static uint64_t simple_hash(const void *key, size_t len, void *ctx) {
-    (void)ctx;
-    uint64_t h = 0xcbf29ce484222325ULL;
-    const uint8_t *p = (const uint8_t *)key;
-    for (size_t i = 0; i < len; i++) {
-        h ^= p[i];
-        h *= 0x100000001b3ULL;
-    }
-    return h;
-}
 
 static const char *check_bare_invariants(ht_bare_t *t) {
     if (!t) return "NULL table";
@@ -931,10 +844,395 @@ static void test_cache_evict_works(void) {
 }
 
 // ============================================================================
+// Merged from test_ht_bugs.c: Tombstone Counter Drift Tests
+// ============================================================================
+
+static void test_tombstone_counter_drift_removes(void) {
+    printf("\n  --- Tombstone Counter Drift (Removes) ---\n");
+
+    ht_config_t cfg = {
+        .initial_capacity = 8,
+        .max_load_factor = 0.75f,
+        .min_load_factor = 0.0f,
+        .tomb_threshold = 0.0f,
+        .zombie_window = 0,
+    };
+
+    for (int trial = 0; trial < 20; trial++) {
+        ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+        if (!bare) continue;
+
+        for (int i = 0; i < 8; i++) {
+            char k[8];
+            memset(k, i, sizeof(k));
+            ht_bare_insert(bare, simple_hash(k, sizeof(k), NULL), i);
+        }
+
+        for (int i = 0; i < 5; i++) {
+            char k[8];
+            memset(k, i, sizeof(k));
+            ht_bare_remove(bare, simple_hash(k, sizeof(k), NULL));
+        }
+
+        size_t live, tomb, empty;
+        count_bare_slots(bare, &live, &tomb, &empty);
+
+        if (tomb != bare->tombstone_cnt) {
+            printf("    trial %d: counted=%zu recorded=%zu\n", trial, tomb, bare->tombstone_cnt);
+            ht_bare_destroy(bare);
+            assert(0 && "tombstone counter drift after removes");
+        }
+        ht_bare_destroy(bare);
+    }
+    printf("  tombstone counter accurate after removes: PASS\n");
+}
+
+static void test_tombstone_counter_drift_compact(void) {
+    printf("  --- Tombstone Drift After Compact ---\n");
+
+    ht_config_t cfg = {
+        .initial_capacity = 8,
+        .max_load_factor = 0.5f,
+        .min_load_factor = 0.0f,
+        .tomb_threshold = 0.0f,
+        .zombie_window = 0,
+    };
+
+    for (int trial = 0; trial < 20; trial++) {
+        ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+        if (!bare) continue;
+
+        for (int i = 0; i < 6; i++) {
+            char k[8];
+            memset(k, i, sizeof(k));
+            ht_bare_insert(bare, simple_hash(k, sizeof(k), NULL), i);
+        }
+
+        for (int i = 0; i < 3; i++) {
+            char k[8];
+            memset(k, i, sizeof(k));
+            ht_bare_remove(bare, simple_hash(k, sizeof(k), NULL));
+        }
+
+        ht_bare_compact(bare);
+
+        size_t live, tomb, empty;
+        count_bare_slots(bare, &live, &tomb, &empty);
+
+        if (tomb != bare->tombstone_cnt) {
+            printf("    trial %d: counted=%zu recorded=%zu\n", trial, tomb, bare->tombstone_cnt);
+            ht_bare_destroy(bare);
+            assert(0 && "tombstone counter drift after compact");
+        }
+        ht_bare_destroy(bare);
+    }
+    printf("  tombstone counter accurate after compact: PASS\n");
+}
+
+// ============================================================================
+// Merged from test_ht_bugs.c: Zombie Disabled Accumulation
+// ============================================================================
+
+static void test_zombie_disabled_tombstone_accumulation(void) {
+    printf("  --- Zombie Disabled (zombie_window=0) ---\n");
+
+    ht_config_t cfg = {
+        .initial_capacity = 4,
+        .max_load_factor = 0.5f,
+        .min_load_factor = 0.0f,
+        .tomb_threshold = 0.15f,
+        .zombie_window = 0,
+    };
+
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+
+    for (int i = 0; i < 20; i++) {
+        char k[8];
+        memset(k, i, sizeof(k));
+        ht_bare_insert(bare, simple_hash(k, sizeof(k), NULL), i);
+    }
+
+    size_t live, tomb, empty;
+    count_bare_slots(bare, &live, &tomb, &empty);
+
+    printf("    size=%zu tomb_count=%zu (counted) vs tombstone_cnt=%zu (recorded)\n",
+           bare->size, tomb, bare->tombstone_cnt);
+
+    assert(tomb == bare->tombstone_cnt && "zombie disabled: tombstone counter drift");
+
+    if (bare->tombstone_cnt > bare->size) {
+        printf("    info: high tombstone ratio with zombie disabled\n");
+    }
+
+    printf("  zombie disabled: counter accurate: PASS\n");
+    ht_bare_destroy(bare);
+}
+
+// ============================================================================
+// Merged from test_ht_bugs.c: UPSERT Return Value
+// ============================================================================
+
+static void test_upsert_return_value(void) {
+    printf("  --- UPSERT Return Value ---\n");
+
+    ht_table_t *ht = ht_create(NULL, simple_hash, NULL, NULL);
+    assert(ht);
+
+    char k[8] = {1};
+    char v1[8] = {0x11};
+    char v2[8] = {0x22};
+
+    ht_insert_result_t r1 = ht_upsert(ht, k, sizeof(k), v1, sizeof(v1));
+    ht_insert_result_t r2 = ht_upsert(ht, k, sizeof(k), v2, sizeof(v2));
+
+    printf("    insert new: ht_upsert returned %d\n", r1);
+    printf("    replace existing: ht_upsert returned %d\n", r2);
+
+    assert(r1 != r2 && "insert and replace should return different values");
+
+    size_t vlen = 0;
+    const void *found = ht_find(ht, k, sizeof(k), &vlen);
+    assert(found && memcmp(found, v2, sizeof(v2)) == 0 && "upsert did not update value correctly");
+
+    printf("  upsert return value: PASS\n");
+    ht_destroy(ht);
+}
+
+// ============================================================================
+// Merged from test_ht_bugs.c: Spill Lane Remove Consistency
+// ============================================================================
+
+static void test_spill_lane_remove_consistency(void) {
+    printf("  --- Spill Lane Remove Consistency ---\n");
+
+    ht_table_t *ht = ht_create(NULL, simple_hash, NULL, NULL);
+    assert(ht);
+
+    for (int i = 0; i < 5; i++) {
+        char k[8], v[8];
+        memset(k, i, sizeof(k));
+        memset(v, i, sizeof(v));
+        ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+    }
+
+    printf("    inserted 5 entries, size=%zu\n", ht_size(ht));
+
+    char k[8] = {0};
+    ht_remove(ht, k, sizeof(k));
+
+    printf("    removed key[0]: size=%zu\n", ht_size(ht));
+
+    size_t vlen = 0;
+    const void *found = ht_find(ht, k, sizeof(k), &vlen);
+    assert(!found && ht_size(ht) == 4 && "remove: entry count wrong after remove");
+
+    printf("  spill lane remove consistency: PASS\n");
+    ht_destroy(ht);
+}
+
+// ============================================================================
+// Merged from test_ht_bugs.c: Multi-Pass Tombstone Accumulation
+// ============================================================================
+
+static void test_multi_pass_tombstone_accumulation(void) {
+    printf("  --- Multi-Pass Tombstone Accumulation ---\n");
+
+    ht_config_t cfg = {
+        .initial_capacity = 8,
+        .max_load_factor = 0.5f,
+        .min_load_factor = 0.0f,
+        .tomb_threshold = 0.2f,
+        .zombie_window = 0,
+    };
+
+    for (int round = 0; round < 5; round++) {
+        ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+        if (!bare) continue;
+
+        for (int i = 0; i < 8; i++) {
+            char k[8];
+            memset(k, round * 10 + i, sizeof(k));
+            ht_bare_insert(bare, simple_hash(k, sizeof(k), NULL), i);
+        }
+
+        for (int i = 0; i < 4; i++) {
+            char k[8];
+            memset(k, round * 10 + i, sizeof(k));
+            ht_bare_remove(bare, simple_hash(k, sizeof(k), NULL));
+        }
+
+        size_t live, tomb, empty;
+        count_bare_slots(bare, &live, &tomb, &empty);
+
+        if (tomb != bare->tombstone_cnt) {
+            printf("    round %d: counted=%zu recorded=%zu\n", round, tomb, bare->tombstone_cnt);
+            ht_bare_destroy(bare);
+            assert(0 && "multi-pass tombstone drift");
+        }
+        ht_bare_destroy(bare);
+    }
+    printf("  multi-pass tombstone accumulation: PASS\n");
+}
+
+// ============================================================================
+// Merged from test_ht_bugs.c: Long Probe Chain with Deletes
+// ============================================================================
+
+static void test_long_probe_chain_with_deletes(void) {
+    printf("  --- Long Probe Chain with Deletes ---\n");
+
+    ht_config_t cfg = {
+        .initial_capacity = 4,
+        .max_load_factor = 0.5f,
+        .min_load_factor = 0.0f,
+        .tomb_threshold = 0.0f,
+        .zombie_window = 0,
+    };
+
+    for (int trial = 0; trial < 20; trial++) {
+        ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+        if (!bare) continue;
+
+        for (int i = 0; i < 6; i++) {
+            char k[8];
+            memset(k, i, sizeof(k));
+            ht_bare_insert(bare, simple_hash(k, sizeof(k), NULL), i);
+        }
+
+        for (int i = 0; i < 4; i++) {
+            char k[8];
+            memset(k, i, sizeof(k));
+            ht_bare_remove(bare, simple_hash(k, sizeof(k), NULL));
+        }
+
+        ht_bare_compact(bare);
+
+        size_t live, tomb, empty;
+        count_bare_slots(bare, &live, &tomb, &empty);
+
+        if (live != bare->size || tomb != bare->tombstone_cnt) {
+            printf("    trial %d: live=%zu/%zu tomb=%zu/%zu\n",
+                   trial, live, bare->size, tomb, bare->tombstone_cnt);
+            ht_bare_destroy(bare);
+            assert(0 && "long probe chain: counters inconsistent after compact");
+        }
+        ht_bare_destroy(bare);
+    }
+    printf("  long probe chain with deletes: PASS\n");
+}
+
+// ============================================================================
+// Merged from test_ht_bugs.c: Arena Grow Failure During Value Update
+// ============================================================================
+
+static void test_arena_grow_failure_during_update(void) {
+    printf("  --- Arena Grow Failure During Update ---\n");
+
+    for (int trial = 0; trial < 20; trial++) {
+        alloc_mock_reset();
+        alloc_mock_set_max_alloc_calls(100);
+        ht_table_t *ht = ht_create(NULL, simple_hash, NULL, NULL);
+        if (!ht) continue;
+
+        char k[8] = {1};
+        char v[16] = {0};
+        bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+        if (!ok) { ht_destroy(ht); continue; }
+
+        size_t entry_before = ht->entry_count;
+
+        alloc_mock_set_max_alloc_size(1024);
+        char v_large[1400];
+        memset(v_large, 'x', sizeof(v_large));
+
+        ok = ht_upsert(ht, k, sizeof(k), v_large, sizeof(v_large));
+
+        if (!ok) {
+            if (ht->entry_count != entry_before) {
+                printf("    trial %d: entry_count=%zu expected=%zu\n",
+                       trial, ht->entry_count, entry_before);
+                ht_destroy(ht);
+                assert(0 && "arena grow failure: entry_count corrupted");
+            }
+        }
+        ht_destroy(ht);
+    }
+    printf("  arena grow failure during update: PASS\n");
+}
+
+// ============================================================================
+// Merged from test_ht_bugs.c: Mixed Spill and Normal Entries
+// ============================================================================
+
+static void test_mixed_spill_and_normal_entries(void) {
+    printf("  --- Mixed Spill and Normal Entries ---\n");
+
+    ht_table_t *ht = ht_create(NULL, simple_hash, NULL, NULL);
+    assert(ht);
+
+    for (int i = 0; i < 10; i++) {
+        char k[8], v[8];
+        memset(k, i, sizeof(k));
+        memset(v, i, sizeof(v));
+        ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+    }
+
+    char k_spill[8] = {100};
+    char v_spill[8] = {100};
+    ht_upsert_with_hash(ht, 0, k_spill, sizeof(k_spill), v_spill, sizeof(v_spill));
+
+    printf("    10 normal + 1 spill entry, size=%zu\n", ht_size(ht));
+
+    size_t vlen = 0;
+    const void *found = ht_find_with_hash(ht, 0, k_spill, sizeof(k_spill), &vlen);
+    assert(found && "mixed entries: spill entry not findable with hash=0");
+
+    ht_remove_with_hash(ht, 0, k_spill, sizeof(k_spill));
+    found = ht_find_with_hash(ht, 0, k_spill, sizeof(k_spill), &vlen);
+    assert(!found && "mixed entries: spill entry still found after remove");
+
+    printf("  mixed spill and normal entries: PASS\n");
+    ht_destroy(ht);
+}
+
+// ============================================================================
+// Merged from test_ht_bugs.c: 100% Remove Rate Stress
+// ============================================================================
+
+static void test_100pct_remove_rate(void) {
+    printf("  --- 100%% Remove Rate Stress ---\n");
+
+    ht_table_t *ht = ht_create(NULL, simple_hash, NULL, NULL);
+    assert(ht);
+
+    for (int i = 0; i < 100; i++) {
+        char k[8], v[8];
+        memset(k, i, sizeof(k));
+        memset(v, i, sizeof(v));
+        ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+    }
+
+    for (int i = 0; i < 100; i++) {
+        char k[8];
+        memset(k, i, sizeof(k));
+        ht_remove(ht, k, sizeof(k));
+    }
+
+    const char *err = check_table_invariants(ht);
+    assert(err == NULL && "invariant violation after 100% remove");
+
+    assert(ht_size(ht) == 0 && "100% remove rate: size != 0 after all removed");
+
+    printf("  100%% remove rate: empty table consistent: PASS\n");
+    ht_destroy(ht);
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 
-int main(void) {
+int run_ht_oom_tests(void) {
     printf("Test: OOM tests with state integrity verification\n\n");
 
     printf("=== Basic OOM Tests ===\n");
@@ -976,6 +1274,28 @@ int main(void) {
 
     printf("\n=== Cache Tests ===\n");
     test_cache_evict_works();
+
+    printf("\n=== Merged Bug Regression Tests ===\n");
+    alloc_mock_reset();
+    test_tombstone_counter_drift_removes();
+    alloc_mock_reset();
+    test_tombstone_counter_drift_compact();
+    alloc_mock_reset();
+    test_zombie_disabled_tombstone_accumulation();
+    alloc_mock_reset();
+    test_upsert_return_value();
+    alloc_mock_reset();
+    test_spill_lane_remove_consistency();
+    alloc_mock_reset();
+    test_multi_pass_tombstone_accumulation();
+    alloc_mock_reset();
+    test_long_probe_chain_with_deletes();
+    alloc_mock_reset();
+    test_arena_grow_failure_during_update();
+    alloc_mock_reset();
+    test_mixed_spill_and_normal_entries();
+    alloc_mock_reset();
+    test_100pct_remove_rate();
 
     printf("\nAll OOM tests passed with state integrity verification!\n");
     return 0;

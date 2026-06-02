@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-int main(void) {
+int run_htc_reference_model_tests(void) {
     htc_table_t *t = htc_create(NULL);
     /* Generate JSON trace on stdout for Python model replay */
     /* Note: This test is for trace generation; comparison is manual or scripted */

@@ -188,6 +188,7 @@ static void test_arena_stress(void) {
     struct arena *a = arena_create(256 * 1024);
     TEST_ASSERT_PTR(a, "arena_create returned NULL");
 
+    srand(42);
     void *ptrs[1000];
     size_t sizes[1000];
 

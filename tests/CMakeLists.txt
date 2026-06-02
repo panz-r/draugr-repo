@@ -1,37 +1,29 @@
 # Tests must always have assertions enabled (CMake Release sets -DNDEBUG)
 add_compile_options(-UNDEBUG)
 
-add_executable(test_ht test_ht.c)
-target_link_libraries(test_ht draugr)
-add_test(NAME ht_unit_tests COMMAND test_ht)
+# Combined ht tests (unit, public_api, migration, grow_shrink, cache,
+# internal, edge_cases_a, edge_cases_b, arena)
+set(HT_COMBINED_SRCS
+    test_ht_combined.c
+    test_ht.c
+    test_ht_public_api.c
+    test_ht_migration.c
+    test_ht_grow_shrink.c
+    test_ht_cache.c
+    test_ht_internal.c
+    test_ht_edge_cases_a.c
+    test_ht_edge_cases_b.c
+)
+if(NOT DRAUGR_USE_MALLOC)
+    list(APPEND HT_COMBINED_SRCS test_ht_arena.c)
+endif()
+add_executable(test_ht_combined ${HT_COMBINED_SRCS})
+target_link_libraries(test_ht_combined draugr)
+add_test(NAME ht_combined_tests COMMAND test_ht_combined)
 
-add_executable(test_public_api test_public_api.c)
-target_link_libraries(test_public_api draugr)
-add_test(NAME ht_public_api_tests COMMAND test_public_api)
-
-add_executable(test_stress test_stress.c)
-target_link_libraries(test_stress draugr)
-add_test(NAME ht_stress_tests COMMAND test_stress)
-
-add_executable(test_grow_shrink test_grow_shrink.c)
-target_link_libraries(test_grow_shrink draugr)
-add_test(NAME ht_grow_shrink_tests COMMAND test_grow_shrink)
-
-add_executable(test_migration test_migration.c)
-target_link_libraries(test_migration draugr)
-add_test(NAME ht_migration_tests COMMAND test_migration)
-
-add_executable(test_edge_cases_a test_edge_cases_a.c)
-target_link_libraries(test_edge_cases_a draugr)
-add_test(NAME ht_edge_case_a_tests COMMAND test_edge_cases_a)
-
-add_executable(test_edge_cases_b test_edge_cases_b.c)
-target_link_libraries(test_edge_cases_b draugr)
-add_test(NAME ht_edge_case_b_tests COMMAND test_edge_cases_b)
-
-add_executable(test_ht_cache test_ht_cache.c)
-target_link_libraries(test_ht_cache draugr)
-add_test(NAME ht_cache_tests COMMAND test_ht_cache)
+add_executable(test_ht_stress test_ht_stress.c)
+target_link_libraries(test_ht_stress draugr)
+add_test(NAME ht_stress_tests COMMAND test_ht_stress)
 
 # test_arena: only when arena is included (not DRAUGR_USE_MALLOC)
 if(NOT DRAUGR_USE_MALLOC)
@@ -41,10 +33,6 @@ target_include_directories(test_arena PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(test_arena m)
 add_test(NAME arena_tests COMMAND test_arena)
 
-add_executable(test_ht_arena test_ht_arena.c)
-target_link_libraries(test_ht_arena draugr)
-add_test(NAME ht_arena_tests COMMAND test_ht_arena)
-
 add_executable(test_arena_concurrent test_arena_concurrent.c)
 target_sources(test_arena_concurrent PRIVATE ${CMAKE_SOURCE_DIR}/src/arena.c)
 target_include_directories(test_arena_concurrent PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -52,14 +40,11 @@ target_link_libraries(test_arena_concurrent m pthread)
 add_test(NAME arena_concurrent_tests COMMAND test_arena_concurrent)
 endif()
 
-add_executable(test_internal test_internal.c)
-target_link_libraries(test_internal draugr)
-add_test(NAME ht_internal_tests COMMAND test_internal)
-
-add_executable(test_htc test_htc.c)
-target_compile_options(test_htc PRIVATE -Wno-missing-field-initializers)
-target_link_libraries(test_htc draugr)
-add_test(NAME htc_phase1_tests COMMAND test_htc)
+# Combined htc tests (phase1, reference_model, kv_property)
+add_executable(test_htc_combined test_htc_combined.c test_htc.c test_htc_reference_model.c test_htc_kv_property.c)
+target_compile_options(test_htc_combined PRIVATE -Wno-missing-field-initializers)
+target_link_libraries(test_htc_combined draugr m)
+add_test(NAME htc_combined_tests COMMAND test_htc_combined)
 
 add_executable(bench_htc bench_htc.c)
 target_link_libraries(bench_htc draugr m)
@@ -186,43 +171,19 @@ add_custom_target(cbmc_rsqf_all
     USES_TERMINAL
 )
 
-# Filter tests
-add_executable(test_bloom test_bloom.c)
-target_link_libraries(test_bloom draugr m)
-add_test(NAME bloom_filter_tests COMMAND test_bloom)
-
-add_executable(test_vacuum test_vacuum.c)
-target_link_libraries(test_vacuum draugr m)
-add_test(NAME vacuum_filter_tests COMMAND test_vacuum)
+# Combined filter tests (bloom, vacuum, vacuum_boundary, CQF, AMQ)
+add_executable(test_filter_combined test_filter_combined.c test_filters.c test_cqf.c test_amq.c)
+target_link_libraries(test_filter_combined draugr m)
+add_test(NAME filter_combined_tests COMMAND test_filter_combined)
 
 add_executable(test_vacuum_fuzz test_vacuum_fuzz.c)
 target_link_libraries(test_vacuum_fuzz draugr m)
 add_test(NAME vacuum_fuzz_tests COMMAND test_vacuum_fuzz)
 
-add_executable(test_vacuum_boundary test_vacuum_boundary.c)
-target_link_libraries(test_vacuum_boundary draugr m)
-add_test(NAME vacuum_boundary_tests COMMAND test_vacuum_boundary)
-
 add_executable(test_rsqf test_rsqf.c)
 target_link_libraries(test_rsqf draugr m)
 add_test(NAME rsqf_filter_tests COMMAND test_rsqf)
 set_tests_properties(rsqf_filter_tests PROPERTIES TIMEOUT 300)
-
-add_executable(test_cqf test_cqf.c)
-target_link_libraries(test_cqf draugr m)
-add_test(NAME cqf_filter_tests COMMAND test_cqf)
-
-add_executable(test_expand test_expand.c)
-target_link_libraries(test_expand draugr m)
-add_test(NAME cqf_expand_tests COMMAND test_expand)
-
-add_executable(test_merge_hang test_merge_hang.c)
-target_link_libraries(test_merge_hang draugr m)
-add_test(NAME cqf_merge_hang COMMAND test_merge_hang)
-
-add_executable(test_collision test_collision.c)
-target_link_libraries(test_collision draugr m)
-add_test(NAME cqf_collision COMMAND test_collision)
 
 add_executable(test_infinifilter test_infinifilter.c)
 target_link_libraries(test_infinifilter draugr m)
@@ -232,46 +193,20 @@ add_executable(test_memento_filter test_memento_filter.c)
 target_link_libraries(test_memento_filter draugr m)
 add_test(NAME memento_filter_tests COMMAND test_memento_filter)
 
-add_executable(test_fingerprint_oracle test_fingerprint_oracle.c)
-target_link_libraries(test_fingerprint_oracle draugr m)
-add_test(NAME fingerprint_oracle_tests COMMAND test_fingerprint_oracle)
+add_executable(test_rsqf_cqf_compare test_rsqf_cqf_compare.c)
+target_link_libraries(test_rsqf_cqf_compare draugr m)
+add_test(NAME rsqf_cqf_compare_tests COMMAND test_rsqf_cqf_compare)
 
-add_executable(test_random_diff test_random_diff.c)
-target_link_libraries(test_random_diff draugr m)
-add_test(NAME random_diff_tests COMMAND test_random_diff 42 10000)
+add_executable(test_util test_util.c ../src/util.c)
+target_include_directories(test_util PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_util m)
+add_test(NAME util_tests COMMAND test_util)
 
-add_executable(test_rank_select test_rank_select.c)
-target_link_libraries(test_rank_select m)
-add_test(NAME rank_select_tests COMMAND test_rank_select)
+# Combined QF fuzz tests (CQF + RSQF, shared ref_multiset)
+add_executable(test_qf_fuzz_combined test_qf_fuzz_combined.c test_cqf_fuzz.c test_rsqf_fuzz.c)
+target_link_libraries(test_qf_fuzz_combined draugr m)
+add_test(NAME qf_fuzz_combined_tests COMMAND test_qf_fuzz_combined)
 
-add_executable(test_amq test_amq.c)
-target_link_libraries(test_amq draugr m)
-add_test(NAME amq_filter_tests COMMAND test_amq)
-
-# CQF fuzzer with reference multiset
-add_executable(test_cqf_fuzz test_cqf_fuzz.c)
-target_link_libraries(test_cqf_fuzz draugr m)
-add_test(NAME cqf_fuzz_tests COMMAND test_cqf_fuzz)
-
-# RSQF fuzzer with reference multiset
-add_executable(test_rsqf_fuzz test_rsqf_fuzz.c)
-target_link_libraries(test_rsqf_fuzz draugr m)
-add_test(NAME rsqf_fuzz_tests COMMAND test_rsqf_fuzz)
-
-# Slot free verification (fast vs reference slot_is_free) for RSQF and CQF
-add_executable(test_rsqf_cqf_slot_free_verify test_slot_free_verify.c)
-target_link_libraries(test_rsqf_cqf_slot_free_verify draugr m)
-add_test(NAME rsqf_cqf_slot_free_verify_tests COMMAND test_rsqf_cqf_slot_free_verify)
-
-# CQF mutation testing harness (no mutation flags = baseline pass)
-add_executable(test_cqf_mutation test_cqf_mutation.c)
-target_link_libraries(test_cqf_mutation draugr m)
-add_test(NAME cqf_mutation_tests COMMAND test_cqf_mutation)
-
-# Reference model trace generator (C-side validation only)
-add_executable(test_reference_model test_reference_model.c)
-target_link_libraries(test_reference_model draugr m)
-add_test(NAME reference_model_tests COMMAND test_reference_model)
 
 # Concurrent filter test
 add_executable(test_htc_filter test_htc_filter.c)
@@ -283,14 +218,6 @@ add_executable(test_amq_property test_amq_property.c)
 target_link_libraries(test_amq_property draugr m)
 add_test(NAME amq_property_tests COMMAND test_amq_property)
 
-# htc_kv high-level key-value wrapper
-add_executable(test_htc_kv test_htc_kv.c)
-target_link_libraries(test_htc_kv draugr m)
-add_test(NAME htc_kv_tests COMMAND test_htc_kv)
-
-add_executable(test_htc_kv_property test_htc_kv_property.c)
-target_link_libraries(test_htc_kv_property draugr m)
-add_test(NAME htc_kv_property_tests COMMAND test_htc_kv_property)
 
 # htc_kv concurrency stress tests (ASan/TSan recommended)
 add_executable(test_htc_kv_stress test_htc_kv_stress.c)
@@ -307,67 +234,23 @@ add_test(NAME htc_concurrency_tests COMMAND test_htc_concurrency)
 # malloc/calloc/free, which --wrap can intercept precisely.
 set(WRAP_TEST_COMMON ../src/ht.c ../src/ht_cache.c ../src/util.c)
 
-add_executable(test_oom test_oom.c)
-target_sources(test_oom PRIVATE ${WRAP_TEST_COMMON})
-target_include_directories(test_oom PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(test_oom PRIVATE DRAUGR_USE_MALLOC)
-target_link_options(test_oom PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
-target_link_libraries(test_oom m)
-add_test(NAME ht_oom_tests COMMAND test_oom)
+# Combined --wrap ht tests (oom, property, property_b, property_c)
+set(HT_WRAP_SRCS
+    test_ht_wrap_combined.c
+    test_ht_oom.c
+    test_ht_property.c
+    test_ht_property_b.c
+    test_ht_property_c.c
+    test_htc_fault_injection.c
+    property_utils.c
+    ${WRAP_TEST_COMMON}
+    ../src/htc.c
+    ../src/htc_kv.c
+)
+add_executable(test_ht_wrap_combined ${HT_WRAP_SRCS})
+target_include_directories(test_ht_wrap_combined PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(test_ht_wrap_combined PRIVATE DRAUGR_USE_MALLOC)
+target_link_options(test_ht_wrap_combined PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
+target_link_libraries(test_ht_wrap_combined m pthread)
+add_test(NAME ht_wrap_combined_tests COMMAND test_ht_wrap_combined)
 
-add_executable(test_bugs test_bugs.c)
-target_sources(test_bugs PRIVATE ${WRAP_TEST_COMMON})
-target_include_directories(test_bugs PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(test_bugs PRIVATE DRAUGR_USE_MALLOC)
-target_link_options(test_bugs PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
-target_link_libraries(test_bugs m)
-add_test(NAME ht_bugs_tests COMMAND test_bugs)
-
-# Property-based hash table testing (uses --wrap allocator interception)
-add_executable(test_property test_property.c)
-target_sources(test_property PRIVATE ${WRAP_TEST_COMMON})
-target_include_directories(test_property PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(test_property PRIVATE DRAUGR_USE_MALLOC)
-target_link_options(test_property PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
-target_link_libraries(test_property m)
-add_test(NAME ht_property_tests COMMAND test_property)
-
-set(PROPERTY_UTILS property_utils.c)
-
-add_executable(test_property_a test_property_a.c ${PROPERTY_UTILS})
-target_sources(test_property_a PRIVATE ${WRAP_TEST_COMMON})
-target_include_directories(test_property_a PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(test_property_a PRIVATE DRAUGR_USE_MALLOC)
-target_link_options(test_property_a PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
-target_link_libraries(test_property_a m)
-add_test(NAME ht_property_tests_a COMMAND test_property_a)
-
-add_executable(test_property_c test_property_c.c ${PROPERTY_UTILS})
-target_sources(test_property_c PRIVATE ${WRAP_TEST_COMMON})
-target_include_directories(test_property_c PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(test_property_c PRIVATE DRAUGR_USE_MALLOC)
-target_link_options(test_property_c PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
-target_link_libraries(test_property_c m)
-add_test(NAME ht_property_tests_c COMMAND test_property_c)
-
-add_executable(test_property_b test_property_b.c ${PROPERTY_UTILS})
-target_sources(test_property_b PRIVATE ${WRAP_TEST_COMMON})
-target_include_directories(test_property_b PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(test_property_b PRIVATE DRAUGR_USE_MALLOC)
-target_link_options(test_property_b PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
-target_link_libraries(test_property_b m)
-add_test(NAME ht_property_tests_b COMMAND test_property_b)
-
-# Fault injection tests — M4, A1-A3, R3 (--wrap intercepts allocators)
-set(FI_TEST_SOURCES ../src/htc.c ../src/htc_kv.c ${WRAP_TEST_COMMON})
-add_executable(test_fault_injection test_fault_injection.c)
-target_sources(test_fault_injection PRIVATE ${FI_TEST_SOURCES})
-target_include_directories(test_fault_injection PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(test_fault_injection PRIVATE DRAUGR_USE_MALLOC)
-target_link_options(test_fault_injection PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
-target_link_libraries(test_fault_injection m pthread)
-add_test(NAME fault_injection_tests COMMAND test_fault_injection)
-
-add_executable(test_next_pow2 test_next_pow2.c ../src/util.c)
-target_include_directories(test_next_pow2 PRIVATE ${CMAKE_SOURCE_DIR}/include)
-add_test(NAME next_pow2_tests COMMAND test_next_pow2)

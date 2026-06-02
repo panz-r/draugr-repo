@@ -8,80 +8,12 @@
  *   A3: htc_arena_alloc_block_oom    (calloc fail for arena block → ERR_OOM)
  *   R3: htc_grow_bitmap_null_regression (subsumed by A1 — no crash on grow OOM)
  *
- * Uses --wrap to intercept malloc/calloc/realloc/free, same pattern as test_oom.c.
+ * Uses --wrap to intercept malloc/calloc/realloc/free via property_utils.
  */
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <assert.h>
-
-#include "draugr/ht.h"
+#include "property_utils.h"
 #include "draugr/htc.h"
 #include "draugr/htc_kv.h"
-#include "draugr/ht_internal.h"
-
-/* ─── Mock allocator ─────────────────────────────────────────────── */
-
-extern void *__real_malloc(size_t size);
-extern void *__real_calloc(size_t nmemb, size_t size);
-extern void *__real_realloc(void *ptr, size_t size);
-extern void  __real_free(void *ptr);
-
-static struct {
-    int     max_alloc_calls;
-    int     alloc_count;
-    int     alloc_num_to_fail;
-    bool    fail_by_size;
-    size_t  fail_size_threshold;
-    int     fail_count;
-} mock = {-1, 0, -1, false, 0, 0};
-
-static void alloc_mock_reset(void) {
-    mock.max_alloc_calls    = -1;
-    mock.alloc_count        = 0;
-    mock.alloc_num_to_fail  = -1;
-    mock.fail_by_size       = false;
-    mock.fail_size_threshold = SIZE_MAX;
-    mock.fail_count         = 0;
-}
-
-static int  alloc_mock_get_count(void) { return mock.alloc_count; }
-static void alloc_mock_set_alloc_num_to_fail(int n) { mock.alloc_num_to_fail = n; }
-
-static bool should_fail(size_t size) {
-    if (mock.max_alloc_calls > 0 && mock.alloc_count >= mock.max_alloc_calls)
-        return true;
-    if (mock.fail_by_size && size >= mock.fail_size_threshold)
-        return true;
-    if (mock.alloc_num_to_fail >= 0 && mock.alloc_count == mock.alloc_num_to_fail)
-        return true;
-    return false;
-}
-
-void *__wrap_malloc(size_t size) {
-    mock.alloc_count++;
-    if (should_fail(size)) { mock.fail_count++; return NULL; }
-    return __real_malloc(size);
-}
-
-void *__wrap_calloc(size_t nmemb, size_t size) {
-    mock.alloc_count++;
-    if (should_fail(nmemb * size)) { mock.fail_count++; return NULL; }
-    return __real_calloc(nmemb, size);
-}
-
-void *__wrap_realloc(void *ptr, size_t size) {
-    mock.alloc_count++;
-    if (should_fail(size)) { mock.fail_count++; return NULL; }
-    return __real_realloc(ptr, size);
-}
-
-void __wrap_free(void *ptr) {
-    __real_free(ptr);
-}
 
 /* ─── Helpers ────────────────────────────────────────────────────── */
 
@@ -279,7 +211,7 @@ static void test_a3_arena_block_oom(void) {
 
 /* ─── Main ───────────────────────────────────────────────────────── */
 
-int main(void) {
+int run_htc_fault_injection_tests(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("fault injection tests:\n");
 

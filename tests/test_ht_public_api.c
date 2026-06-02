@@ -21,6 +21,7 @@
 
 #include "draugr/ht.h"
 #include "draugr/ht_internal.h"
+#include "test_ht_hash.h"
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -50,17 +51,6 @@ static int tests_failed = 0;
 // ============================================================================
 // Test Infrastructure
 // ============================================================================
-
-static uint64_t simple_hash(const void *key, size_t len, void *ctx) {
-    (void)ctx;
-    uint64_t h = 0xcbf29ce484222325ULL;
-    const uint8_t *p = (const uint8_t *)key;
-    for (size_t i = 0; i < len; i++) {
-        h ^= p[i];
-        h *= 0x100000001b3ULL;
-    }
-    return h;
-}
 
 static bool simple_eq(const void *a, size_t len_a, const void *b, size_t len_b, void *ctx) {
     (void)ctx;
@@ -1355,7 +1345,7 @@ static void test_ht_bare_dump_basic(void) {
 // Main
 // ============================================================================
 
-int main(void) {
+int run_ht_public_api_tests(void) {
     printf("========================================\n");
     printf("Public API Test Suite: draugr Hash Table\n");
     printf("========================================\n");

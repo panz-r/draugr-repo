@@ -3,7 +3,7 @@
 static void test_interleaved_iterator_modification(void) {
     printf("\n=== Property: Interleaved Iterator Modification ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xC3D4E5F6);
+    uint32_t seed = (uint32_t)(0xC3D4E5F6);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -54,7 +54,7 @@ static void test_interleaved_iterator_modification(void) {
 static void test_duplicate_key_handling(void) {
     printf("\n=== Property: Duplicate Key Handling ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xA7B8C9DA);
+    uint32_t seed = (uint32_t)(0xA7B8C9DA);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -95,7 +95,7 @@ static void test_duplicate_key_handling(void) {
 static void test_many_small_values(void) {
     printf("\n=== Property: Many Small Values Stress ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xB8C9DAEB);
+    uint32_t seed = (uint32_t)(0xB8C9DAEB);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -148,7 +148,7 @@ static void test_many_small_values(void) {
 static void test_spill_lane_hash_one(void) {
     printf("\n=== Property: Spill Lane Hash=1 ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xC9DAECFD);
+    uint32_t seed = (uint32_t)(0xC9DAECFD);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -195,7 +195,7 @@ static void test_spill_lane_hash_one(void) {
 static void test_insert_remove_find_balance(void) {
     printf("\n=== Property: Insert/Remove/Find Balance ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xEBFD0E1F);
+    uint32_t seed = (uint32_t)(0xEBFD0E1F);
     uint64_t sm_state = (uint64_t)seed << 1;
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -282,7 +282,7 @@ static void test_insert_remove_find_balance(void) {
 static void test_resize_with_iterators(void) {
     printf("\n=== Property: Resize With Iterators ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xE5F6A7B9);
+    uint32_t seed = (uint32_t)(0xE5F6A7B9);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -337,7 +337,7 @@ static void test_resize_with_iterators(void) {
 static void test_spill_edge_cases(void) {
     printf("\n=== Property: Spill Edge Cases ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xF6A7B8CA);
+    uint32_t seed = (uint32_t)(0xF6A7B8CA);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -398,7 +398,7 @@ static void test_spill_edge_cases(void) {
 static void test_entry_reallocation(void) {
     printf("\n=== Property: Entry Reallocation ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xB8C9DAEC);
+    uint32_t seed = (uint32_t)(0xB8C9DAEC);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -444,7 +444,7 @@ static void test_entry_reallocation(void) {
 static void test_chaos_random(void) {
     printf("\n=== Property: Chaos Random Testing ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0x5A5A5A5AULL);
+    uint64_t sm_state = ( 0x5A5A5A5AULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u sm_state=%lu\n", seed, (unsigned long)sm_state);
@@ -551,7 +551,7 @@ static void test_chaos_random(void) {
 static void test_iterator_during_resize(void) {
     printf("\n=== Property: Iterator During Resize ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADBEEFULL);
+    uint64_t sm_state = ( 0xDEADBEEFULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -617,7 +617,7 @@ static void test_iterator_during_resize(void) {
 static void test_null_value_handling(void) {
     printf("\n=== Property: Null Value Handling ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0x12345678ABCDULL);
+    uint64_t sm_state = ( 0x12345678ABCDULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -667,7 +667,7 @@ static void test_null_value_handling(void) {
 static void test_large_value_stress(void) {
     printf("\n=== Property: Large Value Stress ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xCAFEBABEULL);
+    uint64_t sm_state = ( 0xCAFEBABEULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -729,7 +729,7 @@ static void test_large_value_stress(void) {
 static void test_boundary_capacities(void) {
     printf("\n=== Property: Boundary Capacities ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEADC0DEULL);
+    uint64_t sm_state = ( 0xDEADC0DEULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -788,7 +788,7 @@ static void test_prefix_keys(void) {
     if (getenv("DRAUGR_SM_STATE"))
         sm_state = (uint64_t)strtoull(getenv("DRAUGR_SM_STATE"), NULL, 10);
     else
-        sm_state = (uint64_t)(time(NULL) ^ 0xFADE1234ULL);
+        sm_state = ( 0xFADE1234ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     if (getenv("DRAUGR_SEED")) seed = (uint32_t)atol(getenv("DRAUGR_SEED"));
     my_srand(seed);
@@ -861,7 +861,7 @@ static void test_prefix_keys(void) {
 static void test_secondary_collision(void) {
     printf("\n=== Property: Secondary Hash Collision ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xCAFEEBADULL);
+    uint64_t sm_state = ( 0xCAFEEBADULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -933,7 +933,7 @@ static void test_secondary_collision(void) {
 static void test_entry_migration(void) {
     printf("\n=== Property: Entry Migration ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEAD0001ULL);
+    uint64_t sm_state = ( 0xDEAD0001ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1011,7 +1011,7 @@ static void test_entry_migration(void) {
 static void test_zero_length_key_value(void) {
     printf("\n=== Property: Zero Length Key/Value ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xFEED0001ULL);
+    uint64_t sm_state = ( 0xFEED0001ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1091,7 +1091,7 @@ static void test_zero_length_key_value(void) {
 static void test_failed_resize_recovery(void) {
     printf("\n=== Property: Failed Resize Recovery ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xABCDABCDULL);
+    uint64_t sm_state = ( 0xABCDABCDULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1167,7 +1167,7 @@ static void test_failed_resize_recovery(void) {
 static void test_spill_exhaustion(void) {
     printf("\n=== Property: Spill Slot Exhaustion ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEAD5555ULL);
+    uint64_t sm_state = ( 0xDEAD5555ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1257,7 +1257,7 @@ static void test_spill_exhaustion(void) {
 static void test_iterator_during_compact(void) {
     printf("\n=== Property: Iterator During Compact ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xABCD0002ULL);
+    uint64_t sm_state = ( 0xABCD0002ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1330,7 +1330,7 @@ static void test_iterator_during_compact(void) {
 static void test_dual_iterator(void) {
     printf("\n=== Property: Dual Iterator ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xABCD0003ULL);
+    uint64_t sm_state = ( 0xABCD0003ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1387,12 +1387,8 @@ static void test_dual_iterator(void) {
     ht_destroy(ht);
 }
 
-// ============================================================================
-// Test 43: Remove With OOM
-// ============================================================================
 
-
-int main(void) {
+int run_ht_property_c_tests(void) {
     printf("========================================\n");
     printf("Property-Based Testing: draugr Hash Table\n");
     printf("========================================\n");

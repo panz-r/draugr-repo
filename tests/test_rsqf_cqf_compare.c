@@ -1214,6 +1214,273 @@ static void test_rsqf_exhaustive_small_state(void) {
     printf("  RSQF exhaustive small-state: PASS\n");
 }
 
+/* ============================================================================
+ * Randomized differential tests (merged from test_rsqf_cqf_random_diff.c)
+ * ============================================================================ */
+
+static uint64_t xorshift64(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+#define RD_REF_SIZE 65536
+
+typedef struct {
+    uint64_t key;
+    uint64_t count;
+    int      used;
+} rd_entry_t;
+
+typedef struct {
+    rd_entry_t entries[RD_REF_SIZE];
+} rd_table_t;
+
+static void rd_init(rd_table_t *rt) {
+    memset(rt, 0, sizeof(*rt));
+}
+
+static uint64_t rd_hash(uint64_t key) {
+    return key * 0x9e3779b97f4a7c15ULL;
+}
+
+static rd_entry_t *rd_lookup(rd_table_t *rt, uint64_t key) {
+    uint64_t h = rd_hash(key) % RD_REF_SIZE;
+    for (uint64_t i = 0; i < RD_REF_SIZE; i++) {
+        uint64_t idx = (h + i) % RD_REF_SIZE;
+        if (!rt->entries[idx].used || rt->entries[idx].key == key)
+            return &rt->entries[idx];
+    }
+    return NULL;
+}
+
+static void rd_insert(rd_table_t *rt, uint64_t key) {
+    rd_entry_t *e = rd_lookup(rt, key);
+    if (!e) return;
+    e->key = key;
+    e->count++;
+    e->used = 1;
+}
+
+static int rd_delete(rd_table_t *rt, uint64_t key) {
+    rd_entry_t *e = rd_lookup(rt, key);
+    if (!e || !e->used || e->count == 0) return 0;
+    e->count--;
+    if (e->count == 0) e->used = 0;
+    return 1;
+}
+
+static uint64_t rd_count(rd_table_t *rt, uint64_t key) {
+    rd_entry_t *e = rd_lookup(rt, key);
+    if (!e || !e->used) return 0;
+    return e->count;
+}
+
+static int test_rsqf_random(uint64_t seed, int ops) {
+    rd_table_t ref;
+    rd_init(&ref);
+    uint64_t rng = seed;
+    rsqf_filter_t *rf = rsqf_filter_create(4096, 10);
+    if (!rf) return -1;
+    int failures = 0;
+
+    for (int i = 0; i < ops; i++) {
+        uint64_t key = xorshift64(&rng) & 0xFFFF;
+        int op = (int)(xorshift64(&rng) % 3);
+
+        switch (op) {
+        case 0:
+            rd_insert(&ref, key);
+            rsqf_err_t e = rsqf_filter_insert(rf, key);
+            if (e != RSQF_OK && e != RSQF_ERR_FULL) failures++;
+            break;
+        case 1: {
+            bool rp = (rd_count(&ref, key) > 0);
+            bool fp = rsqf_filter_lookup(rf, key);
+            (void)rp; (void)fp;
+            break;
+        }
+        case 2: {
+            int rok = rd_delete(&ref, key);
+            rsqf_err_t e = rsqf_filter_delete(rf, key);
+            if (rok && e != RSQF_OK && e != RSQF_ERR_NOT_FOUND) failures++;
+            if (!rok && e != RSQF_ERR_NOT_FOUND && e != RSQF_OK) failures++;
+            break;
+        }
+        }
+        if (failures > 0) break;
+    }
+    rsqf_filter_destroy(rf);
+    return failures;
+}
+
+static int test_cqf_random(uint64_t seed, int ops) {
+    rd_table_t ref;
+    rd_init(&ref);
+    uint64_t rng = seed;
+    cqf_filter_t *cf = cqf_filter_create(2048, 10);
+    if (!cf) return -1;
+    int failures = 0;
+
+    for (int i = 0; i < ops; i++) {
+        uint64_t key = xorshift64(&rng) & 0x7FFF;
+        int op = (int)(xorshift64(&rng) % 4);
+
+        switch (op) {
+        case 0:
+            rd_insert(&ref, key);
+            cqf_err_t e = cqf_filter_insert(cf, key);
+            if (e != CQF_OK && e != CQF_ERR_FULL) failures++;
+            break;
+        case 1: {
+            bool rp = (rd_count(&ref, key) > 0);
+            bool fp = cqf_filter_lookup(cf, key);
+            (void)rp; (void)fp;
+            break;
+        }
+        case 2: {
+            int rok = rd_delete(&ref, key);
+            cqf_err_t e = cqf_filter_delete(cf, key);
+            if (rok && e != CQF_OK && e != CQF_ERR_NOT_FOUND) failures++;
+            if (!rok && e != CQF_ERR_NOT_FOUND && e != CQF_OK) failures++;
+            break;
+        }
+        case 3: {
+            uint64_t rc = rd_count(&ref, key);
+            uint64_t fc = cqf_filter_count_occurrences(cf, key);
+            if (fc < rc) failures++;
+            break;
+        }
+        }
+        if (failures > 0) break;
+    }
+    cqf_filter_destroy(cf);
+    return failures;
+}
+
+static void test_random_diff(void) {
+    printf("\n=== RSQF-CQF Randomized Differential Test ===\n");
+    uint64_t seed = 42;
+    int ops = 10000;
+    printf("  seed=%lu ops=%d\n", seed, ops);
+
+    int rf = test_rsqf_random(seed, ops);
+    printf("  RSQF: %s\n", rf == 0 ? "PASS" : "FAIL");
+    assert(rf == 0);
+
+    int cf = test_cqf_random(seed + 1, ops);
+    printf("  CQF: %s\n", cf == 0 ? "PASS" : "FAIL");
+    assert(cf == 0);
+}
+
+/* ============================================================================
+ * Slot-is-free verification (merged from test_rsqf_cqf_slot_free_verify.c)
+ * ============================================================================ */
+
+static uint64_t sf_rank64(uint64_t w, uint64_t pos) {
+    uint64_t m = (pos < 63) ? ((1ULL << (pos + 1)) - 1) : ~0ULL;
+    return __builtin_popcountll(w & m);
+}
+static uint64_t sf_rank_bv(const uint64_t *bv, uint64_t nb, uint64_t pos) {
+    uint64_t blk = pos / 64, off = pos % 64, r = 0;
+    for (uint64_t i = 0; i < blk && i < nb; i++) r += __builtin_popcountll(bv[i]);
+    if (blk < nb) r += sf_rank64(bv[blk], off);
+    return r;
+}
+static uint64_t sf_select64(uint64_t w, uint64_t k) {
+    uint64_t pop = __builtin_popcountll(w);
+    if (k == 0 || k > pop) return 64;
+    uint64_t lo = 0, hi = 63;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        uint64_t lb = w & ((1ULL << (mid + 1)) - 1);
+        if ((uint64_t)__builtin_popcountll(lb) >= k) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+}
+static uint64_t sf_select_bv(const uint64_t *bv, uint64_t nb, uint64_t k, uint64_t limit) {
+    if (k == 0) return 0;
+    uint64_t seen = 0;
+    for (uint64_t i = 0; i < nb; i++) {
+        uint64_t pc = __builtin_popcountll(bv[i]);
+        if (seen + pc >= k) return i * 64 + sf_select64(bv[i], k - seen);
+        seen += pc;
+    }
+    return limit;
+}
+
+static bool sf_ref(const uint64_t *occ, const uint64_t *run,
+                    uint64_t nb, uint64_t ns, uint64_t pos) {
+    uint64_t lim = ns - 1, tot = sf_rank_bv(occ, nb, lim);
+    for (uint64_t k = 1; k <= tot; k++) {
+        uint64_t e = sf_select_bv(run, nb, k, lim);
+        uint64_t s = (k > 1) ? sf_select_bv(run, nb, k-1, lim) + 1 : 0;
+        if (e >= s) { if (pos >= s && pos <= e) return false; }
+        else { if (pos >= s || pos <= e) return false; }
+    }
+    return true;
+}
+
+static bool sf_fast(const uint64_t *occ, const uint64_t *run,
+                     uint64_t nb, uint64_t ns, uint64_t pos) {
+    uint64_t lim = ns - 1;
+    uint64_t tot = sf_rank_bv(occ, nb, lim);
+    for (uint64_t k = 1; k <= tot; k++) {
+        uint64_t e = sf_select_bv(run, nb, k, lim);
+        uint64_t s = (k > 1) ? sf_select_bv(run, nb, k-1, lim) + 1 : 0;
+        if (e >= s) { if (pos >= s && pos <= e) return false; }
+        else { if (pos >= s || pos <= e) return false; }
+    }
+    return true;
+}
+
+static int sf_mismatches;
+
+static void sf_check_all(const uint64_t *occ, const uint64_t *run,
+                          uint64_t nb, uint64_t ns, const char *label) {
+    for (uint64_t p = 0; p < ns; p++) {
+        bool f = sf_fast(occ, run, nb, ns, p);
+        bool r = sf_ref(occ, run, nb, ns, p);
+        if (f != r && sf_mismatches < 30)
+            printf("  MIS %s pos=%lu fast=%d ref=%d\n", label, p, f, r);
+        if (f != r) sf_mismatches++;
+    }
+}
+
+static void test_slot_free_verify(void) {
+    printf("\n=== Slot-is-free fast == reference ===\n");
+    sf_mismatches = 0;
+    srand(42);
+    for (int t = 0; t < 200; t++) {
+        rsqf_filter_t *rf = rsqf_filter_create(64, 4);
+        cqf_filter_t *cf = cqf_filter_create(64, 4);
+        uint64_t *ro = (uint64_t *)(rf + 1), *rr = ro + rf->num_blocks;
+        uint64_t *co = (uint64_t *)(cf + 1), *cr = co + cf->num_blocks;
+        uint64_t nb = rf->num_blocks, ns = rf->num_slots;
+
+        for (int op = 0; op < 40; op++) {
+            uint64_t h = (uint64_t)(rand() * 0x9e3779b97f4a7c15ULL);
+            (rand() % 3 < 2) ? rsqf_filter_insert(rf, h) : rsqf_filter_delete(rf, h);
+            (rand() % 3 < 2) ? cqf_filter_insert(cf, h) : cqf_filter_delete(cf, h);
+            sf_check_all(ro, rr, nb, ns, "R");
+            sf_check_all(co, cr, nb, ns, "C");
+        }
+        for (uint64_t q = 14; q < 16; q++)
+            { uint64_t fp = (q << 4) | (rand() & 0xF); rsqf_filter_insert(rf, fp); cqf_filter_insert(cf, fp); }
+        for (uint64_t q = 0; q < 2; q++)
+            { uint64_t fp = (q << 4) | (rand() & 0xF); rsqf_filter_insert(rf, fp); cqf_filter_insert(cf, fp); }
+        sf_check_all(ro, rr, nb, ns, "Rw");
+        sf_check_all(co, cr, nb, ns, "Cw");
+        rsqf_filter_destroy(rf); cqf_filter_destroy(cf);
+    }
+    printf("  Total mismatches: %d\n", sf_mismatches);
+    assert(sf_mismatches == 0);
+    printf("  Slot-is-free: PASS\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
@@ -1235,6 +1502,9 @@ int main(void) {
     test_rsqf_offset_validation();
     test_rsqf_exhaustive_small_state();
 
-    printf("\nAll fingerprint-oracle tests PASS\n");
+    test_random_diff();
+    test_slot_free_verify();
+
+    printf("\nAll RSQF-CQF comparison tests PASS\n");
     return 0;
 }

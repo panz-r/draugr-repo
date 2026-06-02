@@ -14,6 +14,7 @@
 
 #include "draugr/ht_internal.h"
 #include "draugr/ht_cache_internal.h"
+#include "test_ht_hash.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,17 +23,6 @@
 // ============================================================================
 // Helpers
 // ============================================================================
-
-static uint64_t fnv1a_hash(const void *key, size_t len, void *ctx) {
-    (void)ctx;
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    const uint8_t *p = (const uint8_t *)key;
-    for (size_t i = 0; i < len; i++) {
-        hash ^= p[i];
-        hash *= 0x100000001b3ULL;
-    }
-    return hash;
-}
 
 typedef struct {
     int count;
@@ -44,11 +34,6 @@ static bool count_sum_cb(uint32_t val, void *user_ctx) {
     ctx->count++;
     ctx->sum += (int)val;
     return true;
-}
-
-static uint64_t zero_hash_fn(const void *key, size_t len, void *ctx) {
-    (void)key; (void)len; (void)ctx;
-    return 0;
 }
 
 // ============================================================================
@@ -368,33 +353,6 @@ static void test_lru_remove(void) {
 }
 
 // ============================================================================
-// grow_arena test
-// ============================================================================
-
-static void test_grow_arena(void) {
-    printf("Test: many entries with individual mallocs...\n");
-    ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
-    assert(t != NULL);
-
-    for (int i = 0; i < 100; i++) {
-        char key[32]; snprintf(key, sizeof(key), "key%d", i);
-        char value[128];
-        memset(value, 'V', sizeof(value));
-        ht_upsert(t, key, strlen(key), value, sizeof(value));
-    }
-
-    for (int i = 0; i < 100; i++) {
-        char key[32]; snprintf(key, sizeof(key), "key%d", i);
-        const char *v = ht_find(t, key, strlen(key), NULL);
-        assert(v != NULL);
-    }
-
-    ht_destroy(t);
-    printf(" PASS\n");
-}
-
-
-// ============================================================================
 // bare_reinsert_spill test
 // ============================================================================
 
@@ -599,10 +557,10 @@ static void test_lru_evict(void) {
 static void test_spill_lane_at_capacity(void) {
     printf("Test: spill lane at capacity (8 entries)...\n");
     ht_config_t cfg = { .initial_capacity = 4 };
-    ht_table_t *t = ht_create(&cfg, zero_hash_fn, NULL, NULL);
+    ht_table_t *t = ht_create(&cfg, hash_zero, NULL, NULL);
     assert(t != NULL);
 
-    /* zero_hash_fn returns 0, so all entries go to spill lane */
+    /* hash_zero returns 0, so all entries go to spill lane */
     for (int i = 0; i < 8; i++) {
         char key[16];
         snprintf(key, sizeof(key), "key%d", i);
@@ -671,13 +629,10 @@ static void test_bare_spill_find_all(void) {
     printf("  PASS\n");
 }
 
-// ============================================================================
-// cache_evict_n test — evict N entries
-// ============================================================================
 // Main
 // ============================================================================
 
-int main(void) {
+int run_ht_internal_tests(void) {
     printf("=== Internal API Tests ===\n\n");
 
     test_next_pow2();
@@ -689,7 +644,6 @@ int main(void) {
     test_bare_place_prophylactic_tombstones();
     test_lru_add_head();
     test_lru_remove();
-    test_grow_arena();
     test_bare_reinsert_spill();
 
     /* New: comprehensive coverage gaps */

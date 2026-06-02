@@ -1,5 +1,6 @@
 #include "draugr/htc.h"
 #include "draugr/htc_internal.h"
+#include "test_macros.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,18 +13,6 @@ static struct arena *test_arena = NULL;
 #else
 static void *test_arena __attribute__((unused)) = NULL;
 #endif
-
-static int tests_passed = 0;
-static int tests_total = 0;
-
-#define TEST(name) do { \
-    printf("  %s ... ", name); \
-    tests_total++; \
-} while (0)
-#define PASS() do { \
-    printf("PASS\n"); \
-    tests_passed++; \
-} while (0)
 
 static uint64_t hash_seq(int i) { return (uint64_t)i * 0x9e3779b97f4a7c15ULL; }
 
@@ -631,265 +620,6 @@ static void test_poison_on_free(void) {
     PASS();
 }
 
-/* ─── Concurrent migration coherence test (Battery 23) ────────── */
-/* Two threads insert non-overlapping key ranges concurrently while
- * the table may grow.  After both finish inserting, verify all keys
- * are findable.  A pthread_barrier separates the insert phase from
- * the verify phase, eliminating the race between insert and follow-up
- * find that caused false-positive failures in the original version. */
-typedef struct {
-    htc_table_t *t;
-    int          start;
-    int          count;
-    int          fail_i;
-    int          fail_code;
-} migration_thread_arg_t;
-
-static void *migration_thread_worker(void *arg) {
-    migration_thread_arg_t *a = (migration_thread_arg_t *)arg;
-    for (int i = a->start; i < a->start + a->count; i++) {
-        uint64_t h = hash_seq(i);
-        htc_error_t ret = htc_insert(a->t, h, (uint64_t)i);
-        if (ret != HTC_OK && ret != HTC_ERR_PATHOLOGICAL) {
-            /* OOM or other hard failure — report and stop */
-            a->fail_i = i;
-            a->fail_code = ret;
-            return NULL;
-        }
-        /* PATHOLOGICAL is acceptable under concurrent grow pressure
-         * (the 4-retry cap can be exhausted during concurrent grow
-         * cycles). The main thread verifies only successfully inserted
-         * keys. */
-    }
-    return NULL;
-}
-
-static void test_migration_concurrent(void) {
-    TEST("concurrent migration coherence");
-    htc_config_t cfg = {8, 0.7, 0};
-    htc_table_t *t = htc_create(&cfg);
-
-    int N = 200;
-    int T = 2;
-    pthread_t threads[4];
-    migration_thread_arg_t args[4];
-    int per_thread = N / T;
-    int insert_ok[200] = {0};
-
-    for (int ti = 0; ti < T; ti++) {
-        args[ti].t = t;
-        args[ti].start = ti * per_thread;
-        args[ti].count = per_thread;
-        args[ti].fail_i = -1;
-        args[ti].fail_code = 0;
-        pthread_create(&threads[ti], NULL, migration_thread_worker, &args[ti]);
-    }
-
-    for (int ti = 0; ti < T; ti++) {
-        pthread_join(threads[ti], NULL);
-        if (args[ti].fail_code != 0) {
-            fprintf(stderr, "  Thread %d failed: code=%d at i=%d\n",
-                    ti, args[ti].fail_code, args[ti].fail_i);
-        }
-    }
-
-    /* Determine which keys were successfully inserted.
-     * We cannot use htc_size because PATHOLOGICAL inserts may have
-     * freed their arena records, but other threads' inserts succeeded. */
-    for (int i = 0; i < N; i++) {
-        uint64_t out;
-        if (htc_find(t, hash_seq(i), &out) == HTC_OK && out == (uint64_t)i)
-            insert_ok[i] = 1;
-    }
-
-    /* All successfully inserted keys must have the correct value */
-    for (int i = 0; i < N; i++) {
-        if (insert_ok[i]) {
-            uint64_t out;
-            assert(htc_find(t, hash_seq(i), &out) == HTC_OK && out == (uint64_t)i);
-        }
-    }
-
-    /* Ctrl integrity must hold regardless of pathological failures */
-    assert(htc_debug_check_ctrl(t) == 0);
-    assert(htc_debug_check_duplicate_hash(t) == 0);
-
-    htc_destroy(t);
-    PASS();
-}
-
-typedef struct {
-    htc_table_t *t;
-    int          id;
-    int          ops;
-    int          result;
-} stress_thread_arg_t;
-
-static void *stress_worker(void *arg) {
-    stress_thread_arg_t *a = (stress_thread_arg_t *)arg;
-    uint64_t seed = (uint64_t)a->id * 0x9e3779b97f4a7c15ULL;
-
-    for (int i = 0; i < a->ops; i++) {
-        seed = seed * 6364136223846793005ULL + 1;
-        uint64_t hash = seed;
-        uint64_t val = seed >> 1;
-        int op = (int)(seed & 3);
-
-        switch (op) {
-        case 0: /* insert */
-            htc_insert(a->t, hash, val);
-            break;
-        case 1: /* upsert */
-            htc_upsert(a->t, hash, val);
-            break;
-        case 2: /* find */
-            { uint64_t out; htc_find(a->t, hash, &out); }
-            break;
-        case 3: /* remove */
-            htc_remove(a->t, hash);
-            break;
-        }
-    }
-    return NULL;
-}
-
-static void test_stress_multithreaded(void) {
-    TEST("multi-threaded stress (mixed ops)");
-    htc_config_t cfg = {64, 0.75, 0};
-    htc_table_t *t = htc_create(&cfg);
-
-    int T = 4;
-    int OPS = 5000;
-    pthread_t threads[8];
-    stress_thread_arg_t args[8];
-
-    for (int ti = 0; ti < T; ti++) {
-        args[ti].t = t;
-        args[ti].id = ti;
-        args[ti].ops = OPS;
-        args[ti].result = 0;
-        pthread_create(&threads[ti], NULL, stress_worker, &args[ti]);
-    }
-
-    for (int ti = 0; ti < T; ti++)
-        pthread_join(threads[ti], NULL);
-
-    /* Table should be internally consistent (no crashes, no ASan errors) */
-    htc_destroy(t);
-    PASS();
-}
-
-/* ─── Concurrent BFS stress test ────────────────────────────── */
-/* Force BFS by inserting same-tag entries from multiple threads */
-
-static void *bfs_stress_worker(void *arg) {
-    stress_thread_arg_t *a = (stress_thread_arg_t *)arg;
-    /* All threads use hashes with same tag (bits 32-47 = 0, bits 48-63 = 0) */
-    uint64_t base = (uint64_t)a->id << 48;
-    for (int i = 0; i < a->ops; i++) {
-        uint64_t h = base | (uint64_t)(i * 0x10000);
-        if (htc_insert(a->t, h, (uint64_t)i)) {
-            /* Insert can fail when table is full — that's OK for stress */
-            break;
-        }
-    }
-    return NULL;
-}
-
-static void test_bfs_concurrent(void) {
-    TEST("concurrent BFS stress");
-    htc_config_t cfg = {16, 0.6, 0};
-    htc_table_t *t = htc_create(&cfg);
-
-    int T = 4;
-    int OPS = 100;
-    pthread_t threads[8];
-    stress_thread_arg_t args[8];
-
-    for (int ti = 0; ti < T; ti++) {
-        args[ti].t = t;
-        args[ti].id = ti;
-        args[ti].ops = OPS;
-        pthread_create(&threads[ti], NULL, bfs_stress_worker, &args[ti]);
-    }
-
-    for (int ti = 0; ti < T; ti++)
-        pthread_join(threads[ti], NULL);
-
-    htc_destroy(t);
-    PASS();
-}
-
-/* ─── Lazy migration stress test ────────────────────────────── */
-/* Start a lazy resize, then concurrently operate and migrate chunks. */
-
-static void *lazy_migrate_worker(void *arg) {
-    stress_thread_arg_t *a = (stress_thread_arg_t *)arg;
-    uint64_t seed = (uint64_t)a->id * 0x9e3779b97f4a7c15ULL;
-    for (int i = 0; i < a->ops; i++) {
-        seed = seed * 6364136223846793005ULL + 1;
-        uint64_t hash = seed;
-        uint64_t val = seed >> 1;
-        int op = (int)(seed & 1);
-        if (op == 0) htc_insert(a->t, hash, val);
-        else { uint64_t out; htc_find(a->t, hash, &out); }
-    }
-    return NULL;
-}
-
-static void test_migration_lazy_stress(void) {
-    TEST("lazy migration stress");
-    /* Large initial table to prevent workers from triggering sync grows */
-    htc_config_t cfg = {512, 1.0, 0};
-    htc_table_t *t = htc_create(&cfg);
-
-    /* Pre-fill */
-    int N = 100;
-    for (int i = 0; i < N; i++)
-        assert(htc_insert(t, hash_seq(i), (uint64_t)i) == HTC_OK);
-
-    /* Start lazy resize (table is small enough that entries cluster) */
-    assert(htc_resize_start(t, t->num_buckets * 2));
-
-    /* Concurrently operate and migrate while workers are active */
-    int T = 3;
-    int OPS = 200;
-    pthread_t threads[4];
-    stress_thread_arg_t args[4];
-    for (int ti = 0; ti < T; ti++) {
-        args[ti].t = t;
-        args[ti].id = ti;
-        args[ti].ops = OPS;
-        pthread_create(&threads[ti], NULL, lazy_migrate_worker, &args[ti]);
-    }
-
-    /* Migrate a few chunks while workers run, then finish all chunks */
-    htc_table_gen_t *g = __atomic_load_n(&t->current_gen, __ATOMIC_ACQUIRE);
-    uint32_t half = (g->chunk_count + 1) / 2;
-    for (uint32_t ci = 0; ci < half; ci++)
-        htc_migrate_chunk(t, ci);
-
-    for (int ti = 0; ti < T; ti++)
-        pthread_join(threads[ti], NULL);
-
-    /* Reload gen (workers may have triggered grows) and complete migration */
-    g = __atomic_load_n(&t->current_gen, __ATOMIC_ACQUIRE);
-    for (uint32_t ci = 0; ci < g->chunk_count; ci++)
-        htc_migrate_chunk(t, ci);
-
-    /* Finish migration */
-    htc_resize_finish(t);
-
-    /* Verify pre-fill entries still findable */
-    for (int i = 0; i < N; i++) {
-        uint64_t out;
-        assert(htc_find(t, hash_seq(i), &out) == HTC_OK);
-        assert(out == (uint64_t)i);
-    }
-    htc_destroy(t);
-    PASS();
-}
-
 /* ─── Cross-generation delete test ──────────────────────────── */
 /* During lazy migration, deleting an entry that exists in both
  * old and new gen should make it unfindable. */
@@ -1160,47 +890,6 @@ static void test_grow_failure_injection(void) {
 
     htc_destroy(t);
     PASS();
-}
-
-/* ─── Long-running churn stress (Battery 10/11) ─────────────── */
-typedef struct {
-    htc_table_t *t;
-    int          id;
-    int          ops;
-} churn_thread_arg_t;
-
-static void *churn_worker(void *arg) {
-    churn_thread_arg_t *a = (churn_thread_arg_t *)arg;
-    uint64_t seed = (uint64_t)a->id * 0x9e3779b97f4a7c15ULL;
-    for (int i = 0; i < a->ops; i++) {
-        seed = seed * 6364136223846793005ULL + 1;
-        uint64_t hash = seed & 0xFFF;
-        uint64_t val = seed >> 1;
-        int op = (int)(seed & 3);
-        switch (op) {
-        case 0: htc_insert(a->t, hash, val); break;
-        case 1: htc_upsert(a->t, hash, val); break;
-        case 2: { uint64_t out; htc_find(a->t, hash, &out); } break;
-        case 3: htc_remove(a->t, hash); break;
-        }
-    }
-    return NULL;
-}
-
-static void test_churn_stress(void) {
-    TEST("long-running churn stress");
-    htc_config_t cfg = {16, 0.75, 0};
-    htc_table_t *t = htc_create(&cfg);
-    int T = 6, OPS = 10000;
-    pthread_t threads[8];
-    churn_thread_arg_t args[8];
-    for (int ti = 0; ti < T; ti++) {
-        args[ti].t = t; args[ti].id = ti; args[ti].ops = OPS;
-        pthread_create(&threads[ti], NULL, churn_worker, &args[ti]);
-    }
-    for (int ti = 0; ti < T; ti++) pthread_join(threads[ti], NULL);
-    assert(htc_debug_check_ctrl(t) == 0);
-    htc_destroy(t); PASS();
 }
 
 /* ─── Regression: remap secondary insert (B7 Q1 fix) ───────── */
@@ -2808,7 +2497,7 @@ static void test_retire_sync_fallback(void) {
 }
 #endif /* !DRAUGR_USE_MALLOC -- test_bfs_before_stash..test_retire_sync_fallback */
 
-int main(void) {
+int run_htc_phase1_tests(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     printf("=== htc unit tests ===\n");
@@ -2856,14 +2545,6 @@ int main(void) {
 
     /* P1: poison-on-free prevents front cache stale reads */
     test_poison_on_free();
-    /* P0: concurrent resize + access coherence */
-    test_migration_concurrent();
-    /* Multi-threaded stress (mixed ops, ASan validates no races) */
-    test_stress_multithreaded();
-    /* Concurrent BFS stress (same-tag entries from 4 threads) */
-    test_bfs_concurrent();
-    /* Lazy migration with concurrent operations */
-    test_migration_lazy_stress();
     /* Cross-generation delete during migration */
     test_migration_crossgen_delete();
     /* No old-gen resurrection after synchronous grow */
@@ -2886,8 +2567,7 @@ int main(void) {
     test_front_cache_remove_reinsert();
     /* Seq wrap stress */
     test_seq_wrap();
-    /* Battery 10/11: churn + regression */
-    test_churn_stress();
+    /* Battery 10/11: regression */
     test_regression_remap_secondary_insert();
     test_regression_secondary_remove_seq();
     test_regression_flags_delete();

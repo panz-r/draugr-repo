@@ -1,23 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "draugr/memento_filter.h"
+#include "test_macros.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
 #include <math.h>
-
-static int tests_run = 0;
-static int tests_passed = 0;
-
-#define TEST(name) do { \
-    tests_run++; \
-    fprintf(stderr, "  %s ... ", name); \
-} while (0)
-
-#define PASS() do { \
-    tests_passed++; \
-    fprintf(stderr, "PASS\n"); \
-} while (0)
 
 static void test_create_destroy(void) {
     TEST("create/destroy");
@@ -549,6 +537,6 @@ int main(void) {
     test_varying_parameters();
     test_case3_delete();
     test_statistics();
-    fprintf(stderr, "\n%d/%d tests passed\n", tests_passed, tests_run);
-    return (tests_passed == tests_run) ? 0 : 1;
+    fprintf(stderr, "\n%d/%d tests passed\n", tests_passed, tests_total);
+    return (tests_passed == tests_total) ? 0 : 1;
 }

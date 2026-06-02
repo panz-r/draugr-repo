@@ -10,54 +10,13 @@
  *        -o test_rsqf_fuzz -lm
  */
 #include "draugr/rsqf_filter.h"
+#include "ref_multiset.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
-#include <time.h>
 
-#define MAX_FPS 4096
 #define MAX_OPS 5000
-
-typedef struct {
-    uint64_t fp;
-    uint64_t count;
-} ref_entry_t;
-
-typedef struct {
-    ref_entry_t entries[MAX_FPS];
-    int n;
-} ref_t;
-
-static ref_entry_t *ref_find(ref_t *r, uint64_t fp) {
-    for (int i = 0; i < r->n; i++)
-        if (r->entries[i].fp == fp) return &r->entries[i];
-    return NULL;
-}
-
-static void ref_insert(ref_t *r, uint64_t fp) {
-    ref_entry_t *e = ref_find(r, fp);
-    if (e) { e->count++; return; }
-    assert(r->n < MAX_FPS);
-    r->entries[r->n].fp = fp;
-    r->entries[r->n].count = 1;
-    r->n++;
-}
-
-static int ref_delete(ref_t *r, uint64_t fp) {
-    ref_entry_t *e = ref_find(r, fp);
-    if (!e || e->count == 0) return 0;
-    e->count--;
-    if (e->count == 0) {
-        *e = r->entries[--r->n];
-    }
-    return 1;
-}
-
-static int ref_contains(ref_t *r, uint64_t fp) {
-    ref_entry_t *e = ref_find(r, fp);
-    return e ? (e->count > 0) : 0;
-}
 
 static int run_fuzz(uint32_t seed, int max_ops, uint8_t rbits,
                      uint64_t capacity) {
@@ -129,8 +88,8 @@ static int run_fuzz(uint32_t seed, int max_ops, uint8_t rbits,
     return ops;
 }
 
-int main(int argc, char **argv) {
-    uint32_t seed = (argc > 1) ? (uint32_t)atoi(argv[1]) : (uint32_t)time(NULL);
+int run_rsqf_fuzz_tests(int argc, char **argv) {
+    uint32_t seed = (argc > 1) ? (uint32_t)atoi(argv[1]) : 42u;
     int max_ops = (argc > 2) ? atoi(argv[2]) : 3000;
 
     printf("RSQF Fuzz: seed=%u, max_ops=%d\n", seed, max_ops);

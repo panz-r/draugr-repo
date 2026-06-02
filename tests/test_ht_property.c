@@ -1,9 +1,29 @@
+/**
+ * test_property.c - Property-Based Testing for draugr Hash Table
+ *
+ * Uses model-based testing: maintains a simple reference dictionary and verifies
+ * that the hash table produces identical results for all operations.
+ *
+ * Enhanced with:
+ * - Value mutation tests (different size updates)
+ * - Interleaved iterator tests (modify during iteration)
+ * - Tombstone tracking and verification
+ * - Arena waste detection
+ * - Shrink verification
+ * - Duplicate key handling
+ * - Many small values stress
+ */
+
 #include "property_utils.h"
+
+// ============================================================================
+// Test 1: Large Scale Random Operations with Unique Keys
+// ============================================================================
 
 static void test_large_unique_keys(void) {
     printf("\n=== Property: Large Scale Unique Keys ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xA1B2C3D4);
+    uint32_t seed = (uint32_t)(0xA1B2C3D4);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -56,7 +76,7 @@ static void test_large_unique_keys(void) {
 static void test_value_size_mutation(void) {
     printf("\n=== Property: Value Size Mutation ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xB2C3D4E5);
+    uint32_t seed = (uint32_t)(0xB2C3D4E5);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -92,13 +112,13 @@ static void test_value_size_mutation(void) {
 }
 
 // ============================================================================
-// Test 3: Interleaved Iterator and Modification
+// Test 4: Tombstone Tracking
 // ============================================================================
 
 static void test_tombstone_tracking(void) {
     printf("\n=== Property: Tombstone Tracking ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xD4E5F6A7);
+    uint32_t seed = (uint32_t)(0xD4E5F6A7);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -144,7 +164,7 @@ static void test_tombstone_tracking(void) {
 static void test_arena_waste_detection(void) {
     printf("\n=== Property: Arena Rollback on Allocation Failure ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xE5F6A7B8);
+    uint32_t seed = (uint32_t)(0xE5F6A7B8);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -192,7 +212,7 @@ static void test_arena_waste_detection(void) {
 static void test_shrink_verification(void) {
     printf("\n=== Property: Shrink Verification ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xF6A7B8C9);
+    uint32_t seed = (uint32_t)(0xF6A7B8C9);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -239,13 +259,13 @@ static void test_shrink_verification(void) {
 }
 
 // ============================================================================
-// Test 7: Duplicate Key Handling
+// Test 10: Combined Operations Sequence
 // ============================================================================
 
 static void test_combined_operations_sequence(void) {
     printf("\n=== Property: Combined Operations Sequence ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xDAEBFD0E);
+    uint32_t seed = (uint32_t)(0xDAEBFD0E);
     uint64_t sm_state = (uint64_t)seed << 1;
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -337,13 +357,13 @@ static void test_combined_operations_sequence(void) {
 }
 
 // ============================================================================
-// Test 11: Insert/Remove/Find Balance
+// Test 12: Hash Collision with Different Keys
 // ============================================================================
 
 static void test_hash_collision_different_keys(void) {
     printf("\n=== Property: Hash Collision Different Keys ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xF0E1D2C3);
+    uint32_t seed = (uint32_t)(0xF0E1D2C3);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -402,7 +422,7 @@ static void test_hash_collision_different_keys(void) {
 static void test_long_running_sequence(void) {
     printf("\n=== Property: Long Running Sequence ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xA1B2C3D5);
+    uint32_t seed = (uint32_t)(0xA1B2C3D5);
     uint64_t sm_state = (uint64_t)seed << 1;
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -509,7 +529,7 @@ static void test_long_running_sequence(void) {
 static void test_iterator_completeness(void) {
     printf("\n=== Property: Iterator Completeness ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xB2C3D4E6);
+    uint32_t seed = (uint32_t)(0xB2C3D4E6);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -584,7 +604,7 @@ static void test_iterator_completeness(void) {
 static void test_various_key_lengths(void) {
     printf("\n=== Property: Various Key Lengths ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xD4E5F6A8);
+    uint32_t seed = (uint32_t)(0xD4E5F6A8);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -639,15 +659,14 @@ static void test_various_key_lengths(void) {
     model_destroy(m);
     ht_destroy(ht);
 }
-
 // ============================================================================
-// Test 17: Rapid Resize with Active Iterators
+// Test 19: Memory Pressure with Arena Exhaustion
 // ============================================================================
 
 static void test_arena_exhaustion(void) {
     printf("\n=== Property: Arena Exhaustion ===\n");
     
-    uint32_t seed = (uint32_t)(time(NULL) ^ 0xA7B8C9DB);
+    uint32_t seed = (uint32_t)(0xA7B8C9DB);
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
@@ -687,15 +706,14 @@ static void test_arena_exhaustion(void) {
     
     ht_destroy(ht);
 }
-
 // ============================================================================
-// Test 20: Entry Table Growth and Reallocation
+// Test 22: Many Unique Hash Values
 // ============================================================================
 
 static void test_many_unique_hashes(void) {
     printf("\n=== Property: Many Unique Hash Values ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xAABBCCDDULL);
+    uint64_t sm_state = (uint64_t)(0xAABBCCDDULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -739,15 +757,14 @@ static void test_many_unique_hashes(void) {
     model_destroy(m);
     ht_destroy(ht);
 }
-
 // ============================================================================
-// Test 23: Stress With Iterator During Resize
+// Test 25: Correlated Key Locality Patterns
 // ============================================================================
 
 static void test_correlated_key_patterns(void) {
   printf("\n=== Property: Correlated Key Locality ===\n");
 
-  uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xFEEDF00DULL);
+  uint64_t sm_state = (uint64_t)(0xFEEDF00DULL);
   uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
   my_srand(seed);
   printf(" seed=%u\n", seed);
@@ -825,7 +842,7 @@ static void test_correlated_key_patterns(void) {
 static void test_sequential_keys(void) {
     printf("\n=== Property: Sequential Key Patterns ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xABCD1234ULL);
+    uint64_t sm_state = (uint64_t)(0xABCD1234ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -891,15 +908,14 @@ static void test_sequential_keys(void) {
     model_destroy(m);
     ht_destroy(ht);
 }
-
 // ============================================================================
-// Test 27: Large Value Stress
+// Test 29: Repeated Remove/Reinsert Cycling
 // ============================================================================
 
 static void test_reinsert_cycling(void) {
     printf("\n=== Property: Reinsert Cycling ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xBEEFBEEFULL);
+    uint64_t sm_state = (uint64_t)(0xBEEFBEEFULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -958,15 +974,14 @@ static void test_reinsert_cycling(void) {
     model_destroy(m);
     ht_destroy(ht);
 }
-
 // ============================================================================
-// Test 30: Prefix Key Patterns
+// Test 31: Hash Zero - Hash Function Returns Zero
 // ============================================================================
 
 static void test_hash_zero(void) {
     printf("\n=== Property: Hash Zero ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEAD0001ULL);
+    uint64_t sm_state = (uint64_t)(0xDEAD0001ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1023,15 +1038,14 @@ static void test_hash_zero(void) {
     model_destroy(m);
     ht_destroy(ht);
 }
-
 // ============================================================================
-// Test 32: Secondary Hash Collision
+// Test 35: Iterator Across Entry Migration
 // ============================================================================
 
 static void test_iterator_during_migration(void) {
     printf("\n=== Property: Iterator During Migration ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0x12345678ULL);
+    uint64_t sm_state = (uint64_t)(0x12345678ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1106,15 +1120,14 @@ static void test_iterator_during_migration(void) {
     
     ht_destroy(ht);
 }
-
 // ============================================================================
-// Test 36: Failed Resize Recovery
+// Test 38: State Machine Transitions
 // ============================================================================
 
 static void test_state_machine_transitions(void) {
     printf("\n=== Property: State Machine Transitions ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xABCD0001ULL);
+    uint64_t sm_state = (uint64_t)(0xABCD0001ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1192,7 +1205,7 @@ static void test_state_machine_transitions(void) {
 static void test_auto_resize_triggers(void) {
     printf("\n=== Property: Auto-Resize Triggers ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xDEAD1235ULL);
+    uint64_t sm_state = (uint64_t)(0xDEAD1235ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1250,7 +1263,7 @@ static void test_auto_resize_triggers(void) {
 static void test_full_lifecycle(void) {
     printf("\n=== Property: Full Lifecycle ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xCAFEBEEF);
+    uint64_t sm_state = (uint64_t)(0xCAFEBEEF);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1311,15 +1324,14 @@ static void test_full_lifecycle(void) {
     model_destroy(m);
     ht_destroy(ht);
 }
-
 // ============================================================================
-// Test 41: Iterator During Compact
+// Test 43: Remove With OOM
 // ============================================================================
 
 static void test_remove_with_oom(void) {
     printf("\n=== Property: Remove With OOM ===\n");
     
-    uint64_t sm_state = (uint64_t)(time(NULL) ^ 0xABCD0004ULL);
+    uint64_t sm_state = (uint64_t)(0xABCD0004ULL);
     uint32_t seed = (uint32_t)(splitmix64(&sm_state) >> 32);
     my_srand(seed);
     printf("  seed=%u\n", seed);
@@ -1393,35 +1405,78 @@ static void test_remove_with_oom(void) {
 // Main
 // ============================================================================
 
-
-int main(void) {
+int run_ht_property_tests(void) {
     printf("========================================\n");
     printf("Property-Based Testing: draugr Hash Table\n");
     printf("========================================\n");
-    alloc_mock_reset(); test_large_unique_keys();
-    alloc_mock_reset(); test_value_size_mutation();
-    alloc_mock_reset(); test_tombstone_tracking();
-    alloc_mock_reset(); test_arena_waste_detection();
-    alloc_mock_reset(); test_shrink_verification();
-    alloc_mock_reset(); test_combined_operations_sequence();
-    alloc_mock_reset(); test_hash_collision_different_keys();
-    alloc_mock_reset(); test_long_running_sequence();
-    alloc_mock_reset(); test_iterator_completeness();
-    alloc_mock_reset(); test_various_key_lengths();
-    alloc_mock_reset(); test_arena_exhaustion();
-    alloc_mock_reset(); test_many_unique_hashes();
-    alloc_mock_reset(); test_correlated_key_patterns();
-    alloc_mock_reset(); test_sequential_keys();
-    alloc_mock_reset(); test_reinsert_cycling();
-    alloc_mock_reset(); test_hash_zero();
-    alloc_mock_reset(); test_iterator_during_migration();
-    alloc_mock_reset(); test_state_machine_transitions();
-    alloc_mock_reset(); test_auto_resize_triggers();
-    alloc_mock_reset(); test_full_lifecycle();
-    alloc_mock_reset(); test_remove_with_oom();
+
+    alloc_mock_reset();
+    test_large_unique_keys();
+    
+    alloc_mock_reset();
+    test_value_size_mutation();
+    
+    alloc_mock_reset();
+    alloc_mock_reset();
+    test_tombstone_tracking();
+
+    alloc_mock_reset();
+    test_arena_waste_detection();
+    
+    alloc_mock_reset();
+    test_shrink_verification();
+    
+    alloc_mock_reset();
+    test_combined_operations_sequence();
+    
+    alloc_mock_reset();
+    test_hash_collision_different_keys();
+    
+    alloc_mock_reset();
+    test_long_running_sequence();
+    
+    alloc_mock_reset();
+    test_iterator_completeness();
+    
+    alloc_mock_reset();
+    test_various_key_lengths();
+
+    alloc_mock_reset();
+    test_arena_exhaustion();
+    
+    alloc_mock_reset();
+    test_many_unique_hashes();
+    
+    alloc_mock_reset();
+    test_correlated_key_patterns();
+    
+    alloc_mock_reset();
+    test_sequential_keys();
+    
+    alloc_mock_reset();
+    test_reinsert_cycling();
+    
+    alloc_mock_reset();
+    test_hash_zero();
+    
+    alloc_mock_reset();
+    test_iterator_during_migration();
+    
+    alloc_mock_reset();
+    test_state_machine_transitions();
+    
+    alloc_mock_reset();
+    test_auto_resize_triggers();
+    
+    alloc_mock_reset();
+    test_full_lifecycle();
+    
+    alloc_mock_reset();
+    test_remove_with_oom();
 
     printf("\n========================================\n");
     printf("Results: %d passed, %d failed\n", tests_passed, tests_failed);
     printf("========================================\n");
+
     return tests_failed > 0 ? 1 : 0;
 }

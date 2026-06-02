@@ -6,24 +6,12 @@
  */
 
 #include "draugr/infinifilter.h"
+#include "test_macros.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
 #include <math.h>
-
-static int tests_run = 0;
-static int tests_passed = 0;
-
-#define TEST(name) do { \
-    tests_run++; \
-    fprintf(stderr, "  %s ... ", name); \
-} while (0)
-
-#define PASS() do { \
-    tests_passed++; \
-    fprintf(stderr, "PASS\n"); \
-} while (0)
 
 #define FAIL(msg) do { \
     fprintf(stderr, "FAIL: %s\n", msg); \
@@ -1476,7 +1464,7 @@ int main(void)
     test_create_overflow_params();
     test_run_start_wraparound();
 
-    fprintf(stderr, "\n%d/%d tests passed\n", tests_passed, tests_run);
+    fprintf(stderr, "\n%d/%d tests passed\n", tests_passed, tests_total);
 
-    return (tests_passed == tests_run) ? 0 : 1;
+    return (tests_passed == tests_total) ? 0 : 1;
 }

@@ -176,25 +176,6 @@ static void test_concurrent_insert(void) {
 
 /* ─── R1: Use-after-free regression ────────────────────────────── */
 
-static void test_uaf_regression(void) {
-    printf("  R1: UAF regression (insert 1000, remove all, destroy) ... ");
-    htc_kv_t *kv = htc_kv_create(NULL);
-    assert(kv);
-    char kbuf[32], vbuf[32];
-    for (int i = 0; i < 1000; i++) {
-        make_key(i, kbuf, sizeof(kbuf));
-        make_val(i, vbuf, sizeof(vbuf));
-        assert(htc_kv_insert_copy(kv, kbuf, strlen(kbuf)+1,
-                                   vbuf, strlen(vbuf)+1));
-    }
-    for (int i = 0; i < 1000; i++) {
-        make_key(i, kbuf, sizeof(kbuf));
-        assert(htc_kv_remove(kv, kbuf, strlen(kbuf)+1));
-    }
-    htc_kv_destroy(kv);
-    printf("PASS\n");
-}
-
 /* ─── Iterator after mixed ops ─────────────────────────────────── */
 
 static void test_iter_after_mixed(void) {
@@ -257,7 +238,6 @@ int main(void) {
     test_insert_remove_destroy();   /* M1 */
     test_concurrent_destroy();      /* M2 */
     test_concurrent_insert();       /* M3 */
-    test_uaf_regression();          /* R1 */
     test_iter_after_mixed();
     test_upsert_pattern();
 

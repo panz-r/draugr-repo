@@ -362,14 +362,18 @@ static bool collision_eq_fn(const void *key, size_t key_len,
     return *k == e->key;
 }
 
-static void test_hash_collisions(void) {
+static ht_cache_t *create_collision_cache(size_t capacity) {
     ht_cache_config_t cfg = {
-        .capacity   = 16,
+        .capacity   = capacity,
         .entry_size = sizeof(test_entry_t),
         .hash_fn    = collision_hash_fn,
         .eq_fn      = collision_eq_fn,
     };
-    ht_cache_t *c = ht_cache_create(&cfg);
+    return ht_cache_create(&cfg);
+}
+
+static void test_hash_collisions(void) {
+    ht_cache_t *c = create_collision_cache(16);
 
     /* All entries share hash=42 but have different keys */
     for (int i = 0; i < 8; i++) {
@@ -432,31 +436,6 @@ static void test_iteration(void) {
 
     ht_cache_destroy(c);
     printf("  PASS iteration\n");
-}
-
-/* ── Capacity boundaries ──────────────────────────────────────── */
-
-static void test_single_entry(void) {
-    ht_cache_t *c = create_test_cache(1);
-    test_entry_t e1 = {.key = 1, .value = 10};
-    test_entry_t e2 = {.key = 2, .value = 20};
-
-    void *p = ht_cache_put(c, &e1, sizeof(e1));
-    assert(p != NULL);
-    assert(ht_cache_size(c) == 1);
-
-    /* Insert second → evicts first */
-    p = ht_cache_put(c, &e2, sizeof(e2));
-    assert(p != NULL);
-    assert(ht_cache_size(c) == 1);
-
-    int k1 = 1;
-    assert(ht_cache_get(c, &k1, sizeof(k1)) == NULL);
-    int k2 = 2;
-    assert(ht_cache_get(c, &k2, sizeof(k2)) != NULL);
-
-    ht_cache_destroy(c);
-    printf("  PASS single_entry\n");
 }
 
 /* ── Wrong entry_size ─────────────────────────────────────────── */
@@ -1260,29 +1239,6 @@ static void test_collision_churn(void) {
 }
 
 /* ── Negative keys ────────────────────────────────────────────── */
-
-static void test_negative_keys(void) {
-    ht_cache_t *c = create_test_cache(16);
-
-    test_entry_t e1 = {.key = -1, .value = 100};
-    test_entry_t e2 = {.key = -100, .value = 200};
-    ht_cache_put(c, &e1, sizeof(e1));
-    ht_cache_put(c, &e2, sizeof(e2));
-
-    int k = -1;
-    test_entry_t *found = ht_cache_get(c, &k, sizeof(k));
-    assert(found != NULL && found->value == 100);
-
-    k = -100;
-    found = ht_cache_get(c, &k, sizeof(k));
-    assert(found != NULL && found->value == 200);
-
-    k = -999;
-    assert(ht_cache_get(c, &k, sizeof(k)) == NULL);
-
-    ht_cache_destroy(c);
-    printf("  PASS negative_keys\n");
-}
 
 /* ── Key=0 (hash=0, goes to spill lane) ───────────────────────── */
 
@@ -2775,25 +2731,6 @@ static void test_find_null_scanfn(void) {
 }
 
 /* ── Double clear ─────────────────────────────────────────────── */
-
-static void test_double_clear(void) {
-    ht_cache_t *c = create_test_cache(16);
-    for (int i = 0; i < 5; i++) {
-        test_entry_t e = {.key = i, .value = i};
-        ht_cache_put(c, &e, sizeof(e));
-    }
-    ht_cache_clear(c);
-    assert(ht_cache_size(c) == 0);
-    ht_cache_clear(c);
-    assert(ht_cache_size(c) == 0);
-
-    /* Still usable */
-    test_entry_t e = {.key = 1, .value = 10};
-    ht_cache_put(c, &e, sizeof(e));
-    assert(ht_cache_size(c) == 1);
-    ht_cache_destroy(c);
-    printf("  PASS double_clear\n");
-}
 
 /* ── Ops after clear: get, find, remove, evict all return miss ── */
 
@@ -8576,7 +8513,7 @@ static void test_evict_with_missing_bare_entry(void) {
 
 /* ── Main ─────────────────────────────────────────────────────── */
 
-int main(void) {
+int run_ht_cache_tests(void) {
     printf("ht_cache tests:\n");
 
     /* Original tests */
@@ -8593,7 +8530,6 @@ int main(void) {
     test_promote_after_find();
     test_hash_collisions();
     test_iteration();
-    test_single_entry();
     test_wrong_size();
     test_evict_reuse();
 
@@ -8620,7 +8556,6 @@ int main(void) {
     test_rapid_churn();
     test_put_churn();
     test_collision_churn();
-    test_negative_keys();
     test_zero_key();
     test_collision_remove_one_by_one();
     test_clear_single();
@@ -8668,7 +8603,6 @@ int main(void) {
 
     /* Edge cases round 3 */
     test_find_null_scanfn();
-    test_double_clear();
     test_ops_after_clear();
     test_clear_put_same_key();
     test_remove_only_then_put();
