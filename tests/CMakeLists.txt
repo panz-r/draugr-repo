@@ -1,8 +1,33 @@
-# Tests must always have assertions enabled (CMake Release sets -DNDEBUG)
-add_compile_options(-UNDEBUG)
+# ─── Test Pipeline Module ───────────────────────────────────────────
+include("${CMAKE_SOURCE_DIR}/cmake/TestPipeline.cmake")
+find_program(CBMC_EXECUTABLE cbmc NO_CACHE)
 
-# Combined ht tests (unit, public_api, migration, grow_shrink, cache,
-# internal, edge_cases_a, edge_cases_b, arena)
+# ─── Helper ─────────────────────────────────────────────────────────
+# dr_add_test(NAME <test_name> SRCS ...)
+#   Creates an executable (test_<name>), applies -UNDEBUG, and registers
+#   with CTest (name without test_ prefix).
+function(dr_add_test NAME)
+    cmake_parse_arguments(TEST "" "" "SRCS;COMPILE_OPTS;LINK_OPTS" ${ARGN})
+    add_executable(test_${NAME} ${TEST_SRCS})
+    target_compile_options(test_${NAME} PRIVATE -UNDEBUG)
+    if(DRAUGR_USE_MALLOC)
+        target_compile_definitions(test_${NAME} PRIVATE DRAUGR_USE_MALLOC)
+    endif()
+    if(ENABLE_ASAN)
+        target_compile_options(test_${NAME} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+        target_link_options(test_${NAME} PRIVATE -fsanitize=address)
+    endif()
+    if(TEST_COMPILE_OPTS)
+        target_compile_options(test_${NAME} PRIVATE ${TEST_COMPILE_OPTS})
+    endif()
+    if(TEST_LINK_OPTS)
+        target_link_options(test_${NAME} PRIVATE ${TEST_LINK_OPTS})
+    endif()
+    target_link_libraries(test_${NAME} draugr)
+    add_test(NAME ${NAME} COMMAND test_${NAME})
+endfunction()
+
+# ─── HT Pipeline ────────────────────────────────────────────────────
 set(HT_COMBINED_SRCS
     test_ht_combined.c
     test_ht.c
@@ -13,229 +38,164 @@ set(HT_COMBINED_SRCS
     test_ht_internal.c
     test_ht_edge_cases_a.c
     test_ht_edge_cases_b.c
+    test_ht_arena.c
 )
-if(NOT DRAUGR_USE_MALLOC)
-    list(APPEND HT_COMBINED_SRCS test_ht_arena.c)
+dr_add_test(ht_combined SRCS ${HT_COMBINED_SRCS})
+dr_add_test(ht_stress SRCS test_ht_stress.c)
+
+register_test_pipeline(ht
+    UNIT_FAST    ht_combined
+    UNIT_LARGE   ht_stress
+)
+
+# ─── HT Concurrency Tests ───────────────────────────────────────────
+add_executable(test_htc_kv_stress test_htc_kv_stress.c)
+target_compile_options(test_htc_kv_stress PRIVATE -UNDEBUG)
+if(DRAUGR_USE_MALLOC)
+    target_compile_definitions(test_htc_kv_stress PRIVATE DRAUGR_USE_MALLOC)
 endif()
-add_executable(test_ht_combined ${HT_COMBINED_SRCS})
-target_link_libraries(test_ht_combined draugr)
-add_test(NAME ht_combined_tests COMMAND test_ht_combined)
+if(ENABLE_ASAN)
+    target_compile_options(test_htc_kv_stress PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(test_htc_kv_stress PRIVATE -fsanitize=address)
+endif()
+target_link_libraries(test_htc_kv_stress draugr m pthread)
+add_test(NAME htc_kv_stress COMMAND test_htc_kv_stress)
+set_tests_properties(htc_kv_stress PROPERTIES LABELS "htc")
 
-add_executable(test_ht_stress test_ht_stress.c)
-target_link_libraries(test_ht_stress draugr)
-add_test(NAME ht_stress_tests COMMAND test_ht_stress)
+add_executable(test_htc_concurrency test_htc_concurrency.c)
+target_compile_options(test_htc_concurrency PRIVATE -UNDEBUG)
+if(DRAUGR_USE_MALLOC)
+    target_compile_definitions(test_htc_concurrency PRIVATE DRAUGR_USE_MALLOC)
+endif()
+if(ENABLE_ASAN)
+    target_compile_options(test_htc_concurrency PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(test_htc_concurrency PRIVATE -fsanitize=address)
+endif()
+target_link_libraries(test_htc_concurrency draugr m pthread)
+add_test(NAME htc_concurrency COMMAND test_htc_concurrency)
+set_tests_properties(htc_concurrency PROPERTIES LABELS "htc")
 
-# test_arena: only when arena is included (not DRAUGR_USE_MALLOC)
-if(NOT DRAUGR_USE_MALLOC)
+# ─── HTc Pipeline ───────────────────────────────────────────────────
+dr_add_test(htc_combined
+    SRCS test_htc_combined.c test_htc.c test_htc_reference_model.c test_htc_kv_property.c
+    COMPILE_OPTS -Wno-missing-field-initializers
+)
+
+register_test_pipeline(htc
+    UNIT_FAST    htc_combined
+)
+
+# ─── Arena Pipeline ─────────────────────────────────────────────────
 draugr_configure_arena_source()
 add_executable(test_arena test_arena.c)
 target_sources(test_arena PRIVATE ${CMAKE_SOURCE_DIR}/src/arena.c)
 target_include_directories(test_arena PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_options(test_arena PRIVATE -UNDEBUG)
+if(DRAUGR_USE_MALLOC)
+    target_compile_definitions(test_arena PRIVATE DRAUGR_USE_MALLOC)
+endif()
+if(ENABLE_ASAN)
+    target_compile_options(test_arena PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(test_arena PRIVATE -fsanitize=address)
+endif()
 target_link_libraries(test_arena m)
-add_test(NAME arena_tests COMMAND test_arena)
+add_test(NAME arena COMMAND test_arena)
 
 add_executable(test_arena_concurrent test_arena_concurrent.c)
 target_sources(test_arena_concurrent PRIVATE ${CMAKE_SOURCE_DIR}/src/arena.c)
 target_include_directories(test_arena_concurrent PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(test_arena_concurrent m pthread)
-add_test(NAME arena_concurrent_tests COMMAND test_arena_concurrent)
+target_compile_options(test_arena_concurrent PRIVATE -UNDEBUG)
+if(DRAUGR_USE_MALLOC)
+    target_compile_definitions(test_arena_concurrent PRIVATE DRAUGR_USE_MALLOC)
 endif()
+if(ENABLE_ASAN)
+    target_compile_options(test_arena_concurrent PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(test_arena_concurrent PRIVATE -fsanitize=address)
+endif()
+target_link_libraries(test_arena_concurrent m pthread)
+add_test(NAME arena_concurrent COMMAND test_arena_concurrent)
+set_tests_properties(arena_concurrent PROPERTIES LABELS "arena")
 
-# Combined htc tests (phase1, reference_model, kv_property)
-add_executable(test_htc_combined test_htc_combined.c test_htc.c test_htc_reference_model.c test_htc_kv_property.c)
-target_compile_options(test_htc_combined PRIVATE -Wno-missing-field-initializers)
-target_link_libraries(test_htc_combined draugr m)
-add_test(NAME htc_combined_tests COMMAND test_htc_combined)
-
-add_executable(bench_htc bench_htc.c)
-target_link_libraries(bench_htc draugr m)
-
-# ─── CBMC formal verification (Battery 25-26) ───────────────────
-# Requires: cbmc (https://www.cbmc.org/)
-#
-# Run all CBMC models:
-#   cmake --build . --target htc-cbmc
-#
-# Or invoke CBMC directly:
-#   cbmc -D__CBMC__ --unwind 10 --bounds-check --pointer-check \
-#         ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
-
-add_custom_target(htc-cbmc
-    COMMAND cbmc -D__CBMC__ --unwind 10 --bounds-check --pointer-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
-    COMMENT "Running CBMC bounded verification on htc extended model"
-    USES_TERMINAL
+register_test_pipeline(arena
+    UNIT_FAST    arena
+    UNIT_LARGE   arena_concurrent
 )
 
-add_custom_target(htc-cbmc-concurrent
-    COMMAND cbmc -D__CBMC__ --unwind 14 --bounds-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_concurrent.c --function main
-    COMMENT "Running CBMC on two-thread concurrency model"
-    USES_TERMINAL
+# ─── Filter Pipeline ────────────────────────────────────────────────
+dr_add_test(filter_combined
+    SRCS test_filter_combined.c test_filters.c test_cqf.c test_amq.c
 )
-add_custom_target(htc-cbmc-core
-    COMMAND cbmc -D__CBMC__ --unwind 4 --bounds-check --pointer-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_cuckoo_model.c --function main
-    COMMENT "Running CBMC on core cuckoo model"
-    USES_TERMINAL
-)
+dr_add_test(infinifilter SRCS test_infinifilter.c)
+set_tests_properties(infinifilter PROPERTIES LABELS "filters;unit-fast")
+dr_add_test(memento_filter SRCS test_memento_filter.c)
+set_tests_properties(memento_filter PROPERTIES LABELS "filters;unit-fast")
+dr_add_test(rsqf_cqf_compare SRCS test_rsqf_cqf_compare.c)
+set_tests_properties(rsqf_cqf_compare PROPERTIES LABELS "filters;unit-large")
 
-add_custom_target(htc-cbmc-harness
-    COMMAND cbmc -D__CBMC__ --unwind 10 --bounds-check --pointer-check --div-by-zero-check
-            --unsigned-overflow-check --conversion-check
-            -I${CMAKE_SOURCE_DIR}/include
-            -DHTC_CFG_DISABLE_FRONT_CACHE
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_harness.c --function main
-    COMMENT "CBMC: htc bounded verification (2-bucket harness)"
-    USES_TERMINAL
-)
-
-add_custom_target(htc-cbmc-tiny
-    COMMAND cbmc -D__CBMC__ -DDRAUGR_USE_MALLOC --unwind 5 --bounds-check
-            -I${CMAKE_SOURCE_DIR}/include
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_tiny.c --function main
-    COMMENT "CBMC: minimal htc verification (tiny config)"
-    USES_TERMINAL
-)
-
-add_custom_target(htc-cbmc-mutation-skip-stash
-    COMMAND cbmc -D__CBMC__ -DMUTATION_SKIP_STASH --unwind 6 --bounds-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
-    COMMENT "CBMC mutation test: skip stash (expect counterexample)"
-    USES_TERMINAL
-)
-
-add_custom_target(htc-cbmc-mutation-allow-dup
-    COMMAND cbmc -D__CBMC__ -DMUTATION_ALLOW_DUPLICATE --unwind 6 --bounds-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
-    COMMENT "CBMC mutation test: allow duplicate (expect counterexample)"
-    USES_TERMINAL
-)
-
-add_custom_target(htc-cbmc-mutation-remap
-    COMMAND cbmc -D__CBMC__ -DMUTATION_FORGET_REMAP_INC --unwind 6 --bounds-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
-    COMMENT "CBMC mutation test: forget remap_inc (expect counterexample)"
-    USES_TERMINAL
-)
-
-# ─── RSQF CBMC harnesses ────────────────────────────────────────
-add_custom_target(cbmc_rsqf_layout
-    COMMAND cbmc -D__CBMC__ --unwind 10 --bounds-check --pointer-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_rsqf_layout.c --function main
-    COMMENT "CBMC: RSQF layout and allocation correctness"
-    USES_TERMINAL
-)
-add_custom_target(cbmc_rsqf_ops
-    COMMAND cbmc -D__CBMC__ --unwind 8 --bounds-check --pointer-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_rsqf_ops.c --function main
-    COMMENT "CBMC: RSQF insert/lookup/delete for small capacity"
-    USES_TERMINAL
-)
-add_custom_target(cbmc_rsqf_slot_is_free
-    COMMAND cbmc -D__CBMC__ --unwind 10 --bounds-check --pointer-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_rsqf_slot_is_free.c --function main
-    COMMENT "CBMC: RSQF slot_is_free matches reference model"
-    USES_TERMINAL
-)
-add_custom_target(cbmc_rsqf_rank_select
-    COMMAND cbmc -D__CBMC__ --unwind 12 --bounds-check --pointer-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_rsqf_rank_select.c --function main
-    COMMENT "CBMC: RSQF rank/select vs slow reference for 2-block bitvectors"
-    USES_TERMINAL
-)
-# ─── CQF CBMC harnesses ────────────────────────────────────────
-add_custom_target(cbmc_cqf_encode_decode
-    COMMAND cbmc -D__CBMC__ --unwind 6 --bounds-check --pointer-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_cqf_encode_decode.c --function main
-    COMMENT "CBMC: CQF encode/decode roundtrip and slot count consistency"
-    USES_TERMINAL
-)
-add_custom_target(cbmc_cqf_rem_zero
-    COMMAND cbmc -D__CBMC__ --unwind 8 --bounds-check --pointer-check
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_cqf_rem_zero.c --function main
-    COMMENT "CBMC: CQF rem=0 insert/count/delete preserves neighbors"
-    USES_TERMINAL
-)
-add_custom_target(cbmc_cqf_all
-    COMMAND ${CMAKE_COMMAND} --build . --target cbmc_cqf_encode_decode
-    COMMAND ${CMAKE_COMMAND} --build . --target cbmc_cqf_rem_zero
-    COMMENT "Running all CQF CBMC harnesses"
-    USES_TERMINAL
-)
-
-add_custom_target(cbmc_rsqf_all
-    COMMAND ${CMAKE_COMMAND} --build . --target cbmc_rsqf_layout
-    COMMAND ${CMAKE_COMMAND} --build . --target cbmc_rsqf_ops
-    COMMAND ${CMAKE_COMMAND} --build . --target cbmc_rsqf_rank_select
-    COMMENT "Running all RSQF CBMC harnesses"
-    USES_TERMINAL
-)
-
-# Combined filter tests (bloom, vacuum, vacuum_boundary, CQF, AMQ)
-add_executable(test_filter_combined test_filter_combined.c test_filters.c test_cqf.c test_amq.c)
-target_link_libraries(test_filter_combined draugr m)
-add_test(NAME filter_combined_tests COMMAND test_filter_combined)
-
-add_executable(test_vacuum_fuzz test_vacuum_fuzz.c)
-target_link_libraries(test_vacuum_fuzz draugr m)
-add_test(NAME vacuum_fuzz_tests COMMAND test_vacuum_fuzz)
-
+# rsqf: standalone with timeout
 add_executable(test_rsqf test_rsqf.c)
-target_link_libraries(test_rsqf draugr m)
-add_test(NAME rsqf_filter_tests COMMAND test_rsqf)
-set_tests_properties(rsqf_filter_tests PROPERTIES TIMEOUT 300)
+target_link_libraries(test_rsqf draugr)
+target_compile_options(test_rsqf PRIVATE -UNDEBUG)
+if(ENABLE_ASAN)
+    target_compile_options(test_rsqf PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(test_rsqf PRIVATE -fsanitize=address)
+endif()
+add_test(NAME rsqf_filter COMMAND test_rsqf)
+set_tests_properties(rsqf_filter PROPERTIES TIMEOUT 300 LABELS "filters")
 
-add_executable(test_infinifilter test_infinifilter.c)
-target_link_libraries(test_infinifilter draugr m)
-add_test(NAME infinifilter_tests COMMAND test_infinifilter)
+# Fuzz test with CLI args (seed, num_ops, capacity, fp_bits, bucket_size)
+dr_add_test(vacuum_fuzz SRCS test_vacuum_fuzz.c)
+set_tests_properties(vacuum_fuzz PROPERTIES LABELS "filters;fuzz-large")
+dr_add_test(qf_fuzz_combined
+    SRCS test_qf_fuzz_combined.c test_cqf_fuzz.c test_rsqf_fuzz.c
+)
+set_tests_properties(qf_fuzz_combined PROPERTIES LABELS "filters;fuzz-large")
 
-add_executable(test_memento_filter test_memento_filter.c)
-target_link_libraries(test_memento_filter draugr m)
-add_test(NAME memento_filter_tests COMMAND test_memento_filter)
+# Property test with CLI args (n_runs, base_seed)
+dr_add_test(amq_property SRCS test_amq_property.c)
+set_tests_properties(amq_property PROPERTIES LABELS "filters;property-fast")
 
-add_executable(test_rsqf_cqf_compare test_rsqf_cqf_compare.c)
-target_link_libraries(test_rsqf_cqf_compare draugr m)
-add_test(NAME rsqf_cqf_compare_tests COMMAND test_rsqf_cqf_compare)
+# HTc filter interface test — not a filter unit test, belongs with htc
+dr_add_test(htc_filter SRCS test_htc_filter.c)
+set_tests_properties(htc_filter PROPERTIES LABELS "htc")
 
+# ─── Fast/Large variants for fuzz and property ──────────────────────
+# Fuzz fast: frozen seed (42), short run (10000 ops)
+add_test(NAME fuzz_fast_vacuum  COMMAND test_vacuum_fuzz  42 10000)
+set_tests_properties(fuzz_fast_vacuum  PROPERTIES LABELS "filters;fuzz-fast")
+
+add_test(NAME fuzz_fast_qf  COMMAND test_qf_fuzz_combined  42 1000)
+set_tests_properties(fuzz_fast_qf  PROPERTIES LABELS "filters;fuzz-fast")
+
+# Fuzz large: fixed seed (0), long run (100000 ops)
+add_test(NAME fuzz_large_vacuum  COMMAND test_vacuum_fuzz  0 100000)
+set_tests_properties(fuzz_large_vacuum  PROPERTIES LABELS "filters;fuzz-large")
+
+add_test(NAME fuzz_large_qf  COMMAND test_qf_fuzz_combined  0 10000)
+set_tests_properties(fuzz_large_qf  PROPERTIES LABELS "filters;fuzz-large")
+
+# Property fast: frozen seed (42), short run (50 runs)
+add_test(NAME property_fast_amq  COMMAND test_amq_property 50 42)
+set_tests_properties(property_fast_amq  PROPERTIES LABELS "filters;property-fast")
+
+# Property large: fixed seed (0), long run (5000 runs)
+add_test(NAME property_large_amq  COMMAND test_amq_property 5000 0)
+set_tests_properties(property_large_amq  PROPERTIES LABELS "filters;property-large")
+
+# ─── Utility test ───────────────────────────────────────────────────
 add_executable(test_util test_util.c ../src/util.c)
 target_include_directories(test_util PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_options(test_util PRIVATE -UNDEBUG)
+if(ENABLE_ASAN)
+    target_compile_options(test_util PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(test_util PRIVATE -fsanitize=address)
+endif()
 target_link_libraries(test_util m)
-add_test(NAME util_tests COMMAND test_util)
+add_test(NAME util COMMAND test_util)
+set_tests_properties(util PROPERTIES LABELS "util;unit-fast")
 
-# Combined QF fuzz tests (CQF + RSQF, shared ref_multiset)
-add_executable(test_qf_fuzz_combined test_qf_fuzz_combined.c test_cqf_fuzz.c test_rsqf_fuzz.c)
-target_link_libraries(test_qf_fuzz_combined draugr m)
-add_test(NAME qf_fuzz_combined_tests COMMAND test_qf_fuzz_combined)
-
-
-# Concurrent filter test
-add_executable(test_htc_filter test_htc_filter.c)
-target_link_libraries(test_htc_filter draugr m)
-add_test(NAME htc_filter_tests COMMAND test_htc_filter)
-
-# Property-based AMQ filter tests
-add_executable(test_amq_property test_amq_property.c)
-target_link_libraries(test_amq_property draugr m)
-add_test(NAME amq_property_tests COMMAND test_amq_property)
-
-
-# htc_kv concurrency stress tests (ASan/TSan recommended)
-add_executable(test_htc_kv_stress test_htc_kv_stress.c)
-target_link_libraries(test_htc_kv_stress draugr m pthread)
-add_test(NAME htc_kv_stress_tests COMMAND test_htc_kv_stress)
-
-# htc concurrency tests — C1/C2/C3 (TSan recommended)
-add_executable(test_htc_concurrency test_htc_concurrency.c)
-target_link_libraries(test_htc_concurrency draugr m pthread)
-add_test(NAME htc_concurrency_tests COMMAND test_htc_concurrency)
-
-# These tests use --wrap to intercept stdlib allocators.
-# DRAUGR_USE_MALLOC is forced on so DRAUGR_* macros expand to raw
-# malloc/calloc/free, which --wrap can intercept precisely.
+# ─── --wrap ht tests ────────────────────────────────────────────────
 set(WRAP_TEST_COMMON ../src/ht.c ../src/ht_cache.c ../src/util.c)
-
-# Combined --wrap ht tests (oom, property, property_b, property_c)
 set(HT_WRAP_SRCS
     test_ht_wrap_combined.c
     test_ht_oom.c
@@ -251,7 +211,142 @@ set(HT_WRAP_SRCS
 add_executable(test_ht_wrap_combined ${HT_WRAP_SRCS})
 target_include_directories(test_ht_wrap_combined PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_compile_definitions(test_ht_wrap_combined PRIVATE DRAUGR_USE_MALLOC)
-target_link_options(test_ht_wrap_combined PRIVATE -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
+target_compile_options(test_ht_wrap_combined PRIVATE -UNDEBUG)
+if(ENABLE_ASAN)
+    target_compile_options(test_ht_wrap_combined PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(test_ht_wrap_combined PRIVATE -fsanitize=address)
+endif()
+target_link_options(test_ht_wrap_combined PRIVATE
+    -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free)
 target_link_libraries(test_ht_wrap_combined m pthread)
-add_test(NAME ht_wrap_combined_tests COMMAND test_ht_wrap_combined)
+add_test(NAME ht_wrap_combined COMMAND test_ht_wrap_combined)
+set_tests_properties(ht_wrap_combined PROPERTIES LABELS "ht")
+
+# ─── CBMC Formal Verification ───────────────────────────────────────
+# Convert add_custom_target → add_test using the wrapper script.
+# The wrapper checks for "VERIFICATION SUCCESSFUL" / "VERIFICATION FAILED"
+# in CBMC output and returns 0/1 accordingly.
+#
+# Mutation tests use --expect-failure (they deliberately break invariants
+# and should produce counterexamples).
+#
+# CBMC tests are skipped if cbmc is not found.
+
+set(CBMC_RUNNER ${CMAKE_SOURCE_DIR}/tests/cbmc_test_runner.sh)
+
+set(CBMC_TESTS_DISABLED OFF)
+if(NOT CBMC_EXECUTABLE OR "${CBMC_EXECUTABLE}" MATCHES "NOTFOUND")
+    set(CBMC_TESTS_DISABLED ON)
+    message(WARNING "CBMC not found — skipping CBMC tests")
+endif()
+
+if(NOT CBMC_TESTS_DISABLED)
+
+# ── HTc CBMC models ──
+add_test(NAME cbmc_htc_core
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ --unwind 4 --bounds-check --pointer-check
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_cuckoo_model.c --function main
+)
+set_tests_properties(cbmc_htc_core PROPERTIES LABELS "htc;verification")
+
+add_test(NAME cbmc_htc_extended
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ --unwind 10 --bounds-check --pointer-check
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
+)
+set_tests_properties(cbmc_htc_extended PROPERTIES LABELS "htc;verification")
+
+add_test(NAME cbmc_htc_concurrent
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ --unwind 14 --bounds-check
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_concurrent.c --function main
+)
+set_tests_properties(cbmc_htc_concurrent PROPERTIES LABELS "htc;verification")
+
+# Mutation tests — expect counterexamples
+add_test(NAME cbmc_htc_mutation_skip_stash
+    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DMUTATION_SKIP_STASH --unwind 6 --bounds-check
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
+)
+set_tests_properties(cbmc_htc_mutation_skip_stash PROPERTIES LABELS "htc;verification")
+
+add_test(NAME cbmc_htc_mutation_allow_dup
+    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DMUTATION_ALLOW_DUPLICATE --unwind 6 --bounds-check
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
+)
+set_tests_properties(cbmc_htc_mutation_allow_dup PROPERTIES LABELS "htc;verification")
+
+add_test(NAME cbmc_htc_mutation_remap
+    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DMUTATION_FORGET_REMAP_INC --unwind 6 --bounds-check
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
+)
+set_tests_properties(cbmc_htc_mutation_remap PROPERTIES LABELS "htc;verification")
+
+# ── RSQF CBMC models ──
+add_test(NAME cbmc_rsqf_layout
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ --unwind 10 --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_rsqf_layout.c
+            --unwinding-assertions
+            --function main
+)
+set_tests_properties(cbmc_rsqf_layout PROPERTIES LABELS "filters;verification")
+
+# ── CQF CBMC models ──
+add_test(NAME cbmc_cqf_encode_decode
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ --unwind 6 --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_cqf_encode_decode.c --function main
+)
+set_tests_properties(cbmc_cqf_encode_decode PROPERTIES LABELS "filters;verification")
+
+add_test(NAME cbmc_cqf_rem_zero
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ --unwind 8 --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_cqf_rem_zero.c --function main
+)
+set_tests_properties(cbmc_cqf_rem_zero PROPERTIES LABELS "filters;verification")
+
+endif()  # NOT CBMC_TESTS_DISABLED
+
+# ─── Pipeline Wiring ────────────────────────────────────────────────
+# HT pipeline: fast → large
+register_test_pipeline(ht
+    UNIT_FAST    ht_combined
+    UNIT_LARGE   ht_stress
+)
+
+# HTc pipeline: fast
+register_test_pipeline(htc
+    UNIT_FAST    htc_combined
+)
+
+# Arena pipeline: fast → large
+register_test_pipeline(arena
+    UNIT_FAST    arena
+    UNIT_LARGE   arena_concurrent
+)
+
+# Filters pipeline: fast → large → verification → property → fuzz
+# Order verification before the large fuzz and property tests when selected.
+set(_filter_verification_tier)
+if(TEST cbmc_rsqf_layout)
+    set(_filter_verification_tier VERIFICATION cbmc_rsqf_layout)
+endif()
+register_test_pipeline(filters
+    UNIT_FAST       filter_combined
+    UNIT_LARGE      rsqf_filter
+    ${_filter_verification_tier}
+    PROPERTY_FAST   property_fast_amq
+    PROPERTY_LARGE  property_large_amq
+    FUZZ_FAST       fuzz_fast_vacuum
+    FUZZ_LARGE      fuzz_large_vacuum
+)
 

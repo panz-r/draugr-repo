@@ -1,20 +1,37 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.21)
 project(draugr VERSION 0.1.0 LANGUAGES C)
 
+# C standard is global; all other compile/link options are target-scoped.
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+# Allow subdirectories to include() cmake/*.cmake modules directly.
+set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake" ${CMAKE_MODULE_PATH})
+
 include(CheckCCompilerFlag)
 
-# Warnings as errors for clean code
-add_compile_options(-Wall -Wextra -Wunused -Werror -pedantic)
-
+# ─── Library target ──────────────────────────────────────────────────
 option(ENABLE_ASAN "Enable Address Sanitizer" OFF)
 option(DRAUGR_USE_MALLOC "Use standard malloc/calloc/realloc/free instead of arena allocator" OFF)
+option(HTC_STATS "Enable performance counters" OFF)
+
+# Warnings as errors — target-scoped so they don't leak to subdirectories
+add_library(draugr STATIC
+    src/ht.c src/ht_cache.c src/util.c src/htc.c src/htc_kv.c
+    src/cuckoo_filter.c src/bloom_filter.c src/vacuum_filter.c
+    src/rsqf_filter.c src/cqf_filter.c src/infinifilter.c
+    src/memento_filter.c
+)
+
+target_compile_options(draugr PRIVATE
+    -Wall -Wextra -Wunused -Werror -pedantic
+)
+
+target_link_libraries(draugr PRIVATE m)
 
 if(ENABLE_ASAN)
-    add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
-    add_link_options(-fsanitize=address)
+    target_compile_options(draugr PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(draugr PRIVATE -fsanitize=address)
 endif()
 
 # Compiler support alone does not establish the deployment CPU's ISA.
@@ -32,29 +49,23 @@ endif()
 # Source properties are local to the directory that compiles arena.c.
 function(draugr_configure_arena_source)
     if(DRAUGR_ARENA_AVX2)
-        set_property(SOURCE "${PROJECT_SOURCE_DIR}/src/arena.c" APPEND_STRING PROPERTY COMPILE_FLAGS " -mavx2")
+        set_property(SOURCE "${PROJECT_SOURCE_DIR}/src/arena.c" APPEND PROPERTY COMPILE_OPTIONS -mavx2)
     endif()
 endfunction()
 draugr_configure_arena_source()
 
-# Determine source files based on mode
+# DRAUGR_USE_MALLOC: compile definition only — arena.c is always compiled
+# so test_ht_arena.c can exercise arena-backed paths regardless of mode.
 if(DRAUGR_USE_MALLOC)
-    add_compile_options(-DDRAUGR_USE_MALLOC)
-    message(STATUS "Building with DRAUGR_USE_MALLOC: using stdlib allocators (arena excluded)")
-    set(DRAUGR_SOURCES src/ht.c src/ht_cache.c src/util.c src/htc.c src/htc_kv.c
-                        src/cuckoo_filter.c src/bloom_filter.c src/vacuum_filter.c src/rsqf_filter.c src/cqf_filter.c src/infinifilter.c src/memento_filter.c)
+    target_compile_definitions(draugr PRIVATE DRAUGR_USE_MALLOC)
+    message(STATUS "Building with DRAUGR_USE_MALLOC: using stdlib allocators")
 else()
     message(STATUS "Building with arena allocator (default)")
-    set(DRAUGR_SOURCES src/ht.c src/ht_cache.c src/util.c src/arena.c src/htc.c src/htc_kv.c
-                       src/cuckoo_filter.c src/bloom_filter.c src/vacuum_filter.c src/rsqf_filter.c src/cqf_filter.c src/infinifilter.c src/memento_filter.c)
 endif()
+target_sources(draugr PRIVATE src/arena.c)
 
-add_library(draugr ${DRAUGR_SOURCES})
-target_link_libraries(draugr m)
-
-option(HTC_STATS "Enable performance counters" OFF)
 if(HTC_STATS)
-  target_compile_definitions(draugr PRIVATE HTC_STATS)
+    target_compile_definitions(draugr PUBLIC HTC_STATS)
 endif()
 
 target_include_directories(draugr
@@ -63,9 +74,16 @@ target_include_directories(draugr
         $<INSTALL_INTERFACE:include>
 )
 
+# ─── Benchmark targets ─────────────────────────────────────────────
+option(BUILD_BENCHMARKS "Build benchmarks" ON)
+
+if(BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
+endif()
+
+# ─── Test targets ────────────────────────────────────────────────────
 option(BUILD_TESTS "Build tests" ON)
 
-# Testing
 if(BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)

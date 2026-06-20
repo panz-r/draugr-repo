@@ -1,0 +1,104 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+
+  "configurePresets": [
+
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build-${presetName}",
+      "cacheVariables": {
+        "BUILD_TESTS": "ON",
+        "BUILD_BENCHMARKS": "ON"
+      }
+    },
+
+    {
+      "name": "release",
+      "displayName": "Release",
+      "description": "Optimized build with default allocator",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+
+    {
+      "name": "debug",
+      "displayName": "Debug",
+      "description": "Debug build with symbols and default allocator",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+
+    {
+      "name": "asan",
+      "displayName": "ASan",
+      "description": "AddressSanitizer build - detect memory errors, leaks, UAF",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ENABLE_ASAN": "ON"
+      }
+    },
+
+    {
+      "name": "malloc",
+      "displayName": "Malloc",
+      "description": "stdlib malloc/calloc path (arena allocator excluded)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "DRAUGR_USE_MALLOC": "ON"
+      }
+    },
+
+    {
+      "name": "malloc-asan",
+      "displayName": "Malloc+ASan",
+      "description": "stdlib malloc path with AddressSanitizer",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ENABLE_ASAN": "ON",
+        "DRAUGR_USE_MALLOC": "ON"
+      }
+    },
+
+    {
+      "name": "benchmark",
+      "displayName": "Benchmark",
+      "description": "Maximum optimization build for benchmarks (O3, LTO, march=native)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_FLAGS": "-O3 -DNDEBUG -flto -march=native -fomit-frame-pointer"
+      }
+    }
+  ],
+
+  "buildPresets": [
+    { "name": "release",    "configurePreset": "release" },
+    { "name": "debug",      "configurePreset": "debug" },
+    { "name": "asan",       "configurePreset": "asan" },
+    { "name": "malloc",     "configurePreset": "malloc" },
+    { "name": "malloc-asan","configurePreset": "malloc-asan" },
+    { "name": "benchmark",  "configurePreset": "benchmark" }
+  ],
+
+  "testPresets": [
+    { "name": "release",    "configurePreset": "release",    "output": { "outputOnFailure": true } },
+    { "name": "debug",      "configurePreset": "debug",      "output": { "outputOnFailure": true } },
+    { "name": "asan",       "configurePreset": "asan",       "output": { "outputOnFailure": true } },
+    { "name": "malloc",     "configurePreset": "malloc",     "output": { "outputOnFailure": true } },
+    { "name": "malloc-asan","configurePreset": "malloc-asan","output": { "outputOnFailure": true } }
+  ]
+}

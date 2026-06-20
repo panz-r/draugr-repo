@@ -10,6 +10,7 @@
 #ifdef __CBMC__
 #include <assert.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <string.h>
 
 /* Bit operations (from rsqf_filter.c) */

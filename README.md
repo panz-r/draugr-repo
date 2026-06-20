@@ -5,7 +5,7 @@ A lightweight C11 library providing hash table implementations.
 
 ## Technical Overview
 - **Language**: C11 (ISO/IEC 9899:2011)
-- **Build System**: CMake (minimum 3.10)
+- **Build System**: CMake (minimum 3.21)
 - **Components**:
   - `ht`: Core hash table (robin-hood/graveyard, single-threaded)
   - `htc`: Concurrent cuckoo hash table (lock-free reads, epoch GC, resize)

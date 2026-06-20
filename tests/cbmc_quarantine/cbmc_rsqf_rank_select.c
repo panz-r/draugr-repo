@@ -10,6 +10,7 @@
 #ifdef __CBMC__
 #include <assert.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <string.h>
 
 #define MAX_BLOCKS 2

@@ -1,7 +1,7 @@
 /**
  * test_vacuum_fuzz.c - Fuzz test with runtime invariant checking
  *
- * Performs 1M random operations (insert/delete/lookup) against a vacuum
+ * Performs a configurable number of random operations (insert/delete/lookup) against a vacuum
  * filter. Periodically runs a full table scan counting non-zero fingerprints
  * and cross-checking against vf->count.
  *
@@ -10,7 +10,7 @@
  *   2. Rollback: after VACUUM_ERR_FULL, vf->count unchanged
  *   3. No unexpected return codes
  *
- * Periodic invariant (every 200K ops):
+ * Periodic invariant (every 60,000 operations):
  *   4. Full table scan: non-zero entries == vf->count (bit-packing correctness)
  *
  * Clean phase (after fuzz):
@@ -29,16 +29,25 @@
 #include <string.h>
 #include <assert.h>
 
-#define NUM_OPS      300000
-#define CAPACITY     8000
-#define FP_BITS      10
-#define BUCKET_SIZE  4
-#define TABLE_SEED   0x9e3779b97f4a7c15ULL
-#define SCAN_EVERY   60000
-#define CLEAN_PHASE_ITEMS 5000
+/* ─── Default configuration (overridden by CLI args) ─────────────── */
+#define DEFAULT_NUM_OPS      300000
+#define DEFAULT_CAPACITY     8000
+#define DEFAULT_FP_BITS      10
+#define DEFAULT_BUCKET_SIZE  4
+#define DEFAULT_TABLE_SEED   0x9e3779b97f4a7c15ULL
+#define DEFAULT_SCAN_EVERY   60000
+#define DEFAULT_CLEAN_ITEMS  5000
+
+static int   num_ops     = DEFAULT_NUM_OPS;
+static int   capacity    = DEFAULT_CAPACITY;
+static int   fp_bits     = DEFAULT_FP_BITS;
+static int   bucket_size = DEFAULT_BUCKET_SIZE;
+static uint64_t table_seed = DEFAULT_TABLE_SEED;
+static int   scan_every  = DEFAULT_SCAN_EVERY;
+static int   clean_items = DEFAULT_CLEAN_ITEMS;
 
 static uint64_t oracle_hash(uint64_t x) {
-    return x * TABLE_SEED;
+    return x * table_seed;
 }
 
 /* Count non-zero entries by walking all sets and bit-unpacking each entry. */
@@ -78,29 +87,40 @@ static void dump_snapshot(const vacuum_filter_t *vf, const char *label) {
         fprintf(stderr, "  ar[%d]=%zu\n", i, vf->ar[i]);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    /* ─── CLI: seed, num_ops, capacity, fp_bits, bucket_size ────────
+     * Usage: test_vacuum_fuzz [seed] [num_ops] [capacity] [fp_bits] [bucket_size]
+     * CTest fast tier:  seed=42  ops=10000   cap=8000
+     * CTest large tier: seed=0   ops=100000  cap=8000
+     */
+    if (argc > 2) num_ops     = atoi(argv[2]);
+    if (argc > 3) capacity    = atoi(argv[3]);
+    if (argc > 4) fp_bits     = atoi(argv[4]);
+    if (argc > 5) bucket_size = atoi(argv[5]);
+
+    /* The LCG accepts zero as a deterministic seed. */
+    uint64_t rng = 0xDEADBEEFCAFE1234ULL;
+    if (argc > 1) rng = (uint64_t)strtoul(argv[1], NULL, 10);
+
     setvbuf(stdout, NULL, _IONBF, 0);
     fprintf(stderr, "vacuum fuzz: %d ops, capacity=%d, fp_bits=%d\n",
-            NUM_OPS, CAPACITY, FP_BITS);
+            num_ops, capacity, fp_bits);
 
-    vacuum_filter_t *vf = vacuum_filter_create(CAPACITY, BUCKET_SIZE, FP_BITS, 200);
+    vacuum_filter_t *vf = vacuum_filter_create(capacity, bucket_size, fp_bits, 200);
     assert(vf);
 
     size_t expected_count = 0;
-
-    /* LCG PRNG (deterministic) */
-    uint64_t rng = 0xDEADBEEFCAFE1234ULL;
 
     int inserts = 0, deletes = 0, lookups = 0;
     int insert_ok = 0, insert_full = 0;
     int delete_ok = 0, delete_notfound = 0;
     int scans_done = 0;
 
-    for (int op = 0; op < NUM_OPS; op++) {
+    for (int op = 0; op < num_ops; op++) {
         rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
         int action = (int)(rng % 100);
         rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
-        size_t key = (size_t)(rng % ((size_t)CAPACITY * 3));
+        size_t key = (size_t)(rng % ((size_t)capacity * 3));
         uint64_t hash = oracle_hash(key);
 
         if (action < 50) {
@@ -152,7 +172,7 @@ int main(void) {
         }
 
         /* Periodic full table scan */
-        if ((op + 1) % SCAN_EVERY == 0) {
+        if ((op + 1) % scan_every == 0) {
             scans_done++;
             size_t nz = count_nonzero_entries(vf);
             if (nz != vf->count) {
@@ -179,22 +199,22 @@ int main(void) {
      * Reset the filter and insert a batch of items with NO deletes.
      * In this controlled environment, every inserted item MUST be found
      * (no false negatives possible without deletes). */
-    fprintf(stderr, "  clean phase: inserting %d items...\n", CLEAN_PHASE_ITEMS);
+    fprintf(stderr, "  clean phase: inserting %d items...\n", clean_items);
     vacuum_filter_reset(vf);
     assert(vf->count == 0);
 
-    uint64_t *clean_hashes = (uint64_t *)malloc(CLEAN_PHASE_ITEMS * sizeof(uint64_t));
+    uint64_t *clean_hashes = (uint64_t *)malloc(clean_items * sizeof(uint64_t));
     assert(clean_hashes);
     size_t clean_inserted = 0;
 
-    for (size_t i = 0; i < CLEAN_PHASE_ITEMS * 2 && clean_inserted < CLEAN_PHASE_ITEMS; i++) {
+    for (size_t i = 0; i < (size_t)clean_items * 2 && clean_inserted < (size_t)clean_items; i++) {
         uint64_t h = (uint64_t)i * 0x6C62272E07BB0142ULL + 0x62EA4ABD;
         vacuum_err_t rc = vacuum_filter_insert(vf, h);
         if (rc == VACUUM_OK) {
             clean_hashes[clean_inserted++] = h;
         }
     }
-    assert(clean_inserted == CLEAN_PHASE_ITEMS);
+    assert(clean_inserted == (size_t)clean_items);
 
     /* Verify ALL items are found */
     for (size_t i = 0; i < clean_inserted; i++) {

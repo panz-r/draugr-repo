@@ -1,5 +1,12 @@
 build/
 build-asan/
+build-debug/
+build-malloc/
+build-malloc-asan/
+build-benchmark/
+build-default/
+build_asan/
+build_nosan/
 bin/
 lib/
 *.o
@@ -10,7 +17,3 @@ CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 Makefile
-build_asan/
-build_nosan/
-build-default/
-build_malloc/

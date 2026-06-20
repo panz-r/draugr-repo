@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #ifdef DRAUGR_USE_MALLOC
-struct arena { int stub; };
+struct arena;  /* forward decl — pointer types don't need a full definition */
 #endif
 
 #ifdef DRAUGR_USE_MALLOC
