@@ -46,6 +46,7 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
         "ENABLE_ASAN": "ON"
       }
     },
@@ -68,11 +69,22 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
         "ENABLE_ASAN": "ON",
         "DRAUGR_USE_MALLOC": "ON"
       }
     },
 
+    {
+      "name": "coverage",
+      "displayName": "Coverage",
+      "description": "Instrumented build for test coverage",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ENABLE_COVERAGE": "ON"
+      }
+    },
     {
       "name": "benchmark",
       "displayName": "Benchmark",
@@ -86,19 +98,78 @@
   ],
 
   "buildPresets": [
-    { "name": "release",    "configurePreset": "release" },
-    { "name": "debug",      "configurePreset": "debug" },
-    { "name": "asan",       "configurePreset": "asan" },
-    { "name": "malloc",     "configurePreset": "malloc" },
-    { "name": "malloc-asan","configurePreset": "malloc-asan" },
-    { "name": "benchmark",  "configurePreset": "benchmark" }
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "malloc",
+      "configurePreset": "malloc"
+    },
+    {
+      "name": "malloc-asan",
+      "configurePreset": "malloc-asan"
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage"
+    },
+    {
+      "name": "benchmark",
+      "configurePreset": "benchmark"
+    }
   ],
 
   "testPresets": [
-    { "name": "release",    "configurePreset": "release",    "output": { "outputOnFailure": true } },
-    { "name": "debug",      "configurePreset": "debug",      "output": { "outputOnFailure": true } },
-    { "name": "asan",       "configurePreset": "asan",       "output": { "outputOnFailure": true } },
-    { "name": "malloc",     "configurePreset": "malloc",     "output": { "outputOnFailure": true } },
-    { "name": "malloc-asan","configurePreset": "malloc-asan","output": { "outputOnFailure": true } }
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "malloc",
+      "configurePreset": "malloc",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "malloc-asan",
+      "configurePreset": "malloc-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
   ]
 }

@@ -12,6 +12,10 @@ include(CheckCCompilerFlag)
 
 # ─── Library target ──────────────────────────────────────────────────
 option(ENABLE_ASAN "Enable Address Sanitizer" OFF)
+option(
+    ENABLE_COVERAGE
+    "Enable GCC/Clang source coverage instrumentation"
+    OFF)
 option(DRAUGR_USE_MALLOC "Use standard malloc/calloc/realloc/free instead of arena allocator" OFF)
 option(HTC_STATS "Enable performance counters" OFF)
 
@@ -26,6 +30,11 @@ add_library(draugr STATIC
 target_compile_options(draugr PRIVATE
     -Wall -Wextra -Wunused -Werror -pedantic
 )
+
+if(ENABLE_COVERAGE)
+    target_compile_options(draugr PRIVATE -O0 -g --coverage)
+    target_link_options(draugr INTERFACE --coverage)
+endif()
 
 target_link_libraries(draugr PRIVATE m)
 
