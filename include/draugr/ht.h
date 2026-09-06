@@ -64,6 +64,8 @@ typedef bool (*ht_bare_callback)(uint32_t val, void *user_ctx);
 ht_bare_t *ht_bare_create(const ht_config_t *cfg, struct arena *arena);
 void ht_bare_destroy(ht_bare_t *t);
 void ht_bare_clear(ht_bare_t *t);
+/* Bytes retained by a standalone bare table, excluding allocator overhead. */
+size_t ht_bare_resident_bytes(const ht_bare_t *t);
 
 bool ht_bare_insert(ht_bare_t *t, uint64_t hash, uint32_t val);
 bool ht_bare_find(const ht_bare_t *t, uint64_t hash, uint32_t *out_val);

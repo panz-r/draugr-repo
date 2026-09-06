@@ -556,6 +556,23 @@ void ht_bare_destroy(ht_bare_t *t) {
     free(t);
 }
 
+size_t ht_bare_resident_bytes(const ht_bare_t *t) {
+  if (!t) return 0;
+  size_t main_bytes = t->capacity > SIZE_MAX / 12
+      ? SIZE_MAX : t->capacity * 12;
+  size_t spill_bytes = t->spill_cap > SIZE_MAX / 12
+      ? SIZE_MAX : t->spill_cap * 12;
+  if (main_bytes == SIZE_MAX || spill_bytes == SIZE_MAX ||
+      sizeof(*t) > SIZE_MAX - main_bytes)
+    return SIZE_MAX;
+  size_t bytes = sizeof(*t) + main_bytes;
+  if (!t->spill_in_block) {
+    if (bytes > SIZE_MAX - spill_bytes) return SIZE_MAX;
+    bytes += spill_bytes;
+  }
+  return bytes;
+}
+
 void ht_bare_clear(ht_bare_t *t) {
     if (!t) return;
     memset(t->hash_pd, 0, t->capacity * sizeof(uint64_t));
@@ -2141,6 +2158,7 @@ void ht_stats(const ht_table_t *t, ht_stats_t *out_stats) {
     if (!t || !out_stats) return;
     ht_bare_stats(&t->bare, out_stats);
 }
+
 
 size_t ht_size(const ht_table_t *t) {
     if (!t) return 0;
