@@ -33,6 +33,11 @@ void  alloc_mock_set_max_alloc_size(size_t);
 void  alloc_mock_set_alloc_num_to_fail(int);
 int   alloc_mock_get_count(void);
 int   alloc_mock_get_fail_count(void);
+void  alloc_mock_begin_accounting(void);
+void  alloc_mock_end_accounting(void);
+size_t alloc_mock_get_live_bytes(void);
+size_t alloc_mock_get_peak_bytes(void);
+size_t alloc_mock_get_live_allocations(void);
 
 /* ─── Hash functions ──────────────────────────────────────── */
 uint64_t simple_hash(const void *key, size_t len, void *ctx);

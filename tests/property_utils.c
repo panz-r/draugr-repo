@@ -11,6 +11,56 @@ static struct {
     bool active;
 } mock = {-1, 0, -1, false, 0, 0, false};
 
+#define ALLOC_TRACK_CAPACITY 32768
+typedef struct {
+    void *pointer;
+    size_t size;
+} alloc_track_entry_t;
+
+static struct {
+    bool active;
+    size_t live_bytes;
+    size_t peak_bytes;
+    size_t live_allocations;
+    alloc_track_entry_t entries[ALLOC_TRACK_CAPACITY];
+} allocation_accounting;
+
+static void account_add(void *pointer, size_t size) {
+    if (!allocation_accounting.active || !pointer) return;
+    for (size_t i = 0; i < ALLOC_TRACK_CAPACITY; ++i) {
+        if (allocation_accounting.entries[i].pointer) continue;
+        allocation_accounting.entries[i] =
+            (alloc_track_entry_t){pointer, size};
+        assert(allocation_accounting.live_bytes <= SIZE_MAX - size);
+        allocation_accounting.live_bytes += size;
+        allocation_accounting.live_allocations++;
+        if (allocation_accounting.live_bytes >
+            allocation_accounting.peak_bytes)
+            allocation_accounting.peak_bytes =
+                allocation_accounting.live_bytes;
+        return;
+    }
+    assert(false && "allocation accounting capacity exhausted");
+}
+
+static alloc_track_entry_t *account_find(void *pointer) {
+    if (!allocation_accounting.active || !pointer) return NULL;
+    for (size_t i = 0; i < ALLOC_TRACK_CAPACITY; ++i) {
+        if (allocation_accounting.entries[i].pointer == pointer)
+            return &allocation_accounting.entries[i];
+    }
+    return NULL;
+}
+
+static void account_remove(alloc_track_entry_t *entry) {
+    if (!entry) return;
+    assert(allocation_accounting.live_bytes >= entry->size);
+    assert(allocation_accounting.live_allocations != 0);
+    allocation_accounting.live_bytes -= entry->size;
+    allocation_accounting.live_allocations--;
+    *entry = (alloc_track_entry_t){0};
+}
+
 void alloc_mock_reset(void) {
     mock.max_alloc_calls = -1;
     mock.alloc_count = 0;
@@ -19,6 +69,7 @@ void alloc_mock_reset(void) {
     mock.fail_size_threshold = SIZE_MAX;
     mock.fail_count = 0;
     mock.active = false;
+    memset(&allocation_accounting, 0, sizeof(allocation_accounting));
 }
 
 void alloc_mock_set_max_alloc_calls(int n) { mock.max_alloc_calls = n; mock.active = (n > 0); }
@@ -26,6 +77,28 @@ void alloc_mock_set_max_alloc_size(size_t t) { mock.fail_by_size = true; mock.fa
 void alloc_mock_set_alloc_num_to_fail(int n) { mock.alloc_num_to_fail = n; mock.active = (n >= 0); }
 int  alloc_mock_get_count(void) { return mock.alloc_count; }
 int  alloc_mock_get_fail_count(void) { return mock.fail_count; }
+
+void alloc_mock_begin_accounting(void) {
+    memset(&allocation_accounting, 0, sizeof(allocation_accounting));
+    allocation_accounting.active = true;
+}
+
+void alloc_mock_end_accounting(void) {
+    assert(allocation_accounting.live_allocations == 0);
+    allocation_accounting.active = false;
+}
+
+size_t alloc_mock_get_live_bytes(void) {
+    return allocation_accounting.live_bytes;
+}
+
+size_t alloc_mock_get_peak_bytes(void) {
+    return allocation_accounting.peak_bytes;
+}
+
+size_t alloc_mock_get_live_allocations(void) {
+    return allocation_accounting.live_allocations;
+}
 
 static bool should_fail(size_t size) {
     if (!mock.active) return false;
@@ -38,22 +111,38 @@ static bool should_fail(size_t size) {
 void *__wrap_malloc(size_t size) {
     mock.alloc_count++;
     if (should_fail(size)) { mock.fail_count++; return NULL; }
-    return __real_malloc(size);
+    void *pointer = __real_malloc(size);
+    account_add(pointer, size);
+    return pointer;
 }
 
 void *__wrap_calloc(size_t nmemb, size_t size) {
     mock.alloc_count++;
-    if (should_fail(nmemb * size)) { mock.fail_count++; return NULL; }
-    return __real_calloc(nmemb, size);
+    size_t total = size != 0 && nmemb > SIZE_MAX / size
+        ? SIZE_MAX : nmemb * size;
+    if (should_fail(total)) { mock.fail_count++; return NULL; }
+    void *pointer = __real_calloc(nmemb, size);
+    account_add(pointer, total);
+    return pointer;
 }
 
 void *__wrap_realloc(void *ptr, size_t size) {
     mock.alloc_count++;
     if (should_fail(size)) { mock.fail_count++; return NULL; }
-    return __real_realloc(ptr, size);
+    /* The tracking slot survives realloc even when the old pointer does not. */
+    alloc_track_entry_t *entry = account_find(ptr);
+    void *replacement = __real_realloc(ptr, size);
+    if (replacement || size == 0) {
+        account_remove(entry);
+        account_add(replacement, size);
+    }
+    return replacement;
 }
 
-void __wrap_free(void *ptr) { __real_free(ptr); }
+void __wrap_free(void *ptr) {
+    account_remove(account_find(ptr));
+    __real_free(ptr);
+}
 
 /* ─── Hash functions ──────────────────────────────────────── */
 uint64_t simple_hash(const void *key, size_t len, void *ctx) {
