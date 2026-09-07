@@ -45,6 +45,26 @@ set(HT_COMBINED_SRCS
     test_ht_arena.c
 )
 dr_add_test(ht_combined SRCS ${HT_COMBINED_SRCS})
+dr_add_test(ht_distance SRCS test_ht_distance.c)
+set_tests_properties(ht_distance PROPERTIES LABELS "ht;unit-fast")
+if(CBMC_EXECUTABLE)
+    foreach(HT_DISTANCE_MODE proof mutation)
+        set(HT_DISTANCE_OPTIONS)
+        set(HT_DISTANCE_EXPECT)
+        if(HT_DISTANCE_MODE STREQUAL "mutation")
+            list(APPEND HT_DISTANCE_OPTIONS -DHT_DISTANCE_MUTATION)
+            set(HT_DISTANCE_EXPECT --expect-failure)
+        endif()
+        add_test(NAME cbmc_ht_distance_${HT_DISTANCE_MODE}
+            COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/cbmc_test_runner.sh
+                ${HT_DISTANCE_EXPECT} "${CBMC_EXECUTABLE}"
+                ${CMAKE_CURRENT_SOURCE_DIR}/cbmc_ht_distance.c
+                -I ${PROJECT_SOURCE_DIR}/include ${HT_DISTANCE_OPTIONS}
+                --bounds-check --pointer-check --unwinding-assertions)
+        set_tests_properties(cbmc_ht_distance_${HT_DISTANCE_MODE}
+            PROPERTIES TIMEOUT 20 LABELS "ht;verification")
+    endforeach()
+endif()
 dr_add_test(ht_stress SRCS test_ht_stress.c)
 
 register_test_pipeline(ht

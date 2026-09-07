@@ -64,8 +64,16 @@ static inline bool hpd_live(uint64_t hpd) {
     return hpd_hash(hpd) >= 2;
 }
 
-static inline uint64_t hpd_pack(uint64_t hash, uint16_t probe_dist) {
-    return ((uint64_t)probe_dist << 48) | (hash & HASH_MASK);
+static inline uint64_t hpd_pack(uint64_t hash, size_t probe_dist) {
+    size_t encoded = probe_dist < UINT16_MAX ? probe_dist : UINT16_MAX;
+    return ((uint64_t)encoded << 48) | (hash & HASH_MASK);
+}
+
+/* UINT16_MAX is an escape, not a probe-distance limit. Placement hashes
+ * recover the exact distance without widening the per-slot representation. */
+static inline size_t hpd_distance(uint64_t hpd, size_t slot, size_t capacity) {
+    if (hpd_pd(hpd) != UINT16_MAX) return hpd_pd(hpd);
+    return (slot - (hpd_hash(hpd) & (capacity - 1))) & (capacity - 1);
 }
 
 // ============================================================================

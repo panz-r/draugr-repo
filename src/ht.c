@@ -240,7 +240,7 @@ bool bare_rh_insert_bounded(ht_bare_t *t, uint64_t h48, uint32_t val) {
 
  uint32_t cur_val = val;
  size_t idx = ideal;
- uint16_t dist = 0;
+ size_t dist = 0;
 
  while (1) {
  uint64_t slot_hpd = t->hash_pd[idx];
@@ -253,7 +253,7 @@ bool bare_rh_insert_bounded(ht_bare_t *t, uint64_t h48, uint32_t val) {
  uint64_t chk_hpd = t->hash_pd[chk];
  if (hpd_empty(chk_hpd)) break;
  if (hpd_tomb(chk_hpd)) continue;
- if (hpd_pd(chk_hpd) > dist + (uint16_t)k) {
+ if (hpd_distance(chk_hpd, chk, t->capacity) > dist + k) {
  blocked = true;
  break;
  }
@@ -280,14 +280,14 @@ bool bare_rh_insert_bounded(ht_bare_t *t, uint64_t h48, uint32_t val) {
   return true;
  }
 
- if (hpd_pd(slot_hpd) < dist) {
+ if (hpd_distance(slot_hpd, idx, t->capacity) < dist) {
   uint32_t old_val = t->vals[idx];
 
   t->hash_pd[idx] = hpd_pack(h48, dist);
   t->vals[idx] = cur_val;
 
   h48 = hpd_hash(slot_hpd);
-  dist = hpd_pd(slot_hpd) + 1;
+  dist = hpd_distance(slot_hpd, idx, t->capacity) + 1;
   cur_val = old_val;
 
    if (t->max_probe_dist > 0 && dist > t->max_probe_dist) {
@@ -329,7 +329,7 @@ bool bare_rh_insert_unbounded(ht_bare_t *t, uint64_t h48, uint32_t val) {
 
  uint32_t cur_val = val;
  size_t idx = ideal;
- uint16_t dist = 0;
+ size_t dist = 0;
 
  while (1) {
  uint64_t slot_hpd = t->hash_pd[idx];
@@ -342,7 +342,7 @@ bool bare_rh_insert_unbounded(ht_bare_t *t, uint64_t h48, uint32_t val) {
  uint64_t chk_hpd = t->hash_pd[chk];
  if (hpd_empty(chk_hpd)) break;
  if (hpd_tomb(chk_hpd)) continue;
- if (hpd_pd(chk_hpd) > dist + (uint16_t)k) {
+ if (hpd_distance(chk_hpd, chk, t->capacity) > dist + k) {
  blocked = true;
  break;
  }
@@ -360,14 +360,14 @@ bool bare_rh_insert_unbounded(ht_bare_t *t, uint64_t h48, uint32_t val) {
  return true;
  }
 
- if (hpd_pd(slot_hpd) < dist) {
+ if (hpd_distance(slot_hpd, idx, t->capacity) < dist) {
  uint32_t old_val = t->vals[idx];
 
  t->hash_pd[idx] = hpd_pack(h48, dist);
  t->vals[idx] = cur_val;
 
  h48 = hpd_hash(slot_hpd);
- dist = hpd_pd(slot_hpd) + 1;
+ dist = hpd_distance(slot_hpd, idx, t->capacity) + 1;
  cur_val = old_val;
 
  idx = (idx + 1) & cap_mask;
@@ -405,7 +405,7 @@ bool bare_verify_ideal_safe(const ht_bare_t *t, size_t idx, size_t len) {
             return false;
 
         size_t shift = (i + 1) - write_offset;
-        if (shift > hpd_pd(hpd))
+        if (shift > hpd_distance(hpd, pos, t->capacity))
             return false;
 
         write_offset++;
@@ -423,7 +423,7 @@ void bare_commit_backward_shift(ht_bare_t *t, size_t idx, size_t len) {
         if (hpd_live(hpd)) {
             size_t write_pos = (idx + write_offset) & cap_mask;
             size_t shift = (i + 1) - write_offset;
-            t->hash_pd[write_pos] = hpd_pack(hpd_hash(hpd), hpd_pd(hpd) - (uint16_t)shift);
+            t->hash_pd[write_pos] = hpd_pack(hpd_hash(hpd), hpd_distance(hpd, read_pos, t->capacity) - shift);
             t->vals[write_pos] = t->vals[read_pos];
             write_offset++;
         } else {
@@ -542,8 +542,7 @@ ht_bare_t *ht_bare_create(const ht_config_t *cfg, struct arena *arena) {
     t->min_load_factor = (c.min_load_factor >= 0) ? c.min_load_factor : 0.20;
     t->tomb_threshold = (c.tomb_threshold > 0) ? c.tomb_threshold : 0.20;
     t->zombie_window = c.zombie_window;
-    t->max_probe_dist = (c.max_probe_dist == 0) ? 255 :
-        (c.max_probe_dist > UINT16_MAX) ? UINT16_MAX : c.max_probe_dist;
+    t->max_probe_dist = c.max_probe_dist;
 
     return t;
 }
@@ -613,14 +612,6 @@ bool ht_bare_insert(ht_bare_t *t, uint64_t hash, uint32_t val) {
     // would loop infinitely: reinserted overflow entries fill the stash again
     // under tight D_MAX with colliding hashes.
 
-    // Reserve overflow capacity before mutating main table
-    if (t->max_probe_dist > 0 && t->overflow_len == HT_OVERFLOW_STASH_CAP) {
-        if (!ht_bare_resize(t, t->capacity * 2))
-            return false;
-        // Policy B: if still full after resize, bounded insert will
-        // fall through to bare_rh_insert_unbounded as a soft fallback
-    }
-
     return bare_rh_insert_bounded(t, h48, val);
 }
 
@@ -638,9 +629,9 @@ bool ht_bare_find(const ht_bare_t *t, uint64_t hash, uint32_t *out_val) {
 
     size_t cap_mask = t->capacity - 1;
     size_t idx = h48 & cap_mask;
-    uint16_t dist = 0;
+    size_t dist = 0;
 
-    for (size_t steps = 0; steps <= t->capacity; steps++) {
+    for (size_t steps = 0; steps < t->capacity; steps++) {
         uint64_t slot_hpd = t->hash_pd[idx];
 
         if (hpd_empty(slot_hpd)) break;
@@ -651,7 +642,7 @@ bool ht_bare_find(const ht_bare_t *t, uint64_t hash, uint32_t *out_val) {
             continue;
         }
 
-        if (hpd_pd(slot_hpd) < dist) break;
+        if (hpd_distance(slot_hpd, idx, t->capacity) < dist) break;
         if (!t->overflow_violated && t->max_probe_dist > 0 && dist > t->max_probe_dist) break;
 
         if (hpd_hash(slot_hpd) == h48) {
@@ -686,9 +677,9 @@ void ht_bare_find_all(const ht_bare_t *t, uint64_t hash,
 
     size_t cap_mask = t->capacity - 1;
     size_t idx = h48 & cap_mask;
-    uint16_t dist = 0;
+    size_t dist = 0;
 
-    for (size_t steps = 0; steps <= t->capacity; steps++) {
+    for (size_t steps = 0; steps < t->capacity; steps++) {
         uint64_t slot_hpd = t->hash_pd[idx];
 
         if (hpd_empty(slot_hpd)) break;
@@ -699,7 +690,7 @@ void ht_bare_find_all(const ht_bare_t *t, uint64_t hash,
             continue;
         }
 
-        if (hpd_pd(slot_hpd) < dist) break;
+        if (hpd_distance(slot_hpd, idx, t->capacity) < dist) break;
         if (!t->overflow_violated && t->max_probe_dist > 0 && dist > t->max_probe_dist) break;
 
         if (hpd_hash(slot_hpd) == h48) {
@@ -733,10 +724,10 @@ size_t ht_bare_remove(ht_bare_t *t, uint64_t hash) {
 
     size_t cap_mask = t->capacity - 1;
     size_t idx = h48 & cap_mask;
-    uint16_t dist = 0;
+    size_t dist = 0;
     size_t removed = 0;
 
-    for (size_t steps = 0; steps <= t->capacity; steps++) {
+    for (size_t steps = 0; steps < t->capacity; steps++) {
         uint64_t slot_hpd = t->hash_pd[idx];
 
         if (hpd_empty(slot_hpd)) break;
@@ -747,7 +738,7 @@ size_t ht_bare_remove(ht_bare_t *t, uint64_t hash) {
             continue;
         }
 
-        if (hpd_pd(slot_hpd) < dist) break;
+        if (hpd_distance(slot_hpd, idx, t->capacity) < dist) break;
 
         if (hpd_hash(slot_hpd) == h48) {
             t->size--;
@@ -778,9 +769,9 @@ bool ht_bare_remove_val(ht_bare_t *t, uint64_t hash, uint32_t val) {
 
     size_t cap_mask = t->capacity - 1;
     size_t idx = h48 & cap_mask;
-    uint16_t dist = 0;
+    size_t dist = 0;
 
-    for (size_t steps = 0; steps <= t->capacity; steps++) {
+    for (size_t steps = 0; steps < t->capacity; steps++) {
         uint64_t slot_hpd = t->hash_pd[idx];
 
         if (hpd_empty(slot_hpd)) break;
@@ -791,7 +782,7 @@ bool ht_bare_remove_val(ht_bare_t *t, uint64_t hash, uint32_t val) {
             continue;
         }
 
-        if (hpd_pd(slot_hpd) < dist) break;
+        if (hpd_distance(slot_hpd, idx, t->capacity) < dist) break;
 
         if (hpd_hash(slot_hpd) == h48 && t->vals[idx] == val) {
             t->size--;
@@ -1040,13 +1031,13 @@ const char *ht_bare_check_invariants(const ht_bare_t *t) {
         live_count++;
 
         uint64_t h48 = hpd_hash(hpd);
-        uint16_t pd = hpd_pd(hpd);
+        size_t pd = hpd_distance(hpd, i, t->capacity);
         size_t ideal = h48 & cap_mask;
         size_t expected_dist = (i >= ideal) ? (i - ideal) : (t->capacity - ideal + i);
         if (pd != expected_dist) {
             static char buf[256];
             snprintf(buf, sizeof(buf),
-                     "slot[%zu]: probe_dist=%u but expected %zu (hash=0x%" PRIx64 " ideal=%zu)",
+                     "slot[%zu]: probe_dist=%zu but expected %zu (hash=0x%" PRIx64 " ideal=%zu)",
                      i, pd, expected_dist, h48, ideal);
             return buf;
         }
@@ -1089,10 +1080,10 @@ const char *ht_bare_check_invariants(const ht_bare_t *t) {
         if (!hpd_live(hpd)) continue;
 
         uint64_t h48 = hpd_hash(hpd);
-        uint16_t pd = hpd_pd(hpd);
+        size_t pd = hpd_distance(hpd, i, t->capacity);
         size_t ideal = h48 & cap_mask;
-        uint16_t dist = 0;
-        for (size_t steps = 0; steps <= t->capacity; steps++) {
+        size_t dist = 0;
+        for (size_t steps = 0; steps < t->capacity; steps++) {
             size_t pos = (ideal + dist) & cap_mask;
             if (pos == i) break;
 
@@ -1100,7 +1091,7 @@ const char *ht_bare_check_invariants(const ht_bare_t *t) {
             if (hpd_empty(scan_hpd)) {
                 static char buf[256];
                 snprintf(buf, sizeof(buf),
-                         "slot[%zu] (hash=0x%" PRIx64 " ideal=%zu dist=%u) unreachable: "
+                         "slot[%zu] (hash=0x%" PRIx64 " ideal=%zu dist=%zu) unreachable: "
                          "hit EMPTY at [%zu] while probing from ideal",
                          i, h48, ideal, pd, pos);
                 return buf;
@@ -1109,13 +1100,13 @@ const char *ht_bare_check_invariants(const ht_bare_t *t) {
                 dist++;
                 continue;
             }
-            if (hpd_pd(scan_hpd) < dist) {
+            if (hpd_distance(scan_hpd, pos, t->capacity) < dist) {
                 static char buf[256];
                 snprintf(buf, sizeof(buf),
-                         "slot[%zu] (hash=0x%" PRIx64 " ideal=%zu dist=%u) unreachable: "
-                         "early termination at [%zu] (dist=%u < %u)",
+                         "slot[%zu] (hash=0x%" PRIx64 " ideal=%zu dist=%zu) unreachable: "
+                         "early termination at [%zu] (dist=%zu < %zu)",
                          i, h48, ideal, pd,
-                         pos, hpd_pd(scan_hpd), dist);
+                         pos, hpd_distance(scan_hpd, pos, t->capacity), dist);
                 return buf;
             }
             dist++;
@@ -1465,7 +1456,7 @@ ht_table_t *ht_create_with_arena(const ht_config_t *cfg,
     b->min_load_factor = (c.min_load_factor >= 0) ? c.min_load_factor : 0.20;
     b->tomb_threshold = (c.tomb_threshold > 0) ? c.tomb_threshold : 0.20;
     b->zombie_window = c.zombie_window;
-    b->max_probe_dist = (c.max_probe_dist > UINT16_MAX) ? UINT16_MAX : c.max_probe_dist;
+    b->max_probe_dist = c.max_probe_dist;
 
 #ifndef DRAUGR_USE_MALLOC
     if (arena) {
