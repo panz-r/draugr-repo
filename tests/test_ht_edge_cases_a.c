@@ -470,13 +470,16 @@ static int test_remove_nonexistent(void) {
     int val = 1;
     ht_upsert(t, "exists", 6, &val, sizeof(val));
 
+    ht_stats_t before;
+    ht_stats(t, &before);
+
     assert(ht_remove(t, "nope", 4) == false);
     assert(ht_find(t, "exists", 6, NULL) != NULL);
 
     ht_stats_t st;
     ht_stats(t, &st);
     assert(st.size == 1);
-    assert(st.tombstone_cnt == 0);
+    assert(st.tombstone_cnt == before.tombstone_cnt);
 
     ht_destroy(t);
     printf("  PASS\n");

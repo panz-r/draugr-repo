@@ -1,0 +1,121 @@
+#include "draugr/ht_internal.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct { uint32_t value; size_t matches; } match_t;
+static bool match_value(uint32_t value, void *context) {
+    match_t *match = context;
+    if (value == match->value) ++match->matches;
+    return true;
+}
+static uint64_t random_word(uint64_t *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    return *state;
+}
+
+static void check_state(ht_bare_t *table, const uint64_t *hashes,
+                        const bool *live, size_t count) {
+    const char *error = ht_bare_check_invariants(table);
+    if (error) fprintf(stderr, "Zombie invariant: %s\n", error);
+    assert(!error);
+    size_t expected = 0;
+    for (size_t i = 0; i < count; ++i) {
+        match_t match = {.value = (uint32_t)i};
+        ht_bare_find_all(table, hashes[i], match_value, &match);
+        assert(match.matches == (live[i] ? 1U : 0U));
+        expected += live[i];
+    }
+    assert(table->size == expected);
+    for (size_t i = 0; i < table->capacity; ++i)
+        if (hpd_tomb(table->hash_pd[i]))
+            assert(bare_tomb_home(table, i) < table->capacity);
+}
+
+static void churn(size_t capacity, size_t probe_limit, bool collisions,
+                  size_t operations) {
+    ht_config_t cfg = {.initial_capacity = capacity, .max_load_factor = 0.85,
+        .zombie_window = 1, .max_probe_dist = probe_limit};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table);
+    uint64_t hashes[128];
+    bool live[128] = {false};
+    uint64_t seed = 912733 + capacity + probe_limit;
+    size_t count = capacity < 64 ? capacity : 64;
+    for (size_t i = 0; i < count; ++i)
+        hashes[i] = collisions ? capacity - 2 : random_word(&seed) & 255;
+    for (size_t operation = 0; operation < operations; ++operation) {
+        size_t i = random_word(&seed) % count;
+        if (live[i]) {
+            assert(ht_bare_remove_val(table, hashes[i], (uint32_t)i));
+            live[i] = false;
+        } else {
+            assert(ht_bare_insert(table, hashes[i], (uint32_t)i));
+            live[i] = true;
+        }
+        check_state(table, hashes, live, count);
+        /* Also observe states between steps without an intervening mutation. */
+        if (operation % 19 == 0) {
+            bare_zombie_step(table);
+            check_state(table, hashes, live, count);
+        }
+        if (operation % 997 == 0) {
+            ht_bare_compact(table);
+            assert(table->zombie_cursor == 0);
+            check_state(table, hashes, live, count);
+        }
+    }
+    ht_bare_clear(table);
+    assert(table->zombie_cursor == 0);
+    ht_bare_destroy(table);
+}
+
+static void pushing_boundary(void) {
+    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = 0.5,
+        .zombie_window = 1};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table);
+    /* Home 2 occupies slots 2..31; the next run starts at slot 32 with
+     * home 20. Rebuilding [0,12) must leave excess tombstones at home 12. */
+    for (size_t i = 2; i < 32; ++i) {
+        bare_set_tomb(table, i, 2);
+        ++table->tombstone_cnt;
+    }
+    table->hash_pd[32] = hpd_pack(20, 12);
+    table->vals[32] = 42;
+    table->size = 1;
+    bare_zombie_step(table);
+    assert(table->zombie_cursor == 12);
+    bool pushing = false;
+    for (size_t i = 0; i < table->capacity; ++i)
+        if (hpd_tomb(table->hash_pd[i]) && bare_tomb_home(table, i) == 12)
+            pushing = true;
+    assert(pushing);
+    assert(ht_bare_find(table, 20, NULL));
+    assert(ht_bare_check_invariants(table) == NULL);
+    for (size_t i = 0; i < 30; ++i) {
+        bare_zombie_step(table);
+        assert(ht_bare_find(table, 20, NULL));
+        assert(ht_bare_check_invariants(table) == NULL);
+    }
+    assert(table->tombstone_cnt <= (table->capacity + 5) / 6);
+    table->zombie_window = 0;
+    size_t cursor = table->zombie_cursor, tombs = table->tombstone_cnt;
+    bare_zombie_step(table);
+    assert(table->zombie_cursor == cursor && table->tombstone_cnt == tombs);
+    ht_bare_destroy(table);
+}
+
+int main(int argc, char **argv) {
+    size_t operations = argc > 1 ? (size_t)strtoull(argv[1], NULL, 10) : 10000;
+    assert(operations > 0);
+    pushing_boundary();
+    for (size_t capacity = 4; capacity <= 512; capacity *= 2) {
+        churn(capacity, 0, false, operations);
+        churn(capacity, 2, true, operations);
+    }
+    puts("Zombie intermediate-state regressions passed");
+    return 0;
+}

@@ -66,7 +66,9 @@ static void test_update() {
 
 static void test_remove() {
     printf("Testing remove...\n");
-    ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
+    /* Isolate deletion's tombstone count from incremental primitive creation. */
+    ht_config_t cfg = {.initial_capacity = 64, .zombie_window = 0};
+    ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     ht_upsert(t, "abc", 3, "123", 3);
     ht_upsert(t, "def", 3, "456", 3);

@@ -4,7 +4,9 @@
 /**
  * Draugr: Hash Table with Robin-Hood, Graveyard & Zombie Hashing
  *
- * Combines three techniques for O(x) expected operations at load factor 1-1/x:
+ * Combines three techniques targeting O(x) expected operations at load 1-1/x.
+ * Expected-time analysis assumes suitably distributed hashes; colliding
+ * hashes remain correct but can require linear work. Resizes allocate.
  *
  * - Robin-Hood linear probing: entries with larger probe distance rob slots
  *   from entries with smaller probe distance, keeping probe distances balanced.
@@ -44,8 +46,8 @@ typedef struct {
     size_t initial_capacity;   // Power of two (default 64)
     double max_load_factor;    // Grow when exceeded (default 0.75)
     double min_load_factor;    // Shrink when below (default 0.20, 0 disables)
-    double tomb_threshold;     // Trigger rebuild when tombstone ratio exceeds (default 0.20)
-    size_t zombie_window;      // Slots per zombie rebuild step (0 = disable, default 16)
+    double tomb_threshold;     // Legacy compatibility field; maintenance uses zombie_window
+    size_t zombie_window;      // Minimum home-range per rebuild step (0 disables, default 16)
     size_t max_probe_dist;     // Max probe distance before overflow stash (0 = no limit, default 255)
 } ht_config_t;
 

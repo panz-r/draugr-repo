@@ -81,7 +81,7 @@ static inline size_t hpd_distance(uint64_t hpd, size_t slot, size_t capacity) {
 // ============================================================================
 
 #define C_P_DEFAULT     3.0
-#define C_B_DEFAULT     3.0
+#define C_B_DEFAULT     6.0
 #define SPILL_INITIAL   8
 #define BSHIFT_CAP      16
 
@@ -140,6 +140,7 @@ struct ht_bare {
     double min_load_factor;
     double tomb_threshold;
     size_t zombie_window;
+    size_t zombie_cursor;
     size_t max_probe_dist;
 
     size_t overflow_len;
@@ -199,6 +200,7 @@ bool    bare_spill_remove_val(ht_bare_t *t, uint64_t h48, uint32_t val);
 
 bool    bare_resize_table(ht_bare_t *t);
 bool    bare_rh_insert_bounded(ht_bare_t *t, uint64_t h48, uint32_t val);
+void    bare_zombie_step(ht_bare_t *t);
 
 bool    bare_verify_ideal_safe(const ht_bare_t *t, size_t idx, size_t len);
 void    bare_commit_backward_shift(ht_bare_t *t, size_t idx, size_t len);

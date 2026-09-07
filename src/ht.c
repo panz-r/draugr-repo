@@ -12,7 +12,7 @@
  *
  * SoA probe layout (both layers):
  *   hash_pd[i] — uint64_t: lower 48 bits = hash, upper 16 bits = probe_dist
- *   vals[i]    — uint32_t: value (UINT32_MAX = empty/tomb)
+ *   vals[i]    — uint32_t: live value, or low 32 bits of a tombstone's home
  *
  * Sentinels:
  *   hash_pd lower 48 bits == 0  →  unoccupied
@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 // ============================================================================
 // Constants
@@ -344,6 +345,9 @@ void bare_commit_backward_shift(ht_bare_t *t, size_t idx, size_t len) {
 }
 
 void bare_delete_compact(ht_bare_t *t, size_t idx) {
+    /* In Zombie mode, redistribution owns tombstone retirement. Immediate
+     * backshifting would remove useful primitives before their scheduled age. */
+    if (t->zombie_window) return;
     size_t cap_mask = t->capacity - 1;
 
     size_t chain_len = 0;
@@ -376,23 +380,148 @@ void bare_delete_compact(ht_bare_t *t, size_t idx) {
 // Bare Internal: Zombie Step
 // ============================================================================
 
+static size_t bare_primitive_spacing(const ht_bare_t *t) {
+    /* Freeze geometry between resizes; actual occupancy may be lower. */
+    double load = t->max_load_factor;
+    if (!(load > 0.0 && load < 1.0)) load = 0.75;
+    double spacing = ceil(C_P_DEFAULT / (1.0 - load));
+    if (spacing >= (double)t->capacity) return t->capacity;
+    return (size_t)spacing;
+}
+
+static void bare_empty_slot(ht_bare_t *t, size_t slot) {
+    t->hash_pd[slot] = HASH_EMPTY;
+    t->vals[slot] = VAL_NONE;
+}
+
+/* Insert a logical primitive, not a tombstone at an arbitrary physical slot.
+ * A displaced live entry stays in the main table; this maintenance operation
+ * never changes size, payload ownership, or the overflow lane. */
+static void bare_insert_primitive(ht_bare_t *t, size_t home) {
+    size_t used = t->size - t->spill_len - t->overflow_len + t->tombstone_cnt;
+    if (used >= t->capacity - 1) return; /* Keep insertion's empty-slot reserve. */
+    size_t mask = t->capacity - 1;
+    size_t slot = home;
+    size_t distance = 0;
+    uint64_t hash = home;
+    uint32_t value = 0;
+    bool primitive = true;
+    for (size_t steps = 0; steps < t->capacity; ++steps) {
+        uint64_t word = t->hash_pd[slot];
+        if (hpd_empty(word) ||
+            (hpd_tomb(word) &&
+             distance >= ((slot - bare_tomb_home(t, slot)) & mask))) {
+            if (hpd_tomb(word)) --t->tombstone_cnt;
+            if (primitive) {
+                bare_set_tomb(t, slot, home);
+                ++t->tombstone_cnt;
+            } else {
+                t->hash_pd[slot] = hpd_pack(hash, distance);
+                t->vals[slot] = value;
+                if (t->max_probe_dist && distance > t->max_probe_dist)
+                    t->overflow_violated = true;
+            }
+            return;
+        }
+        if (hpd_live(word) && hpd_distance(word, slot, t->capacity) < distance) {
+            uint32_t old_value = t->vals[slot];
+            if (primitive) {
+                bare_set_tomb(t, slot, home);
+                ++t->tombstone_cnt;
+                primitive = false;
+            } else {
+                t->hash_pd[slot] = hpd_pack(hash, distance);
+                t->vals[slot] = value;
+                if (t->max_probe_dist && distance > t->max_probe_dist)
+                    t->overflow_violated = true;
+            }
+            hash = hpd_hash(word);
+            value = old_value;
+            distance = hpd_distance(word, slot, t->capacity);
+        }
+        slot = (slot + 1) & mask;
+        ++distance;
+    }
+}
+
+void bare_zombie_step(ht_bare_t *t) {
+    if (!t->zombie_window || t->resizing || !t->capacity) return;
+    size_t spacing = bare_primitive_spacing(t);
+    size_t span = spacing > t->capacity / 2 ? t->capacity : spacing * 2;
+    if (span < t->zombie_window) span = t->zombie_window;
+    if (span > t->capacity) span = t->capacity;
+    size_t start = t->zombie_cursor;
+    if (span > t->capacity - start) span = t->capacity - start;
+    size_t mask = t->capacity - 1;
+    size_t read = 0;
+
+    /* Find the first record with logical home at or after start, preserving
+     * preceding runs that happen to occupy this interval's physical slots. */
+    while (read < t->capacity) {
+        size_t slot = (start + read) & mask;
+        uint64_t word = t->hash_pd[slot];
+        if (hpd_empty(word)) break;
+        size_t distance = hpd_tomb(word)
+            ? (slot - bare_tomb_home(t, slot)) & mask
+            : hpd_distance(word, slot, t->capacity);
+        if (distance <= read) break;
+        ++read;
+    }
+    size_t write = read;
+    /* A run whose home is near the end of the circle may occupy the prefix
+     * skipped above. Visit that prefix at its unwrapped end, not twice. */
+    size_t limit = t->capacity + read;
+    for (; read < limit; ++read) {
+        size_t slot = (start + read) & mask;
+        uint64_t word = t->hash_pd[slot];
+        if (hpd_empty(word)) {
+            while (write < read) bare_empty_slot(t, (start + write++) & mask);
+            write = read + 1;
+            if (read >= span) break;
+            continue;
+        }
+        size_t distance = hpd_tomb(word)
+            ? (slot - bare_tomb_home(t, slot)) & mask
+            : hpd_distance(word, slot, t->capacity);
+        size_t relative_home = read - distance;
+        if (relative_home >= span) break;
+        if (hpd_tomb(word)) {
+            --t->tombstone_cnt;
+            continue;
+        }
+        while (write < relative_home)
+            bare_empty_slot(t, (start + write++) & mask);
+        size_t target = (start + write) & mask;
+        t->hash_pd[target] = hpd_pack(hpd_hash(word), write - relative_home);
+        t->vals[target] = t->vals[slot];
+        ++write;
+    }
+    /* Stop at the logical interval boundary. Do not chase the rest of the
+     * cluster: leave its excess tombstones as pending work for the next step. */
+    while (write < read) {
+        size_t slot = (start + write) & mask;
+        if (write < span) bare_empty_slot(t, slot);
+        else {
+            bare_set_tomb(t, slot, (start + span) & mask);
+            ++t->tombstone_cnt;
+        }
+        ++write;
+    }
+    size_t first = start % spacing ? spacing - start % spacing : 0;
+    for (size_t offset = first; offset < span; offset += spacing)
+        bare_insert_primitive(t, start + offset);
+    t->zombie_cursor = (start + span) & mask;
+}
+
 // ============================================================================
 // Bare Internal: Prophylactic Tombstones & Reinsert
 // ============================================================================
 
 void bare_place_prophylactic_tombstones(ht_bare_t *t) {
-    double x = bare_compute_x(t);
-    size_t spacing = (size_t)(x * C_P_DEFAULT);
-    if (spacing < 4) spacing = 4;
-
-    for (size_t pos = 0; pos < t->capacity; pos += spacing) {
-        size_t main_live = t->size - t->spill_len - t->overflow_len;
-        if (main_live + t->tombstone_cnt >= t->capacity - 1) break;
-        if (hpd_empty(t->hash_pd[pos])) {
-            bare_set_tomb(t, pos, pos);
-            t->tombstone_cnt++;
-        }
-    }
+    size_t spacing = bare_primitive_spacing(t);
+    for (size_t home = 0; home < t->capacity; home += spacing)
+        bare_insert_primitive(t, home);
+    t->zombie_cursor = 0;
 }
 
 void bare_reinsert_main(ht_bare_t *t,
@@ -492,6 +621,7 @@ void ht_bare_clear(ht_bare_t *t) {
     t->spill_len = 0;
     t->overflow_len = 0;
     t->overflow_violated = false;
+    t->zombie_cursor = 0;
 }
 
 // ============================================================================
@@ -521,7 +651,9 @@ bool ht_bare_insert(ht_bare_t *t, uint64_t hash, uint32_t val) {
     // would loop infinitely: reinserted overflow entries fill the stash again
     // under tight D_MAX with colliding hashes.
 
-    return bare_rh_insert_bounded(t, h48, val);
+    bool inserted = bare_rh_insert_bounded(t, h48, val);
+    if (inserted) bare_zombie_step(t);
+    return inserted;
 }
 
 // ============================================================================
@@ -724,6 +856,7 @@ static bool bare_rebuild(ht_bare_t *t, size_t requested, bool seed_tombs) {
     next.resizing = true;
     next.size = next.tombstone_cnt = next.overflow_len = next.spill_len = 0;
     next.overflow_violated = false;
+    next.zombie_cursor = 0;
     next.spill_in_block = false;
     uint8_t *block = bare_alloc_main_block(capacity);
     if (!block) return false;
@@ -1447,6 +1580,7 @@ static ht_insert_result_t do_insert_with_hash(ht_table_t *t, uint64_t hash,
     else
         result = bare_rh_insert_bounded(b, h48, eidx);
 
+    if (result && h48 >= 2) bare_zombie_step(b);
     return result ? HT_INSERT_OK : HT_INSERT_FAILED;
 }
 
