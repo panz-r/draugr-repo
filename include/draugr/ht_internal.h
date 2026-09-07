@@ -33,7 +33,7 @@ extern "C" {
 
 // Hash values with lower 48 bits 0 or 1 are reserved:
 //   0 → unoccupied (HASH_EMPTY)
-//   1 → tombstone (HASH_TOMB)
+//   1 → tombstone (HASH_TOMB); distance/value storage records its logical home
 //   ≥2 → live entry
 #define HASH_EMPTY     0ULL
 #define HASH_TOMB      1ULL
@@ -149,6 +149,17 @@ struct ht_bare {
     bool overflow_violated;  // Policy B was triggered; entries may have dist > max_probe_dist
     bool resizing;
 };
+
+/* Tombstones retain their logical home, preserving ordered probing. Their
+ * unused 16-bit distance and 32-bit value together hold the full 48-bit home. */
+static inline size_t bare_tomb_home(const ht_bare_t *t, size_t slot) {
+    return (size_t)(((t->hash_pd[slot] >> 48) << 32) | t->vals[slot]);
+}
+
+static inline void bare_set_tomb(ht_bare_t *t, size_t slot, size_t home) {
+    t->hash_pd[slot] = (((uint64_t)home >> 32) << 48) | HASH_TOMB;
+    t->vals[slot] = (uint32_t)home;
+}
 
 // ============================================================================
 // High-Level Table Structure

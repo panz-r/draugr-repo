@@ -236,16 +236,29 @@ void *ht_cache_put(ht_cache_t *c, const void *entry_data, size_t entry_size) {
     if (!c || !entry_data) return NULL;
     if (entry_size != c->entry_size) return NULL;
 
+    uint64_t hash = c->hash_fn(entry_data, entry_size, c->user_ctx);
     if (c->free_top == 0) {
-        if (!ht_cache_evict(c))
+        uint32_t slot = c->lru_tail;
+        /* Keep the incumbent and LRU links until the new mapping is secured.
+         * Insertion does not inspect payloads, so a transient second mapping
+         * may name the same slot under the cache's external synchronization. */
+        if (!ht_bare_insert(c->bare, hash, slot)) return NULL;
+        if (!ht_bare_remove_val(c->bare, c->hashes[slot], slot)) {
+            (void)ht_bare_remove_val(c->bare, hash, slot);
             return NULL;
+        }
+        void *dst = entry_at(c, slot);
+        memmove(dst, entry_data, entry_size);
+        c->hashes[slot] = hash;
+        lru_remove(c, slot);
+        lru_add_head(c, slot);
+        return dst;
     }
 
     uint32_t slot = c->free_stack[--c->free_top];
     void *dst = entry_at(c, slot);
     memcpy(dst, entry_data, entry_size);
 
-    uint64_t hash = c->hash_fn(entry_data, entry_size, c->user_ctx);
     c->hashes[slot] = hash;
 
     if (!ht_bare_insert(c->bare, hash, slot)) {

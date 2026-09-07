@@ -46,8 +46,17 @@ set(HT_COMBINED_SRCS
 )
 dr_add_test(ht_combined SRCS ${HT_COMBINED_SRCS})
 dr_add_test(ht_distance SRCS test_ht_distance.c)
+dr_add_test(ht_churn SRCS test_ht_churn.c)
+set_tests_properties(ht_churn PROPERTIES LABELS "ht;unit-fast")
 set_tests_properties(ht_distance PROPERTIES LABELS "ht;unit-fast")
 if(CBMC_EXECUTABLE)
+    add_test(NAME cbmc_ht_churn
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/cbmc_test_runner.sh
+            "${CBMC_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/cbmc_ht_churn.c
+            ${PROJECT_SOURCE_DIR}/src/ht.c -I ${PROJECT_SOURCE_DIR}/include
+            --unwind 34 --bounds-check --pointer-check --unwinding-assertions)
+    set_tests_properties(cbmc_ht_churn PROPERTIES
+        TIMEOUT 20 LABELS "ht;verification")
     foreach(HT_DISTANCE_MODE proof mutation)
         set(HT_DISTANCE_OPTIONS)
         set(HT_DISTANCE_EXPECT)

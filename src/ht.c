@@ -42,6 +42,8 @@ static const ht_config_t default_cfg = {
     .max_probe_dist = 255,
 };
 
+static bool ht_rebuild(ht_table_t *t, size_t new_capacity);
+
 #define INS_UPSERT 0
 #define INS_ALWAYS 1
 #define INS_UNIQUE 2
@@ -191,7 +193,6 @@ bool bare_spill_remove_val(ht_bare_t *t, uint64_t h48, uint32_t val) {
 // Bare Internal: Robin-Hood Insert (always-add)
 // ============================================================================
 
-static bool bare_rh_insert_unbounded(ht_bare_t *t, uint64_t h48, uint32_t val);
 
 static bool overflow_stash_insert(ht_bare_t *t, uint64_t h48, uint32_t val) {
  if (t->overflow_len >= HT_OVERFLOW_STASH_CAP) return false;
@@ -233,158 +234,65 @@ static size_t overflow_stash_remove(ht_bare_t *t, uint64_t h48) {
  return removed;
 }
 
-bool bare_rh_insert_bounded(ht_bare_t *t, uint64_t h48, uint32_t val) {
-    if (t->capacity == 0) return bare_rh_insert_unbounded(t, h48, val);
- size_t cap_mask = t->capacity - 1;
- size_t ideal = h48 & cap_mask;
+static bool bare_rebuild(ht_bare_t *t, size_t capacity, bool seed_tombs);
 
- uint32_t cur_val = val;
- size_t idx = ideal;
- size_t dist = 0;
-
- while (1) {
- uint64_t slot_hpd = t->hash_pd[idx];
-
- if (hpd_available(slot_hpd)) {
- if (hpd_tomb(slot_hpd)) {
- bool blocked = false;
- for (size_t k = 1; k <= BSHIFT_CAP; k++) {
- size_t chk = (idx + k) & cap_mask;
- uint64_t chk_hpd = t->hash_pd[chk];
- if (hpd_empty(chk_hpd)) break;
- if (hpd_tomb(chk_hpd)) continue;
- if (hpd_distance(chk_hpd, chk, t->capacity) > dist + k) {
- blocked = true;
- break;
- }
- }
- if (blocked) {
- idx = (idx + 1) & cap_mask;
- dist++;
- continue;
- }
-  t->tombstone_cnt--;
-  }
-
-  if (t->max_probe_dist > 0 && dist > t->max_probe_dist) {
-   if (!overflow_stash_insert(t, h48, cur_val)) {
-    t->overflow_violated = true;
-    return bare_rh_insert_unbounded(t, h48, cur_val);
-   }
-   return true;
-  }
-
-  t->hash_pd[idx] = hpd_pack(h48, dist);
-  t->vals[idx] = cur_val;
-  t->size++;
-  return true;
- }
-
- if (hpd_distance(slot_hpd, idx, t->capacity) < dist) {
-  uint32_t old_val = t->vals[idx];
-
-  t->hash_pd[idx] = hpd_pack(h48, dist);
-  t->vals[idx] = cur_val;
-
-  h48 = hpd_hash(slot_hpd);
-  dist = hpd_distance(slot_hpd, idx, t->capacity) + 1;
-  cur_val = old_val;
-
-   if (t->max_probe_dist > 0 && dist > t->max_probe_dist) {
-    if (!overflow_stash_insert(t, h48, cur_val)) {
-     t->overflow_violated = true;
-     return bare_rh_insert_unbounded(t, h48, cur_val);
+/* Reserve an actual empty slot before swapping any live entries. A tombstone
+ * is not necessarily usable by this key: its logical home may precede ours. */
+static bool bare_prepare_insert(ht_bare_t *t) {
+    size_t main_live = t->size - t->spill_len - t->overflow_len;
+    if (main_live + t->tombstone_cnt < t->capacity) return true;
+    if (t->resizing) return false;
+    size_t capacity = t->capacity;
+    if (main_live >= capacity) {
+        if (capacity > SIZE_MAX / 2) return false;
+        capacity *= 2;
     }
-    return true;
-   }
-
-  idx = (idx + 1) & cap_mask;
-  continue;
-  }
-
-  idx = (idx + 1) & cap_mask;
-  dist++;
-
-  if (t->max_probe_dist > 0 && dist > t->max_probe_dist) {
-   if (!overflow_stash_insert(t, h48, cur_val)) {
-    t->overflow_violated = true;
-    return bare_rh_insert_unbounded(t, h48, cur_val);
-   }
-   return true;
-  }
-
- if (dist > t->capacity) {
- if (!bare_resize_table(t)) return false;
- cap_mask = t->capacity - 1;
- ideal = h48 & cap_mask;
- idx = ideal;
- dist = 0;
- }
- }
+    return bare_rebuild(t, capacity, false);
 }
 
-bool bare_rh_insert_unbounded(ht_bare_t *t, uint64_t h48, uint32_t val) {
- size_t cap_mask = t->capacity - 1;
- size_t ideal = h48 & cap_mask;
+static bool bare_rh_insert_core(ht_bare_t *t, uint64_t hash, uint32_t value,
+                                bool use_stash) {
+    if (!bare_prepare_insert(t)) return false;
+    size_t mask = t->capacity - 1;
+    size_t slot = hash & mask;
+    size_t distance = 0;
+    for (size_t steps = 0; steps < t->capacity; ++steps) {
+        if (use_stash && t->max_probe_dist &&
+            distance > t->max_probe_dist) {
+            if (overflow_stash_insert(t, hash, value)) return true;
+            /* Continue from this position with the displaced entry. Neither
+             * stash exhaustion nor a long run requires another allocation. */
+            t->overflow_violated = true;
+            use_stash = false;
+        }
+        uint64_t word = t->hash_pd[slot];
+        if (hpd_empty(word) ||
+            (hpd_tomb(word) &&
+             distance >= ((slot - bare_tomb_home(t, slot)) & mask))) {
+            if (hpd_tomb(word)) --t->tombstone_cnt;
+            t->hash_pd[slot] = hpd_pack(hash, distance);
+            t->vals[slot] = value;
+            ++t->size;
+            return true;
+        }
+        if (hpd_live(word) &&
+            hpd_distance(word, slot, t->capacity) < distance) {
+            uint32_t displaced = t->vals[slot];
+            t->hash_pd[slot] = hpd_pack(hash, distance);
+            t->vals[slot] = value;
+            hash = hpd_hash(word);
+            distance = hpd_distance(word, slot, t->capacity);
+            value = displaced;
+        }
+        slot = (slot + 1) & mask;
+        ++distance;
+    }
+    /* Unreachable for a valid table after bare_prepare_insert. */
+    return false;
+}
 
- uint32_t cur_val = val;
- size_t idx = ideal;
- size_t dist = 0;
-
- while (1) {
- uint64_t slot_hpd = t->hash_pd[idx];
-
- if (hpd_available(slot_hpd)) {
- if (hpd_tomb(slot_hpd)) {
- bool blocked = false;
- for (size_t k = 1; k <= BSHIFT_CAP; k++) {
- size_t chk = (idx + k) & cap_mask;
- uint64_t chk_hpd = t->hash_pd[chk];
- if (hpd_empty(chk_hpd)) break;
- if (hpd_tomb(chk_hpd)) continue;
- if (hpd_distance(chk_hpd, chk, t->capacity) > dist + k) {
- blocked = true;
- break;
- }
- }
- if (blocked) {
- idx = (idx + 1) & cap_mask;
- dist++;
- continue;
- }
- t->tombstone_cnt--;
- }
- t->hash_pd[idx] = hpd_pack(h48, dist);
- t->vals[idx] = cur_val;
- t->size++;
- return true;
- }
-
- if (hpd_distance(slot_hpd, idx, t->capacity) < dist) {
- uint32_t old_val = t->vals[idx];
-
- t->hash_pd[idx] = hpd_pack(h48, dist);
- t->vals[idx] = cur_val;
-
- h48 = hpd_hash(slot_hpd);
- dist = hpd_distance(slot_hpd, idx, t->capacity) + 1;
- cur_val = old_val;
-
- idx = (idx + 1) & cap_mask;
- continue;
- }
-
- idx = (idx + 1) & cap_mask;
- dist++;
-
- if (dist > t->capacity) {
- if (!bare_resize_table(t)) return false;
- cap_mask = t->capacity - 1;
- ideal = h48 & cap_mask;
- idx = ideal;
- dist = 0;
- }
- }
+bool bare_rh_insert_bounded(ht_bare_t *t, uint64_t hash, uint32_t value) {
+    return bare_rh_insert_core(t, hash, value, true);
 }
 
 // ============================================================================
@@ -478,9 +386,10 @@ void bare_place_prophylactic_tombstones(ht_bare_t *t) {
     if (spacing < 4) spacing = 4;
 
     for (size_t pos = 0; pos < t->capacity; pos += spacing) {
+        size_t main_live = t->size - t->spill_len - t->overflow_len;
+        if (main_live + t->tombstone_cnt >= t->capacity - 1) break;
         if (hpd_empty(t->hash_pd[pos])) {
-            t->hash_pd[pos] = HASH_TOMB;
-            t->vals[pos] = VAL_NONE;
+            bare_set_tomb(t, pos, pos);
             t->tombstone_cnt++;
         }
     }
@@ -727,7 +636,7 @@ size_t ht_bare_remove(ht_bare_t *t, uint64_t hash) {
     size_t dist = 0;
     size_t removed = 0;
 
-    for (size_t steps = 0; steps < t->capacity; steps++) {
+    while (dist < t->capacity) {
         uint64_t slot_hpd = t->hash_pd[idx];
 
         if (hpd_empty(slot_hpd)) break;
@@ -742,8 +651,7 @@ size_t ht_bare_remove(ht_bare_t *t, uint64_t hash) {
 
         if (hpd_hash(slot_hpd) == h48) {
             t->size--;
-            t->hash_pd[idx] = HASH_TOMB;
-            t->vals[idx] = VAL_NONE;
+            bare_set_tomb(t, idx, h48 & cap_mask);
             t->tombstone_cnt++;
             removed++;
             bare_delete_compact(t, idx);
@@ -786,8 +694,7 @@ bool ht_bare_remove_val(ht_bare_t *t, uint64_t hash, uint32_t val) {
 
         if (hpd_hash(slot_hpd) == h48 && t->vals[idx] == val) {
             t->size--;
-            t->hash_pd[idx] = HASH_TOMB;
-            t->vals[idx] = VAL_NONE;
+            bare_set_tomb(t, idx, h48 & cap_mask);
             t->tombstone_cnt++;
             bare_delete_compact(t, idx);
             return true;
@@ -804,138 +711,78 @@ bool ht_bare_remove_val(ht_bare_t *t, uint64_t hash, uint32_t val) {
 // Bare Public API: Resize / Compact
 // ============================================================================
 
-bool bare_resize_table(ht_bare_t *t) {
-  if (t->resizing) return false;
-  t->resizing = true;
-
-  size_t old_cap = t->capacity;
-  uint64_t *old_hash_pd = t->hash_pd;
-  uint32_t *old_vals = t->vals;
-  uint8_t *old_main_block = t->main_block;
-  bool old_spill_in_block = t->spill_in_block;
-
-  uint64_t *old_spill_hash_pd = t->spill_hash_pd;
-  uint32_t *old_spill_vals = t->spill_vals;
-  uint8_t *old_spill_block = t->spill_block;
-  size_t old_spill_len = t->spill_len;
-
-  uint64_t old_overflow_hash[HT_OVERFLOW_STASH_CAP];
-  uint32_t old_overflow_vals[HT_OVERFLOW_STASH_CAP];
-  size_t old_overflow_len = t->overflow_len;
-  memcpy(old_overflow_hash, t->overflow_hash_pd, old_overflow_len * sizeof(uint64_t));
-  memcpy(old_overflow_vals, t->overflow_vals, old_overflow_len * sizeof(uint32_t));
-
-  if (t->size > SIZE_MAX / 2) { t->resizing = false; return false; }
-  size_t new_capacity = next_pow2(t->size * 2);
-  if (new_capacity < 4) new_capacity = 4;
-  uint8_t *new_main_block = bare_alloc_main_block(new_capacity);
-  if (!new_main_block) { t->resizing = false; return false; }
-
-  size_t new_spill_cap = old_spill_len > SPILL_INITIAL ? old_spill_len : SPILL_INITIAL;
-  size_t new_spill_size = new_spill_cap * (sizeof(uint64_t) + sizeof(uint32_t));
-  uint8_t *new_spill_block = malloc(new_spill_size);
-  if (!new_spill_block) {
-    free(new_main_block);
-    t->resizing = false;
+/* Construct a replacement table without touching the source. The scratch
+ * table has enough storage for every source lane and cannot recursively grow. */
+static bool bare_rebuild(ht_bare_t *t, size_t requested, bool seed_tombs) {
+    if (t->resizing || requested < 4) return false;
+    size_t capacity = next_pow2(requested);
+    if (capacity < requested || bare_main_block_size(capacity) == 0)
+        return false;
+    size_t entries = t->size - t->spill_len;
+    if (entries >= capacity) return false;
+    ht_bare_t next = *t;
+    next.resizing = true;
+    next.size = next.tombstone_cnt = next.overflow_len = next.spill_len = 0;
+    next.overflow_violated = false;
+    next.spill_in_block = false;
+    uint8_t *block = bare_alloc_main_block(capacity);
+    if (!block) return false;
+    bare_main_block_init(&next, block, capacity);
+    next.spill_cap = t->spill_len > SPILL_INITIAL ? t->spill_len : SPILL_INITIAL;
+    if (next.spill_cap > SIZE_MAX / (sizeof(uint64_t) + sizeof(uint32_t))) {
+        free(block);
+        return false;
+    }
+    next.spill_block = malloc(next.spill_cap *
+                             (sizeof(uint64_t) + sizeof(uint32_t)));
+    if (!next.spill_block) {
+        free(block);
+        return false;
+    }
+    next.spill_hash_pd = (uint64_t *)next.spill_block;
+    next.spill_vals = (uint32_t *)(next.spill_block +
+                                  next.spill_cap * sizeof(uint64_t));
+    memset(next.spill_hash_pd, 0, next.spill_cap * sizeof(uint64_t));
+    memset(next.spill_vals, 0xff, next.spill_cap * sizeof(uint32_t));
+    for (size_t i = 0; i < t->capacity; ++i)
+        if (hpd_live(t->hash_pd[i]) &&
+            !bare_rh_insert_bounded(&next, hpd_hash(t->hash_pd[i]), t->vals[i]))
+            goto fail;
+    for (size_t i = 0; i < t->overflow_len; ++i)
+        if (!bare_rh_insert_bounded(&next, hpd_hash(t->overflow_hash_pd[i]),
+                                    t->overflow_vals[i]))
+            goto fail;
+    for (size_t i = 0; i < t->spill_len; ++i)
+        if (!bare_spill_insert(&next, hpd_hash(t->spill_hash_pd[i]),
+                              t->spill_vals[i]))
+            goto fail;
+    if (seed_tombs) bare_place_prophylactic_tombstones(&next);
+    next.resizing = false;
+    free(t->main_block);
+    if (!t->spill_in_block) free(t->spill_block);
+    *t = next;
+    return true;
+fail:
+    free(next.main_block);
+    free(next.spill_block);
     return false;
-  }
-  memset(new_spill_block, 0, new_spill_cap * sizeof(uint64_t));
-  memset(new_spill_block + new_spill_cap * sizeof(uint64_t), 0xFF, new_spill_cap * sizeof(uint32_t));
-  uint64_t *new_spill_hash_pd = (uint64_t*)new_spill_block;
-  uint32_t *new_spill_vals = (uint32_t*)(new_spill_block + new_spill_cap * sizeof(uint64_t));
+}
 
-  bare_main_block_init(t, new_main_block, new_capacity);
-  t->size = 0;
-  t->tombstone_cnt = 0;
-  t->spill_block = new_spill_block;
-  t->spill_hash_pd = new_spill_hash_pd;
-  t->spill_vals = new_spill_vals;
-  t->spill_cap = new_spill_cap;
-  t->spill_len = 0;
-  t->spill_in_block = false;
-  t->overflow_len = 0;
-  t->overflow_violated = false;
-
-  bare_reinsert_main(t, old_hash_pd, old_vals, old_cap);
-  bare_reinsert_spill(t, old_spill_hash_pd, old_spill_vals, old_spill_len);
-
-  for (size_t i = 0; i < old_overflow_len; i++)
-   bare_rh_insert_bounded(t, hpd_hash(old_overflow_hash[i]), old_overflow_vals[i]);
-
-  bare_place_prophylactic_tombstones(t);
-
-  free(old_main_block);
-  if (!old_spill_in_block)
-    free(old_spill_block);
-  t->resizing = false;
-  return true;
+bool bare_resize_table(ht_bare_t *t) {
+    if (t->size > SIZE_MAX / 2) return false;
+    size_t requested = t->size * 2;
+    if (requested < 4) requested = 4;
+    return bare_rebuild(t, requested, true);
 }
 
 bool ht_bare_resize(ht_bare_t *t, size_t new_capacity) {
     if (!t) return false;
-    size_t main_live = t->size - t->spill_len - t->overflow_len;
-    if (new_capacity < main_live) return false;
-    return bare_resize_table(t);
+    if (new_capacity < 4) new_capacity = 4;
+    return bare_rebuild(t, new_capacity, true);
 }
 
 void ht_bare_compact(ht_bare_t *t) {
-  if (!t) return;
-
-  uint8_t *old_main_block = t->main_block;
-  uint64_t *old_hash_pd = t->hash_pd;
-  uint32_t *old_vals = t->vals;
-  size_t old_cap = t->capacity;
-  bool old_spill_in_block = t->spill_in_block;
-
-  uint64_t *old_spill_hash_pd = t->spill_hash_pd;
-  uint32_t *old_spill_vals = t->spill_vals;
-  uint8_t *old_spill_block = t->spill_block;
-  size_t old_spill_len = t->spill_len;
-
-  uint64_t old_overflow_hash[HT_OVERFLOW_STASH_CAP];
-  uint32_t old_overflow_vals[HT_OVERFLOW_STASH_CAP];
-  size_t old_overflow_len = t->overflow_len;
-  memcpy(old_overflow_hash, t->overflow_hash_pd, old_overflow_len * sizeof(uint64_t));
-  memcpy(old_overflow_vals, t->overflow_vals, old_overflow_len * sizeof(uint32_t));
-
-  uint8_t *new_main_block = bare_alloc_main_block(old_cap);
-  if (!new_main_block) return;
-
-  size_t new_spill_cap = old_spill_len > SPILL_INITIAL ? old_spill_len : SPILL_INITIAL;
-  size_t new_spill_size = new_spill_cap * (sizeof(uint64_t) + sizeof(uint32_t));
-  uint8_t *new_spill_block = malloc(new_spill_size);
-  if (!new_spill_block) {
-    free(new_main_block);
-    return;
-  }
-  memset(new_spill_block, 0, new_spill_cap * sizeof(uint64_t));
-  memset(new_spill_block + new_spill_cap * sizeof(uint64_t), 0xFF, new_spill_cap * sizeof(uint32_t));
-  uint64_t *new_spill_hash_pd = (uint64_t*)new_spill_block;
-  uint32_t *new_spill_vals = (uint32_t*)(new_spill_block + new_spill_cap * sizeof(uint64_t));
-
-  bare_main_block_init(t, new_main_block, old_cap);
-  t->size = 0;
-  t->tombstone_cnt = 0;
-  t->spill_block = new_spill_block;
-  t->spill_hash_pd = new_spill_hash_pd;
-  t->spill_vals = new_spill_vals;
-  t->spill_cap = new_spill_cap;
-  t->spill_len = 0;
-  t->spill_in_block = false;
-  t->overflow_len = 0;
-  t->overflow_violated = false;
-
-  bare_reinsert_main(t, old_hash_pd, old_vals, old_cap);
-  bare_reinsert_spill(t, old_spill_hash_pd, old_spill_vals, old_spill_len);
-
-  for (size_t i = 0; i < old_overflow_len; i++)
-   bare_rh_insert_bounded(t, hpd_hash(old_overflow_hash[i]), old_overflow_vals[i]);
-
-  bare_place_prophylactic_tombstones(t);
-
-  free(old_main_block);
-  if (!old_spill_in_block)
-    free(old_spill_block);
+    if (t) (void)bare_rebuild(t, t->capacity, true);
 }
 
 // ============================================================================
@@ -1582,6 +1429,15 @@ static ht_insert_result_t do_insert_with_hash(ht_table_t *t, uint64_t hash,
         }
     }
 
+    /* The embedded directory shares its allocation with the entry array.
+     * Its owning layer must compact before allocating the candidate index. */
+    main_live = b->size - b->spill_len - b->overflow_len;
+    if (h48 >= 2 && main_live + b->tombstone_cnt >= b->capacity) {
+        b->resizing = true;
+        bool prepared = ht_rebuild(t, b->capacity);
+        b->resizing = false;
+        if (!prepared) return HT_INSERT_FAILED;
+    }
     uint32_t eidx = alloc_entry(t, hash_hi, key, key_len, value, value_len);
     if (eidx == VAL_NONE) return HT_INSERT_FAILED;
 

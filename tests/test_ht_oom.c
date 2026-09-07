@@ -10,6 +10,32 @@
 
 #include "property_utils.h"
 #include "draugr/ht_cache.h"
+#include "draugr/ht_cache_internal.h"
+
+static void test_churn_replacement_oom(void) {
+    for (size_t failure = 1; failure <= 2; ++failure) {
+        alloc_mock_reset();
+        ht_cache_config_t config = {.capacity = 8, .entry_size = sizeof(uint64_t),
+            .hash_fn = simple_hash};
+        ht_cache_t *cache = ht_cache_create(&config);
+        assert(cache);
+        for (uint64_t i = 0; i < 8; ++i)
+            assert(ht_cache_put(cache, &i, sizeof(i)));
+        /* Force the next insert to prepare a directory growth. */
+        cache->bare->max_load_factor = (double)8 / cache->bare->capacity;
+        uint32_t head = cache->lru_head, tail = cache->lru_tail;
+        uint8_t entries[8 * sizeof(uint64_t)];
+        memcpy(entries, cache->entries, sizeof(entries));
+        alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + failure);
+        uint64_t candidate = 999;
+        assert(ht_cache_put(cache, &candidate, sizeof(candidate)) == NULL);
+        assert(cache->size == 8 && cache->lru_head == head && cache->lru_tail == tail);
+        assert(memcmp(entries, cache->entries, sizeof(entries)) == 0);
+        assert(ht_bare_check_invariants(cache->bare) == NULL);
+        alloc_mock_reset();
+        ht_cache_destroy(cache);
+    }
+}
 
 static const char *check_bare_invariants(ht_bare_t *t) {
     if (!t) return "NULL table";
@@ -1233,6 +1259,7 @@ static void test_100pct_remove_rate(void) {
 // ============================================================================
 
 int run_ht_oom_tests(void) {
+    test_churn_replacement_oom();
     printf("Test: OOM tests with state integrity verification\n\n");
 
     printf("=== Basic OOM Tests ===\n");
