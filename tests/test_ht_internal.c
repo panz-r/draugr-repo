@@ -426,6 +426,32 @@ static void test_bare_rh_insert_bounded(void) {
 // bare_spill_grow and bare_spill_insert tests
 // ============================================================================
 
+static void test_bare_spill_growth_overflow(void) {
+    const size_t capacities[] = {
+        SIZE_MAX / 2 + 1, /* Doubling wraps to zero. */
+        SIZE_MAX / 2 + 2, /* Doubling wraps to a small nonzero capacity. */
+        SIZE_MAX,
+        SIZE_MAX / (sizeof(uint64_t) + sizeof(uint32_t)) / 2 + 1
+    };
+    for (size_t i = 0; i < sizeof(capacities) / sizeof(capacities[0]); ++i) {
+        /* Impossible allocation sizes must be rejected before storage access. */
+        ht_bare_t t = {0};
+        t.spill_cap = capacities[i];
+        t.spill_len = capacities[i];
+        t.size = capacities[i];
+        t.spill_in_block = true;
+        assert(!bare_spill_grow(&t));
+        assert(!ht_bare_insert(&t, 0, 42));
+        assert(t.spill_cap == capacities[i]);
+        assert(t.spill_len == capacities[i]);
+        assert(t.size == capacities[i]);
+        assert(t.spill_block == NULL);
+        assert(t.spill_hash_pd == NULL);
+        assert(t.spill_vals == NULL);
+        assert(t.spill_in_block);
+    }
+}
+
 static void test_bare_spill_grow_insert(void) {
     printf("Test: bare_spill_grow and bare_spill_insert...\n");
     ht_config_t cfg = { .initial_capacity = 8 };
@@ -649,6 +675,7 @@ int run_ht_internal_tests(void) {
     /* New: comprehensive coverage gaps */
     test_bare_rh_insert_bounded();
     test_bare_spill_grow_insert();
+    test_bare_spill_growth_overflow();
     test_grow_arena_comprehensive();
     test_lru_evict();
     test_spill_lane_at_capacity();

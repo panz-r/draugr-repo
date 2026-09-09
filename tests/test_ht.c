@@ -4113,6 +4113,48 @@ static void test_insert_multi_and_upsert_collapse(void) {
     printf("Insert multi and upsert collapse passed!\n");
 }
 
+static void check_duplicate_upsert_table(ht_table_t *t, size_t count,
+                                         bool updated) {
+    assert(ht_size(t) == count + 1);
+    assert(ht_check_invariants(t) == NULL);
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t value = updated ? UINT32_MAX : (uint32_t)i;
+        assert(ht_find_kv(t, "duplicate", 9, &value, sizeof(value), NULL));
+    }
+    size_t length = 0;
+    const void *value = ht_find(t, "other", 5, &length);
+    assert(value && length == 8 && memcmp(value, "retained", 8) == 0);
+}
+
+static void test_upsert_heap_matches(void) {
+    const size_t counts[] = {64, 65, 80};
+    for (size_t c = 0; c < sizeof(counts) / sizeof(counts[0]); ++c) {
+        ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
+        assert(t);
+        assert(ht_insert(t, "other", 5, "retained", 8) == HT_INSERT_OK);
+        for (uint32_t i = 0; i < counts[c]; ++i)
+            assert(ht_insert(t, "duplicate", 9, &i, sizeof(i)) == HT_INSERT_OK);
+        check_duplicate_upsert_table(t, counts[c], false);
+        assert(ht_compact(t));
+        check_duplicate_upsert_table(t, counts[c], false);
+        ht_stats_t stats;
+        ht_stats(t, &stats);
+        assert(ht_resize(t, stats.capacity * 2));
+        check_duplicate_upsert_table(t, counts[c], false);
+
+        uint32_t replacement = UINT32_MAX;
+        assert(ht_upsert(t, "duplicate", 9, &replacement, sizeof(replacement)) ==
+               HT_INSERT_UPDATE);
+        check_duplicate_upsert_table(t, 1, true);
+        assert(ht_compact(t));
+        check_duplicate_upsert_table(t, 1, true);
+        ht_stats(t, &stats);
+        assert(ht_resize(t, stats.capacity * 2));
+        check_duplicate_upsert_table(t, 1, true);
+        ht_destroy(t);
+    }
+}
+
 /* ── ht_unsert: insert unique k,v ─────────────────────────────────── */
 static void test_unsert_basic(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
@@ -4973,6 +5015,7 @@ int run_ht_unit_tests() {
 
     /* New: multi-value API — insert, upsert, unsert, remove_kv, find_key_all, find_kv */
     test_insert_multi_and_upsert_collapse();
+    test_upsert_heap_matches();
     test_remove_all_multi();
     test_remove_kv_and_kv_one();
     test_find_kv_and_key_all();

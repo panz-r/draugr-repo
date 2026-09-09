@@ -88,11 +88,13 @@ double bare_compute_x(const ht_bare_t *t) {
 
 bool bare_spill_grow(ht_bare_t *t) {
     size_t old_cap = t->spill_cap;
+    if (old_cap > SIZE_MAX / 2) return false;
     size_t new_cap = old_cap ? old_cap * 2 : SPILL_INITIAL;
 
-    size_t new_size = new_cap * (sizeof(uint64_t) + sizeof(uint32_t));
-    if (new_cap > 0 && new_size / new_cap != (sizeof(uint64_t) + sizeof(uint32_t)))
+    const size_t entry_bytes = sizeof(uint64_t) + sizeof(uint32_t);
+    if (new_cap > SIZE_MAX / entry_bytes)
         return false;
+    size_t new_size = new_cap * entry_bytes;
     uint8_t *new_block = malloc(new_size);
     if (!new_block) return false;
 
@@ -643,7 +645,6 @@ bool ht_bare_insert(ht_bare_t *t, uint64_t hash, uint32_t val) {
         if (t->capacity > SIZE_MAX / 2) return false;
         if (!ht_bare_resize(t, t->capacity * 2))
             return false;
-        main_live = t->size - t->spill_len - t->overflow_len;
     }
 
     // Don't preemptively resize for stash-full here — let bare_rh_insert_bounded
@@ -1528,13 +1529,17 @@ static ht_insert_result_t do_insert_with_hash(ht_table_t *t, uint64_t hash,
 
         if (ctx.match_count > 0) {
             bool ok = update_entry_value(t, ctx.matches[0], key, key_len, value, value_len);
-            if (ctx.matches != ctx.stack_matches)
-                free(ctx.matches);
-            if (!ok) return HT_INSERT_FAILED;
+            if (!ok) {
+                if (ctx.matches != ctx.stack_matches)
+                    free(ctx.matches);
+                return HT_INSERT_FAILED;
+            }
             for (size_t i = 1; i < ctx.match_count; i++) {
                 kv_free(t, &t->entries[ctx.matches[i]]);
                 ht_bare_remove_val(&t->bare, hash, ctx.matches[i]);
             }
+            if (ctx.matches != ctx.stack_matches)
+                free(ctx.matches);
             return HT_INSERT_UPDATE;
         }
         if (ctx.matches != ctx.stack_matches)
@@ -1934,9 +1939,10 @@ static bool ht_rebuild(ht_table_t *t, size_t new_capacity) {
     memset(new_spill_vals, 0xFF, new_spill_cap * sizeof(uint32_t));
 
 	ht_entry_t *tmp_entries = (ht_entry_t *)(new_block + off_entries);
-	ht_entry_t *tmp_entries_block_start = tmp_entries;
 	size_t tmp_entry_count = 0;
 	size_t tmp_entry_cap = new_entry_cap;
+	/* Live entries cannot exceed the original entry capacity. The temporary
+	 * entries belong to new_block and must never be reallocated separately. */
 
     ht_bare_t tmp_b = *b;
     bare_main_block_init(&tmp_b, new_block, new_capacity);
@@ -1959,12 +1965,8 @@ static bool ht_rebuild(ht_table_t *t, size_t new_capacity) {
         if (e->key_len == 0) continue;
 
         if (tmp_entry_count >= tmp_entry_cap) {
-            size_t grow = tmp_entry_cap > SIZE_MAX / 2 ? SIZE_MAX : tmp_entry_cap * 2;
-            ht_entry_t *ne = realloc(tmp_entries, grow * sizeof(ht_entry_t));
-            if (!ne) { ok = false; break; }
-            memset(ne + tmp_entry_cap, 0, (grow - tmp_entry_cap) * sizeof(ht_entry_t));
-            tmp_entries = ne;
-            tmp_entry_cap = grow;
+            ok = false;
+            break;
         }
 
         size_t klen_stor = ht_entry_key_storage(e->key_len);
@@ -1991,12 +1993,8 @@ static bool ht_rebuild(ht_table_t *t, size_t new_capacity) {
         if (e->key_len == 0) continue;
 
         if (tmp_entry_count >= tmp_entry_cap) {
-            size_t grow = tmp_entry_cap > SIZE_MAX / 2 ? SIZE_MAX : tmp_entry_cap * 2;
-            ht_entry_t *ne = realloc(tmp_entries, grow * sizeof(ht_entry_t));
-            if (!ne) { ok = false; break; }
-            memset(ne + tmp_entry_cap, 0, (grow - tmp_entry_cap) * sizeof(ht_entry_t));
-            tmp_entries = ne;
-            tmp_entry_cap = grow;
+            ok = false;
+            break;
         }
 
         size_t klen_stor = ht_entry_key_storage(e->key_len);
@@ -2018,12 +2016,8 @@ static bool ht_rebuild(ht_table_t *t, size_t new_capacity) {
         if (e->key_len == 0) continue;
 
         if (tmp_entry_count >= tmp_entry_cap) {
-            size_t grow = tmp_entry_cap > SIZE_MAX / 2 ? SIZE_MAX : tmp_entry_cap * 2;
-            ht_entry_t *ne = realloc(tmp_entries, grow * sizeof(ht_entry_t));
-            if (!ne) { ok = false; break; }
-            memset(ne + tmp_entry_cap, 0, (grow - tmp_entry_cap) * sizeof(ht_entry_t));
-            tmp_entries = ne;
-            tmp_entry_cap = grow;
+            ok = false;
+            break;
         }
 
         uint64_t oh48 = hpd_hash(old_overflow_hash[i]);
@@ -2048,8 +2042,6 @@ static bool ht_rebuild(ht_table_t *t, size_t new_capacity) {
 		for (size_t i = 0; i < tmp_entry_count; i++) {
 			kv_free(t, &tmp_entries[i]);
 		}
-		if (tmp_entries != tmp_entries_block_start)
-			free(tmp_entries);
 		free(new_block);
 		return false;
 	}
@@ -2070,7 +2062,7 @@ static bool ht_rebuild(ht_table_t *t, size_t new_capacity) {
   t->entries = tmp_entries;
   t->entry_count = tmp_entry_count;
   t->entry_cap = tmp_entry_cap;
-  t->entries_in_block = (tmp_entries == (ht_entry_t *)(new_block + off_entries));
+  t->entries_in_block = true;
   b->spill_in_block = true;
   return true;
 }
