@@ -84,9 +84,235 @@ if(CBMC_EXECUTABLE)
     endforeach()
 endif()
 dr_add_test(ht_stress SRCS test_ht_stress.c)
+dr_add_test(ht_ecrd SRCS test_ht_ecrd_core.c)
+dr_add_test(ecrd_regressions SRCS test_ht_ecrd_core.c)
+find_program(ECRD_APPLICATION_LOG_PYTHON NAMES python3 REQUIRED)
+dr_add_test(ecrd_telemetry_fixture SRCS test_ht_ecrd_modes.c ../src/ht_ecrd.c)
+target_compile_definitions(test_ecrd_telemetry_fixture PRIVATE
+    ECRD_TEST_TELEMETRY_FIXTURE HT_ECRD_TELEMETRY)
+set_tests_properties(ecrd_telemetry_fixture PROPERTIES LABELS "ecrd;unit-fast")
+add_test(NAME ecrd_application_log
+    COMMAND ${ECRD_APPLICATION_LOG_PYTHON}
+            ${CMAKE_CURRENT_SOURCE_DIR}/check_ecrd_application_log.py
+            $<TARGET_FILE:test_ecrd_telemetry_fixture>)
+set_tests_properties(ecrd_application_log PROPERTIES LABELS "ecrd;unit-fast")
+foreach(ECRD_ABI_LIBRARY 0 1)
+    add_library(ecrd_request_abi_library_${ECRD_ABI_LIBRARY} OBJECT
+        test_ht_ecrd_modes.c)
+    target_include_directories(ecrd_request_abi_library_${ECRD_ABI_LIBRARY}
+        PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_options(ecrd_request_abi_library_${ECRD_ABI_LIBRARY}
+        PRIVATE -UNDEBUG)
+    target_compile_definitions(ecrd_request_abi_library_${ECRD_ABI_LIBRARY}
+        PRIVATE ECRD_TEST_REQUEST_ABI_LIBRARY
+                ECRD_ABI_LIBRARY_TELEMETRY=${ECRD_ABI_LIBRARY})
+    if(DRAUGR_USE_MALLOC)
+        target_compile_definitions(ecrd_request_abi_library_${ECRD_ABI_LIBRARY}
+            PRIVATE DRAUGR_USE_MALLOC)
+    endif()
+    if(ENABLE_ASAN OR ENABLE_UBSAN OR ENABLE_TSAN)
+        target_compile_options(ecrd_request_abi_library_${ECRD_ABI_LIBRARY}
+            PRIVATE ${DRAUGR_SANITIZER_COMPILE_FLAGS})
+    endif()
+    if(ENABLE_COVERAGE)
+        target_compile_options(ecrd_request_abi_library_${ECRD_ABI_LIBRARY}
+            PRIVATE -O0 -g --coverage)
+    endif()
 
+    foreach(ECRD_ABI_CALLER 0 1)
+        set(ECRD_ABI_TEST ecrd_request_abi_${ECRD_ABI_LIBRARY}_${ECRD_ABI_CALLER})
+        dr_add_test(${ECRD_ABI_TEST}
+            SRCS test_ht_ecrd_modes.c
+                 $<TARGET_OBJECTS:ecrd_request_abi_library_${ECRD_ABI_LIBRARY}>)
+        target_compile_definitions(test_${ECRD_ABI_TEST} PRIVATE
+            ECRD_TEST_REQUEST_ABI_CALLER ECRD_ABI_CALLER_TELEMETRY=${ECRD_ABI_CALLER})
+        if(ECRD_ABI_CALLER)
+            target_compile_definitions(test_${ECRD_ABI_TEST} PRIVATE HT_ECRD_TELEMETRY)
+        else()
+            target_compile_options(test_${ECRD_ABI_TEST} PRIVATE -UHT_ECRD_TELEMETRY)
+        endif()
+        set_tests_properties(${ECRD_ABI_TEST} PROPERTIES LABELS "ecrd;unit-fast")
+    endforeach()
+endforeach()
+target_compile_definitions(test_ecrd_regressions PRIVATE
+    ECRD_TEST_REGRESSIONS HT_ECRD_BENCH HT_ECRD_TELEMETRY HT_ECRD_DEBUG)
+set_tests_properties(ecrd_regressions PROPERTIES LABELS "ecrd;unit-fast"
+    FIXTURES_SETUP ecrd_unit_gate)
+target_sources(test_ht_ecrd PRIVATE ../src/ht_ecrd.c)
+target_compile_definitions(
+    test_ht_ecrd
+    PRIVATE HT_ECRD_BENCH HT_ECRD_TELEMETRY HT_ECRD_DEBUG)
+target_link_libraries(test_ht_ecrd pthread)
+target_link_options(test_ht_ecrd PRIVATE -Wl,--wrap,ht_bare_remove_val)
+set_tests_properties(
+    ht_ecrd
+    PROPERTIES LABELS "ecrd;property-fast" FIXTURES_SETUP ecrd_unit_gate)
+dr_add_test(ecrd_metamorphic SRCS test_ht_ecrd_properties.c)
+target_sources(test_ecrd_metamorphic PRIVATE ../src/ht_ecrd.c)
+target_compile_definitions(
+    test_ecrd_metamorphic
+    PRIVATE ECRD_TEST_METAMORPHIC HT_ECRD_BENCH HT_ECRD_DEBUG HT_ECRD_TELEMETRY)
+set_tests_properties(
+    ecrd_metamorphic
+    PROPERTIES LABELS "ecrd;ht;property-fast" TIMEOUT 120
+               FIXTURES_REQUIRED ecrd_unit_gate)
+if(ENABLE_ASAN)
+    # Preserve all 5,000 deterministic cases while bounding ASan quarantine
+    # growth.  Cases are independent and retain no pointers across processes.
+    foreach(ECRD_META_SHARD RANGE 0 4)
+        math(EXPR ECRD_META_FIRST "${ECRD_META_SHARD} * 1000")
+        add_test(
+            NAME ecrd_metamorphic_large_${ECRD_META_SHARD}
+            COMMAND test_ecrd_metamorphic --seed 0
+                    --first-case ${ECRD_META_FIRST} --cases 1000)
+        set_tests_properties(
+            ecrd_metamorphic_large_${ECRD_META_SHARD}
+            PROPERTIES
+                DEPENDS ecrd_metamorphic
+                LABELS "ecrd;ht;property-large"
+                RESOURCE_LOCK ecrd_asan_metamorphic
+                TIMEOUT 180)
+    endforeach()
+else()
+    add_test(
+        NAME ecrd_metamorphic_large
+        COMMAND test_ecrd_metamorphic --seed 0 --cases 5000)
+    set_tests_properties(
+        ecrd_metamorphic_large
+        PROPERTIES
+            DEPENDS ecrd_metamorphic
+            LABELS "ecrd;ht;property-large"
+            TIMEOUT 600)
+endif()
+dr_add_test(ecrd_fuzz SRCS test_ht_ecrd_properties.c)
+target_sources(test_ecrd_fuzz PRIVATE ../src/ht_ecrd.c)
+target_compile_definitions(
+    test_ecrd_fuzz PRIVATE ECRD_TEST_FUZZ HT_ECRD_BENCH HT_ECRD_DEBUG HT_ECRD_TELEMETRY)
+set_tests_properties(
+    ecrd_fuzz PROPERTIES LABELS "ecrd;ht;fuzz-fast" TIMEOUT 120
+                         FIXTURES_REQUIRED ecrd_unit_gate)
+add_test(
+    NAME ecrd_fuzz_clustered_hash
+    COMMAND test_ecrd_fuzz --seed 43 --operations 10000)
+add_test(
+    NAME ecrd_fuzz_constant_hash
+    COMMAND test_ecrd_fuzz --seed 44 --operations 10000)
+set_tests_properties(
+    ecrd_fuzz_clustered_hash
+    ecrd_fuzz_constant_hash
+    PROPERTIES LABELS "ecrd;ht;fuzz-fast" TIMEOUT 120
+               FIXTURES_REQUIRED ecrd_unit_gate)
+add_test(
+    NAME ecrd_fuzz_large
+    COMMAND test_ecrd_fuzz --seed 0 --operations 100000)
+set_tests_properties(
+    ecrd_fuzz_large
+    PROPERTIES DEPENDS ecrd_fuzz LABELS "ecrd;ht;fuzz-large" TIMEOUT 600)
+foreach(ECRD_PRESSURE_CAPACITY 1 8 16 32 64 512 4096)
+    set(ECRD_PRESSURE_OPERATIONS 16384)
+    if(ECRD_PRESSURE_CAPACITY GREATER 64)
+        # Focused large-cache boundary test: fill once, then pressure it.
+        math(EXPR ECRD_PRESSURE_OPERATIONS "${ECRD_PRESSURE_CAPACITY} + 1024")
+    endif()
+    add_test(NAME ecrd_pressure_${ECRD_PRESSURE_CAPACITY}
+        COMMAND test_ecrd_fuzz --seed 42 --operations ${ECRD_PRESSURE_OPERATIONS}
+                --capacity ${ECRD_PRESSURE_CAPACITY} --pressure 1)
+    set_tests_properties(ecrd_pressure_${ECRD_PRESSURE_CAPACITY} PROPERTIES
+        LABELS "ecrd;ht;fuzz-large" TIMEOUT 600
+        FIXTURES_REQUIRED ecrd_unit_gate)
+endforeach()
+dr_add_test(ecrd_planner_oracle SRCS test_ht_ecrd_core.c)
+target_sources(test_ecrd_planner_oracle PRIVATE ../src/ht_ecrd.c)
+target_compile_definitions(
+    test_ecrd_planner_oracle
+    PRIVATE
+        HT_ECRD_BENCH
+        HT_ECRD_TELEMETRY
+        HT_ECRD_DEBUG
+        HT_ECRD_ORACLE_ONLY)
+target_compile_options(
+    test_ecrd_planner_oracle PRIVATE -Wno-unused-function)
+target_link_libraries(test_ecrd_planner_oracle pthread)
+set_tests_properties(
+    ecrd_planner_oracle
+    PROPERTIES LABELS "ecrd;ht;property-fast" TIMEOUT 120
+               FIXTURES_REQUIRED ecrd_unit_gate)
+add_test(
+    NAME ecrd_planner_oracle_reject_zero_seed
+    COMMAND test_ecrd_planner_oracle --seed 0 --cases 1)
+add_test(
+    NAME ecrd_planner_oracle_reject_zero_replay
+    COMMAND test_ecrd_planner_oracle --replay=0:0)
+set_tests_properties(
+    ecrd_planner_oracle_reject_zero_seed
+    ecrd_planner_oracle_reject_zero_replay
+    PROPERTIES WILL_FAIL TRUE LABELS "ecrd;ht;unit-fast"
+               FIXTURES_REQUIRED ecrd_unit_gate)
+add_test(
+    NAME ecrd_planner_oracle_large
+    COMMAND test_ecrd_planner_oracle
+            --seed 0xbb67ae8584caa73b --cases 5000)
+set_tests_properties(
+    ecrd_planner_oracle_large
+    PROPERTIES
+        DEPENDS ecrd_planner_oracle
+        LABELS "ecrd;ht;property-large"
+        TIMEOUT 120)
+dr_add_test(ht_ecrd_no_telemetry SRCS test_ht_ecrd_modes.c)
+target_sources(test_ht_ecrd_no_telemetry PRIVATE ../src/ht_ecrd.c)
+target_compile_options(
+    test_ht_ecrd_no_telemetry
+    PRIVATE -UHT_ECRD_TELEMETRY -UHT_ECRD_BENCH)
+target_compile_definitions(test_ht_ecrd_no_telemetry PRIVATE ECRD_TEST_NO_TELEMETRY)
+set_tests_properties(
+    ht_ecrd_no_telemetry
+    PROPERTIES LABELS "ecrd;ht;unit-fast")
+if(NOT HT_ECRD_TELEMETRY)
+    add_test(
+        NAME ecrd_release_symbols
+        COMMAND ${CMAKE_COMMAND}
+                -DNM=${CMAKE_NM}
+                -DARCHIVE=$<TARGET_FILE:draugr>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_ecrd_release_symbols.cmake)
+    set_tests_properties(
+        ecrd_release_symbols
+        PROPERTIES LABELS "ecrd;ht;unit-fast")
+endif()
+dr_add_test(
+    ecrd_policy_digest_release
+    SRCS test_ht_ecrd_modes.c)
+target_sources(
+    test_ecrd_policy_digest_release PRIVATE ../src/ht_ecrd.c)
+target_compile_options(
+    test_ecrd_policy_digest_release
+    PRIVATE -UHT_ECRD_TELEMETRY -UHT_ECRD_BENCH)
+target_compile_definitions(
+    test_ecrd_policy_digest_release PRIVATE
+        ECRD_TEST_POLICY_DIGEST HT_ECRD_DEBUG)
+dr_add_test(
+    ecrd_policy_digest_telemetry
+    SRCS test_ht_ecrd_modes.c)
+target_sources(
+    test_ecrd_policy_digest_telemetry PRIVATE ../src/ht_ecrd.c)
+target_compile_definitions(
+    test_ecrd_policy_digest_telemetry
+    PRIVATE ECRD_TEST_POLICY_DIGEST HT_ECRD_DEBUG HT_ECRD_TELEMETRY)
+set_tests_properties(
+    ecrd_policy_digest_release
+    ecrd_policy_digest_telemetry
+    PROPERTIES LABELS "ecrd;ht;unit-fast")
+add_test(
+    NAME ecrd_policy_parity
+    COMMAND ${CMAKE_COMMAND}
+            -DRELEASE_EXE=$<TARGET_FILE:test_ecrd_policy_digest_release>
+            -DTELEMETRY_EXE=$<TARGET_FILE:test_ecrd_policy_digest_telemetry>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/check_ecrd_policy_parity.cmake)
+set_tests_properties(
+    ecrd_policy_parity
+    PROPERTIES LABELS "ecrd;ht;unit-fast")
 register_test_pipeline(ht
     UNIT_FAST    ht_combined
+    UNIT_FAST    ht_ecrd
     UNIT_LARGE   ht_stress
 )
 
@@ -202,7 +428,7 @@ dr_add_test(htc_filter SRCS test_htc_filter.c)
 set_tests_properties(htc_filter PROPERTIES LABELS "htc")
 
 # ─── Fast/Large variants for fuzz and property ──────────────────────
-# Fuzz fast: frozen seed (42), short run (10000 ops)
+# Fuzz fast: fixed seed (42), short run (10000 ops)
 add_test(NAME fuzz_fast_vacuum  COMMAND test_vacuum_fuzz  42 10000)
 set_tests_properties(fuzz_fast_vacuum  PROPERTIES LABELS "filters;fuzz-fast")
 
@@ -216,7 +442,7 @@ set_tests_properties(fuzz_large_vacuum  PROPERTIES LABELS "filters;fuzz-large")
 add_test(NAME fuzz_large_qf  COMMAND test_qf_fuzz_combined  0 10000)
 set_tests_properties(fuzz_large_qf  PROPERTIES LABELS "filters;fuzz-large")
 
-# Property fast: frozen seed (42), short run (50 runs)
+# Property fast: fixed seed (42), short run (50 runs)
 add_test(NAME property_fast_amq  COMMAND test_amq_property 50 42)
 set_tests_properties(property_fast_amq  PROPERTIES LABELS "filters;property-fast")
 
@@ -268,6 +494,42 @@ target_link_libraries(test_ht_wrap_combined m pthread)
 add_test(NAME ht_wrap_combined COMMAND test_ht_wrap_combined)
 set_tests_properties(ht_wrap_combined PROPERTIES LABELS "ht")
 
+# Keep the E-CRD sanitizer/fault gate independent from the much larger shared
+# HT property binary.  The full HT suite still selects both through label ht.
+add_executable(
+    test_ecrd_fault_injection
+    test_ht_ecrd_faults.c
+    property_utils.c
+    ../src/ht_ecrd.c
+    ${WRAP_TEST_COMMON})
+target_include_directories(
+    test_ecrd_fault_injection PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(
+    test_ecrd_fault_injection
+    PRIVATE DRAUGR_USE_MALLOC HT_ECRD_BENCH HT_ECRD_TELEMETRY HT_ECRD_DEBUG)
+target_compile_options(test_ecrd_fault_injection PRIVATE -UNDEBUG)
+if(ENABLE_ASAN OR ENABLE_UBSAN OR ENABLE_TSAN)
+    target_compile_options(
+        test_ecrd_fault_injection PRIVATE ${DRAUGR_SANITIZER_COMPILE_FLAGS})
+    target_link_options(
+        test_ecrd_fault_injection PRIVATE ${DRAUGR_SANITIZER_LINK_FLAGS})
+endif()
+if(ENABLE_COVERAGE)
+    target_compile_options(
+        test_ecrd_fault_injection PRIVATE -O0 -g --coverage)
+    target_link_options(test_ecrd_fault_injection PRIVATE --coverage)
+endif()
+target_link_options(
+    test_ecrd_fault_injection
+    PRIVATE
+        -Wl,--wrap,malloc,--wrap,calloc,--wrap,realloc,--wrap,free
+        -Wl,--wrap,ht_bare_insert,--wrap,ht_bare_remove_val)
+target_link_libraries(test_ecrd_fault_injection m pthread)
+add_test(NAME ecrd_fault_injection COMMAND test_ecrd_fault_injection)
+set_tests_properties(
+    ecrd_fault_injection
+    PROPERTIES LABELS "ecrd;ht;unit-fast" FIXTURES_SETUP ecrd_unit_gate)
+
 # ─── CBMC Formal Verification ───────────────────────────────────────
 # Convert add_custom_target → add_test using the wrapper script.
 # The wrapper checks for "VERIFICATION SUCCESSFUL" / "VERIFICATION FAILED"
@@ -287,6 +549,111 @@ if(NOT CBMC_EXECUTABLE OR "${CBMC_EXECUTABLE}" MATCHES "NOTFOUND")
 endif()
 
 if(NOT CBMC_TESTS_DISABLED)
+
+# ── E-CRD arithmetic ──────────────────────────────────────────────────────
+foreach(ECRD_PROOF planning_limits checked_add checked_mul evidence common_decay saturation hysteresis)
+    string(TOUPPER "${ECRD_PROOF}" ECRD_PROOF_UPPER)
+    set(ECRD_PROOF_UNWIND 4)
+    set(ECRD_PROOF_EXTRA_ARGS)
+    add_test(NAME cbmc_ecrd_${ECRD_PROOF}
+        COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+                -D__CBMC__
+                -DHT_ECRD_CBMC_PROVE_${ECRD_PROOF_UPPER}
+                --unwind ${ECRD_PROOF_UNWIND} --unwinding-assertions
+                --bounds-check --pointer-check --div-by-zero-check
+                --float-overflow-check --nan-check
+                ${ECRD_PROOF_EXTRA_ARGS}
+                -I${CMAKE_SOURCE_DIR}/src
+                ${CMAKE_SOURCE_DIR}/tests/cbmc_ecrd.c
+                --function main)
+    set(ECRD_PROOF_TIER verification-fast)
+    if(ECRD_PROOF STREQUAL "checked_mul")
+        set(ECRD_PROOF_TIER verification-large)
+    endif()
+    set_tests_properties(cbmc_ecrd_${ECRD_PROOF}
+        PROPERTIES LABELS "ecrd;verification;${ECRD_PROOF_TIER}" TIMEOUT 900)
+endforeach()
+
+# Mutation controls demonstrate that each harness detects the corresponding
+# arithmetic defect rather than passing vacuously.
+add_test(NAME cbmc_ecrd_mutation_planning_limits
+    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHT_ECRD_CBMC_PROVE_PLANNING_LIMITS
+            -DHT_ECRD_CBMC_MUTATE_PLANNING_LIMITS
+            --unwind 4 --unwinding-assertions --bounds-check --pointer-check
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_ecrd.c --function main)
+set_tests_properties(cbmc_ecrd_mutation_planning_limits PROPERTIES
+    LABELS "ecrd;verification;verification-fast" TIMEOUT 900)
+add_test(NAME cbmc_ecrd_mutation_checked_add
+    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHT_ECRD_CBMC_PROVE_CHECKED_ADD
+            -DHT_ECRD_CBMC_MUTATE_CHECKED_ADD
+            --bounds-check --pointer-check --unsigned-overflow-check
+            -I${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_ecrd.c --function main)
+add_test(NAME cbmc_ecrd_mutation_checked_mul
+    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHT_ECRD_CBMC_PROVE_CHECKED_MUL
+            -DHT_ECRD_CBMC_MUTATE_CHECKED_MUL
+            --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_ecrd.c --function main)
+add_test(NAME cbmc_ecrd_mutation_evidence
+    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHT_ECRD_CBMC_PROVE_EVIDENCE
+            -DHT_ECRD_CBMC_MUTATE_EVIDENCE_REBASE
+            --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_ecrd.c --function main)
+foreach(ECRD_MUTATION common_decay saturation)
+    string(TOUPPER "${ECRD_MUTATION}" ECRD_MUTATION_UPPER)
+    add_test(NAME cbmc_ecrd_mutation_${ECRD_MUTATION}
+        COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+                -D__CBMC__
+                -DHT_ECRD_CBMC_PROVE_${ECRD_MUTATION_UPPER}
+                -DHT_ECRD_CBMC_MUTATE_${ECRD_MUTATION_UPPER}
+                --unwind 4 --unwinding-assertions
+                --bounds-check --pointer-check --div-by-zero-check
+                -I${CMAKE_SOURCE_DIR}/src
+                ${CMAKE_SOURCE_DIR}/tests/cbmc_ecrd.c --function main)
+    set_tests_properties(cbmc_ecrd_mutation_${ECRD_MUTATION}
+        PROPERTIES LABELS "ecrd;verification;verification-fast;mutation"
+                   TIMEOUT 900)
+endforeach()
+add_test(NAME cbmc_ecrd_mutation_hysteresis
+    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHT_ECRD_CBMC_PROVE_HYSTERESIS
+            -DHT_ECRD_CBMC_MUTATE_HYSTERESIS
+            --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_ecrd.c --function main)
+set_tests_properties(
+    cbmc_ecrd_mutation_checked_add
+    cbmc_ecrd_mutation_checked_mul
+    cbmc_ecrd_mutation_evidence
+    cbmc_ecrd_mutation_hysteresis
+    PROPERTIES LABELS "ecrd;verification;verification-fast;mutation" TIMEOUT 900)
+
+# Exact two-level objective over one visible MAIN and one visible VICTIM
+# residents.  This is intentionally a policy-arithmetic model, not a model of
+# ht_bare or the full cache implementation.
+add_test(NAME cbmc_ecrd_tiny_admission
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHT_ECRD_CBMC_PROVE_ADMISSION
+            --unwind 10 --unwinding-assertions
+            --bounds-check --pointer-check --div-by-zero-check
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_ecrd.c --function main)
+add_test(NAME cbmc_ecrd_mutation_admission_objective
+    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHT_ECRD_CBMC_PROVE_ADMISSION
+            -DHT_ECRD_CBMC_MUTATE_ADMISSION_OBJECTIVE
+            --unwind 10 --unwinding-assertions
+            --bounds-check --pointer-check --div-by-zero-check
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_ecrd.c --function main)
+set_tests_properties(
+    cbmc_ecrd_tiny_admission
+    cbmc_ecrd_mutation_admission_objective
+    PROPERTIES LABELS "ecrd;verification;verification-large" TIMEOUT 900)
 
 # ── HTc CBMC models ──
 add_test(NAME cbmc_htc_core
@@ -366,6 +733,7 @@ endif()  # NOT CBMC_TESTS_DISABLED
 # HT pipeline: fast → large
 register_test_pipeline(ht
     UNIT_FAST    ht_combined
+    UNIT_FAST    ht_ecrd
     UNIT_LARGE   ht_stress
 )
 
@@ -396,3 +764,51 @@ register_test_pipeline(filters
     FUZZ_LARGE      fuzz_large_vacuum
 )
 
+if(ENABLE_COVERAGE)
+    find_program(GCOVR_EXECUTABLE gcovr REQUIRED)
+    set(_ecrd_benchmark_targets "")
+    set(_ecrd_benchmark_objects "")
+    if(TARGET test_ecrd_benchmark_workloads)
+        set(_ecrd_benchmark_targets test_ecrd_benchmark_workloads bench_ecrd)
+        set(_ecrd_benchmark_objects
+            ${CMAKE_BINARY_DIR}/benchmarks/CMakeFiles/test_ecrd_benchmark_workloads.dir)
+    endif()
+    add_custom_target(ecrd_coverage
+        COMMAND ${CMAKE_CTEST_COMMAND}
+                --test-dir ${CMAKE_BINARY_DIR}
+                --output-on-failure --parallel 4 -L ecrd -E "^cbmc_"
+        COMMAND ${GCOVR_EXECUTABLE}
+                --root ${CMAKE_SOURCE_DIR}
+                --filter "src/ht_ecrd\\.c"
+                --fail-under-line 92
+                --fail-under-branch 75
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/test_ht_ecrd.dir
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/test_ecrd_regressions.dir
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/test_ecrd_metamorphic.dir
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/test_ecrd_fuzz.dir
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/test_ecrd_planner_oracle.dir
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/test_ht_ecrd_no_telemetry.dir
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/test_ecrd_policy_digest_release.dir
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/test_ecrd_policy_digest_telemetry.dir
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/test_ecrd_fault_injection.dir/__/src
+                ${_ecrd_benchmark_objects}
+        DEPENDS
+            test_ht_ecrd
+            test_ecrd_regressions
+            test_ecrd_telemetry_fixture
+            test_ecrd_request_abi_0_0
+            test_ecrd_request_abi_0_1
+            test_ecrd_request_abi_1_0
+            test_ecrd_request_abi_1_1
+            test_ecrd_fault_injection
+            test_ecrd_metamorphic
+            test_ecrd_fuzz
+            test_ecrd_planner_oracle
+            test_ht_ecrd_no_telemetry
+            test_ecrd_policy_digest_release
+            test_ecrd_policy_digest_telemetry
+            ${_ecrd_benchmark_targets}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        USES_TERMINAL
+        COMMENT "Run E-CRD tests and enforce 92% line / 75% branch coverage")
+endif()

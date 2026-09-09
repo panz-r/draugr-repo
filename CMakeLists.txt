@@ -18,10 +18,15 @@ option(
     OFF)
 option(DRAUGR_USE_MALLOC "Use standard malloc/calloc/realloc/free instead of arena allocator" OFF)
 option(HTC_STATS "Enable performance counters" OFF)
+option(
+    HT_ECRD_TELEMETRY
+    "Enable optional E-CRD telemetry and formatting APIs"
+    OFF)
 
 # Warnings as errors — target-scoped so they don't leak to subdirectories
 add_library(draugr STATIC
-    src/ht.c src/ht_cache.c src/util.c src/htc.c src/htc_kv.c
+    src/ht.c src/ht_cache.c src/ht_ecrd.c src/util.c
+    src/htc.c src/htc_kv.c
     src/cuckoo_filter.c src/bloom_filter.c src/vacuum_filter.c
     src/rsqf_filter.c src/cqf_filter.c src/infinifilter.c
     src/memento_filter.c
@@ -76,6 +81,9 @@ target_sources(draugr PRIVATE src/arena.c)
 if(HTC_STATS)
     target_compile_definitions(draugr PUBLIC HTC_STATS)
 endif()
+if(HT_ECRD_TELEMETRY)
+    target_compile_definitions(draugr PUBLIC HT_ECRD_TELEMETRY)
+endif()
 
 target_include_directories(draugr
     PUBLIC
@@ -86,14 +94,16 @@ target_include_directories(draugr
 # ─── Benchmark targets ─────────────────────────────────────────────
 option(BUILD_BENCHMARKS "Build benchmarks" ON)
 
+# Declare the test option before benchmarks register CTest entries.
+option(BUILD_TESTS "Build tests" ON)
+if(BUILD_TESTS)
+    enable_testing()
+endif()
+
 if(BUILD_BENCHMARKS)
     add_subdirectory(benchmarks)
 endif()
 
-# ─── Test targets ────────────────────────────────────────────────────
-option(BUILD_TESTS "Build tests" ON)
-
 if(BUILD_TESTS)
-    enable_testing()
     add_subdirectory(tests)
 endif()
