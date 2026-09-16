@@ -339,10 +339,8 @@ static void htc_generation_chain_free(void *allocator, htc_table_gen_t *gen)
     while (gen) {
         htc_table_gen_t *old = atomic_load_explicit(
             &gen->old, memory_order_relaxed);
-        DRAUGR_FREE(allocator, gen->meta,
-                    (size_t)gen->num_buckets * sizeof(htc_bucket_meta_t));
-        DRAUGR_FREE(allocator, gen->buckets,
-                    (size_t)gen->num_buckets * sizeof(htc_bucket_t));
+        DRAUGR_ALIGNED_FREE(allocator, gen->meta);
+        DRAUGR_ALIGNED_FREE(allocator, gen->buckets);
         if (gen->migrated_bitmap) {
             size_t words = (gen->chunk_count + 63) / 64;
             (void)words;
@@ -609,11 +607,15 @@ bool htc_resize_start(htc_table_t *t, uint32_t new_num_buckets)
         return false;
     }
 
-    gen->buckets = (htc_bucket_t *)DRAUGR_CALLOC(t->allocator, (size_t)nb, sizeof(htc_bucket_t));
-    gen->meta    = (htc_bucket_meta_t *)DRAUGR_CALLOC(t->allocator, (size_t)nb, sizeof(htc_bucket_meta_t));
+    gen->buckets = (htc_bucket_t *)DRAUGR_ALIGNED_CALLOC(
+        t->allocator, (size_t)nb, sizeof(*gen->buckets),
+        _Alignof(htc_bucket_t));
+    gen->meta = (htc_bucket_meta_t *)DRAUGR_ALIGNED_CALLOC(
+        t->allocator, (size_t)nb, sizeof(*gen->meta),
+        _Alignof(htc_bucket_meta_t));
     if (!gen->buckets || !gen->meta) {
-        DRAUGR_FREE(t->allocator, gen->buckets, (size_t)nb * sizeof(htc_bucket_t));
-        DRAUGR_FREE(t->allocator, gen->meta, (size_t)nb * sizeof(htc_bucket_meta_t));
+        DRAUGR_ALIGNED_FREE(t->allocator, gen->buckets);
+        DRAUGR_ALIGNED_FREE(t->allocator, gen->meta);
         DRAUGR_FREE(t->allocator, gen, sizeof(htc_table_gen_t));
         htc_spin_unlock(&t->grow_lock);
         return false;
@@ -632,10 +634,8 @@ bool htc_resize_start(htc_table_t *t, uint32_t new_num_buckets)
 
     if (!htc_generation_stashes_init(gen, t->allocator,
                                       gen->shard_count)) {
-        DRAUGR_FREE(t->allocator, gen->meta,
-                    (size_t)nb * sizeof(*gen->meta));
-        DRAUGR_FREE(t->allocator, gen->buckets,
-                    (size_t)nb * sizeof(*gen->buckets));
+        DRAUGR_ALIGNED_FREE(t->allocator, gen->meta);
+        DRAUGR_ALIGNED_FREE(t->allocator, gen->buckets);
         DRAUGR_FREE(t->allocator, gen, sizeof(*gen));
         htc_spin_unlock(&t->grow_lock);
         return false;
@@ -647,8 +647,8 @@ bool htc_resize_start(htc_table_t *t, uint32_t new_num_buckets)
         t->allocator, bm_words, sizeof(*gen->migrated_bitmap));
     if (!gen->migrated_bitmap) {
         htc_generation_stashes_destroy(gen, t->allocator);
-        DRAUGR_FREE(t->allocator, gen->meta, (size_t)nb * sizeof(htc_bucket_meta_t));
-        DRAUGR_FREE(t->allocator, gen->buckets, (size_t)nb * sizeof(htc_bucket_t));
+        DRAUGR_ALIGNED_FREE(t->allocator, gen->meta);
+        DRAUGR_ALIGNED_FREE(t->allocator, gen->buckets);
         DRAUGR_FREE(t->allocator, gen, sizeof(htc_table_gen_t));
         htc_spin_unlock(&t->grow_lock);
         return false;
@@ -675,10 +675,8 @@ bool htc_resize_start(htc_table_t *t, uint32_t new_num_buckets)
         htc_generation_stashes_destroy(gen, t->allocator);
         DRAUGR_FREE(t->allocator, gen->migrated_bitmap,
                     bm_words * sizeof(*gen->migrated_bitmap));
-        DRAUGR_FREE(t->allocator, gen->meta,
-                    (size_t)nb * sizeof(*gen->meta));
-        DRAUGR_FREE(t->allocator, gen->buckets,
-                    (size_t)nb * sizeof(*gen->buckets));
+        DRAUGR_ALIGNED_FREE(t->allocator, gen->meta);
+        DRAUGR_ALIGNED_FREE(t->allocator, gen->buckets);
         DRAUGR_FREE(t->allocator, gen, sizeof(*gen));
         htc_spin_unlock(&t->grow_lock);
         return false;
@@ -1505,11 +1503,13 @@ htc_error_t htc_grow(htc_table_t *t, bool reseed)
         return HTC_ERR_OOM;
     }
 
-    htc_bucket_t      *new_buckets = (htc_bucket_t *)DRAUGR_CALLOC(t->allocator, 1, bsz);
-    htc_bucket_meta_t *new_meta    = (htc_bucket_meta_t *)DRAUGR_CALLOC(t->allocator, 1, msz);
+    htc_bucket_t *new_buckets = (htc_bucket_t *)DRAUGR_ALIGNED_CALLOC(
+        t->allocator, 1, bsz, _Alignof(htc_bucket_t));
+    htc_bucket_meta_t *new_meta = (htc_bucket_meta_t *)DRAUGR_ALIGNED_CALLOC(
+        t->allocator, 1, msz, _Alignof(htc_bucket_meta_t));
     if (!new_buckets || !new_meta) {
-        DRAUGR_FREE(t->allocator, new_buckets, bsz);
-        DRAUGR_FREE(t->allocator, new_meta, msz);
+        DRAUGR_ALIGNED_FREE(t->allocator, new_buckets);
+        DRAUGR_ALIGNED_FREE(t->allocator, new_meta);
         for (uint32_t si = t->shard_count; si > 0; si--)
             htc_spin_unlock(&t->shards[si - 1].lock);
         atomic_store_explicit(&old_gen->state, HTC_GEN_ACTIVE, HTC_MO_RELEASE);
@@ -1519,8 +1519,8 @@ htc_error_t htc_grow(htc_table_t *t, bool reseed)
     htc_table_gen_t *new_gen = (htc_table_gen_t *)DRAUGR_CALLOC(
         t->allocator, 1, sizeof(htc_table_gen_t));
     if (!new_gen) {
-        DRAUGR_FREE(t->allocator, new_buckets, bsz);
-        DRAUGR_FREE(t->allocator, new_meta, msz);
+        DRAUGR_ALIGNED_FREE(t->allocator, new_buckets);
+        DRAUGR_ALIGNED_FREE(t->allocator, new_meta);
         for (uint32_t si = t->shard_count; si > 0; si--)
             htc_spin_unlock(&t->shards[si - 1].lock);
         atomic_store_explicit(&old_gen->state, HTC_GEN_ACTIVE, HTC_MO_RELEASE);
@@ -1542,8 +1542,8 @@ htc_error_t htc_grow(htc_table_t *t, bool reseed)
 
     if (!htc_generation_stashes_init(new_gen, t->allocator,
                                       new_gen->shard_count)) {
-        DRAUGR_FREE(t->allocator, new_buckets, bsz);
-        DRAUGR_FREE(t->allocator, new_meta, msz);
+        DRAUGR_ALIGNED_FREE(t->allocator, new_buckets);
+        DRAUGR_ALIGNED_FREE(t->allocator, new_meta);
         DRAUGR_FREE(t->allocator, new_gen, sizeof(*new_gen));
         for (uint32_t si = t->shard_count; si > 0; si--)
             htc_spin_unlock(&t->shards[si - 1].lock);
@@ -1598,8 +1598,8 @@ htc_error_t htc_grow(htc_table_t *t, bool reseed)
     if (!ok) {
         htc_stash_destroy(&new_gen->overflow);
         htc_generation_stashes_destroy(new_gen, t->allocator);
-        DRAUGR_FREE(t->allocator, new_buckets, bsz);
-        DRAUGR_FREE(t->allocator, new_meta, msz);
+        DRAUGR_ALIGNED_FREE(t->allocator, new_buckets);
+        DRAUGR_ALIGNED_FREE(t->allocator, new_meta);
         DRAUGR_FREE(t->allocator, new_gen, sizeof(*new_gen));
         for (uint32_t si = t->shard_count; si > 0; si--)
             htc_spin_unlock(&t->shards[si - 1].lock);
@@ -1704,22 +1704,46 @@ htc_table_t *htc_create_with_arena(const htc_config_t *cfg,
     if (!t) return NULL;
     t->allocator = alloc;
 
-    t->buckets = (htc_bucket_t *)DRAUGR_CALLOC(alloc, (size_t)nb, sizeof(htc_bucket_t));
+    t->buckets = (htc_bucket_t *)DRAUGR_ALIGNED_CALLOC(
+        alloc, (size_t)nb, sizeof(*t->buckets), _Alignof(htc_bucket_t));
     if (!t->buckets) { DRAUGR_FREE(alloc, t, sizeof(htc_table_t)); return NULL; }
 
-    t->meta = (htc_bucket_meta_t *)DRAUGR_CALLOC(alloc, (size_t)nb,
-                                                   sizeof(htc_bucket_meta_t));
-    if (!t->meta) { DRAUGR_FREE(alloc, t->buckets, (size_t)nb * sizeof(htc_bucket_t)); DRAUGR_FREE(alloc, t, sizeof(htc_table_t)); return NULL; }
+    t->meta = (htc_bucket_meta_t *)DRAUGR_ALIGNED_CALLOC(
+        alloc, (size_t)nb, sizeof(*t->meta), _Alignof(htc_bucket_meta_t));
+    if (!t->meta) {
+        DRAUGR_ALIGNED_FREE(alloc, t->buckets);
+        DRAUGR_FREE(alloc, t, sizeof(htc_table_t));
+        return NULL;
+    }
 
     t->arena = (htc_arena_t *)DRAUGR_CALLOC(alloc, 1, sizeof(htc_arena_t));
-    if (!t->arena) { DRAUGR_FREE(alloc, t->meta, (size_t)nb * sizeof(htc_bucket_meta_t)); DRAUGR_FREE(alloc, t->buckets, (size_t)nb * sizeof(htc_bucket_t)); DRAUGR_FREE(alloc, t, sizeof(htc_table_t)); return NULL; }
+    if (!t->arena) {
+        DRAUGR_ALIGNED_FREE(alloc, t->meta);
+        DRAUGR_ALIGNED_FREE(alloc, t->buckets);
+        DRAUGR_FREE(alloc, t, sizeof(htc_table_t));
+        return NULL;
+    }
     t->arena->allocator = alloc;
 
     /* Phase 2: shards and epoch control */
-    t->shards = (htc_shard_t *)DRAUGR_CALLOC(alloc, (size_t)sc, sizeof(htc_shard_t));
-    if (!t->shards) { DRAUGR_FREE(alloc, t->arena, sizeof(htc_arena_t)); DRAUGR_FREE(alloc, t->meta, (size_t)nb * sizeof(htc_bucket_meta_t)); DRAUGR_FREE(alloc, t->buckets, (size_t)nb * sizeof(htc_bucket_t)); DRAUGR_FREE(alloc, t, sizeof(htc_table_t)); return NULL; }
+    t->shards = (htc_shard_t *)DRAUGR_ALIGNED_CALLOC(
+        alloc, (size_t)sc, sizeof(*t->shards), _Alignof(htc_shard_t));
+    if (!t->shards) {
+        DRAUGR_FREE(alloc, t->arena, sizeof(htc_arena_t));
+        DRAUGR_ALIGNED_FREE(alloc, t->meta);
+        DRAUGR_ALIGNED_FREE(alloc, t->buckets);
+        DRAUGR_FREE(alloc, t, sizeof(htc_table_t));
+        return NULL;
+    }
     t->epoch = (htc_epoch_ctl_t *)DRAUGR_CALLOC(alloc, 1, sizeof(htc_epoch_ctl_t));
-    if (!t->epoch) { DRAUGR_FREE(alloc, t->shards, (size_t)sc * sizeof(htc_shard_t)); DRAUGR_FREE(alloc, t->arena, sizeof(htc_arena_t)); DRAUGR_FREE(alloc, t->meta, (size_t)nb * sizeof(htc_bucket_meta_t)); DRAUGR_FREE(alloc, t->buckets, (size_t)nb * sizeof(htc_bucket_t)); DRAUGR_FREE(alloc, t, sizeof(htc_table_t)); return NULL; }
+    if (!t->epoch) {
+        DRAUGR_ALIGNED_FREE(alloc, t->shards);
+        DRAUGR_FREE(alloc, t->arena, sizeof(htc_arena_t));
+        DRAUGR_ALIGNED_FREE(alloc, t->meta);
+        DRAUGR_ALIGNED_FREE(alloc, t->buckets);
+        DRAUGR_FREE(alloc, t, sizeof(htc_table_t));
+        return NULL;
+    }
     t->epoch->allocator = alloc;
     atomic_store_explicit(&t->epoch->global_epoch, 1, memory_order_relaxed);
 
@@ -1742,7 +1766,15 @@ htc_table_t *htc_create_with_arena(const htc_config_t *cfg,
     /* Create initial table generation */
     {
         htc_table_gen_t *gen = (htc_table_gen_t *)DRAUGR_CALLOC(alloc, 1, sizeof(htc_table_gen_t));
-        if (!gen) { DRAUGR_FREE(alloc, t->epoch, sizeof(htc_epoch_ctl_t)); DRAUGR_FREE(alloc, t->shards, (size_t)sc * sizeof(htc_shard_t)); DRAUGR_FREE(alloc, t->arena, sizeof(htc_arena_t)); DRAUGR_FREE(alloc, t->meta, (size_t)nb * sizeof(htc_bucket_meta_t)); DRAUGR_FREE(alloc, t->buckets, (size_t)nb * sizeof(htc_bucket_t)); DRAUGR_FREE(alloc, t, sizeof(htc_table_t)); return NULL; }
+        if (!gen) {
+            DRAUGR_FREE(alloc, t->epoch, sizeof(htc_epoch_ctl_t));
+            DRAUGR_ALIGNED_FREE(alloc, t->shards);
+            DRAUGR_FREE(alloc, t->arena, sizeof(htc_arena_t));
+            DRAUGR_ALIGNED_FREE(alloc, t->meta);
+            DRAUGR_ALIGNED_FREE(alloc, t->buckets);
+            DRAUGR_FREE(alloc, t, sizeof(htc_table_t));
+            return NULL;
+        }
         atomic_store_explicit(&gen->state, HTC_GEN_ACTIVE, memory_order_relaxed);
         gen->buckets      = t->buckets;
         gen->meta         = t->meta;
@@ -1757,13 +1789,10 @@ htc_table_t *htc_create_with_arena(const htc_config_t *cfg,
         if (!htc_generation_stashes_init(gen, alloc, sc)) {
             DRAUGR_FREE(alloc, gen, sizeof(*gen));
             DRAUGR_FREE(alloc, t->epoch, sizeof(*t->epoch));
-            DRAUGR_FREE(alloc, t->shards,
-                        (size_t)sc * sizeof(*t->shards));
+            DRAUGR_ALIGNED_FREE(alloc, t->shards);
             DRAUGR_FREE(alloc, t->arena, sizeof(*t->arena));
-            DRAUGR_FREE(alloc, t->meta,
-                        (size_t)nb * sizeof(*t->meta));
-            DRAUGR_FREE(alloc, t->buckets,
-                        (size_t)nb * sizeof(*t->buckets));
+            DRAUGR_ALIGNED_FREE(alloc, t->meta);
+            DRAUGR_ALIGNED_FREE(alloc, t->buckets);
             DRAUGR_FREE(alloc, t, sizeof(*t));
             return NULL;
         }
@@ -1815,16 +1844,13 @@ void htc_destroy(htc_table_t *t)
     if (g) {
         htc_arena_t *shared_arena = g->arena;
         htc_shard_t *shared_shards = g->shards;
-        uint32_t shared_shard_count = g->shard_count;
-        (void)shared_shard_count;
         htc_generation_chain_free(alloc, g);
         if (shared_arena) {
             htc_arena_destroy(shared_arena);
             DRAUGR_FREE(alloc, shared_arena, sizeof(*shared_arena));
         }
         if (shared_shards) {
-            DRAUGR_FREE(alloc, shared_shards,
-                        (size_t)shared_shard_count * sizeof(*shared_shards));
+            DRAUGR_ALIGNED_FREE(alloc, shared_shards);
         }
     }
 

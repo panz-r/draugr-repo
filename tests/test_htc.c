@@ -420,6 +420,48 @@ static void test_zero_config(void) {
     PASS();
 }
 
+static void assert_aligned_table_storage(const htc_table_t *table) {
+    assert(((uintptr_t)table->buckets % _Alignof(htc_bucket_t)) == 0);
+    assert(((uintptr_t)table->meta % _Alignof(htc_bucket_meta_t)) == 0);
+    assert(((uintptr_t)table->shards % _Alignof(htc_shard_t)) == 0);
+
+    const htc_table_gen_t *generation = atomic_load_explicit(
+        &table->current_gen, memory_order_acquire);
+    assert(generation != NULL);
+    assert(((uintptr_t)generation->buckets % _Alignof(htc_bucket_t)) == 0);
+    assert(((uintptr_t)generation->meta %
+            _Alignof(htc_bucket_meta_t)) == 0);
+    assert(((uintptr_t)generation->shards % _Alignof(htc_shard_t)) == 0);
+}
+
+static void test_overaligned_table_storage(void) {
+    TEST("over-aligned table storage");
+
+    htc_config_t cfg = {4, 0.75, .shard_count = 0};
+    htc_table_t *table = htc_create(&cfg);
+    assert(table != NULL);
+    assert_aligned_table_storage(table);
+    assert(htc_grow(table, false) == HTC_OK);
+    assert_aligned_table_storage(table);
+    htc_destroy(table);
+
+#ifndef DRAUGR_USE_MALLOC
+    struct arena *allocator = arena_create(0);
+    assert(allocator != NULL);
+    table = htc_create_with_arena(&cfg, allocator);
+    assert(table != NULL);
+    assert_aligned_table_storage(table);
+    uint32_t buckets = atomic_load_explicit(&table->num_buckets,
+                                            memory_order_relaxed);
+    assert(htc_resize_start(table, buckets * 2));
+    assert_aligned_table_storage(table);
+    htc_destroy(table);
+    arena_destroy(allocator);
+#endif
+
+    PASS();
+}
+
 #ifndef DRAUGR_USE_MALLOC
 static void test_arena_alloc_free(void) {
     TEST("arena alloc/free");
@@ -2709,6 +2751,7 @@ int run_htc_phase1_tests(void) {
     test_null_safety();
     test_custom_config();
     test_zero_config();
+    test_overaligned_table_storage();
 
 #ifndef DRAUGR_USE_MALLOC
     test_arena_alloc_free();
