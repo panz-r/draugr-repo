@@ -269,7 +269,7 @@ void htc_kv_iter_init(htc_kv_iter_t *it, const htc_kv_t *kv) {
     it->val = NULL;
     it->vlen = 0;
     if (kv) {
-        htc_table_gen_t *g = __atomic_load_n(&kv->t->current_gen, __ATOMIC_ACQUIRE);
+        htc_table_gen_t *g = atomic_load_explicit(&kv->t->current_gen, memory_order_acquire);
         it->count = g && g->arena ? g->arena->count : 0;
     } else {
         it->count = 0;
@@ -278,15 +278,15 @@ void htc_kv_iter_init(htc_kv_iter_t *it, const htc_kv_t *kv) {
 
 bool htc_kv_iter_next(htc_kv_iter_t *it) {
     if (!it || !it->kv) return false;
-    htc_table_gen_t *g = __atomic_load_n(&it->kv->t->current_gen, __ATOMIC_ACQUIRE);
+    htc_table_gen_t *g = atomic_load_explicit(&it->kv->t->current_gen, memory_order_acquire);
     if (!g || !g->arena) return false;
 
     while (it->idx < it->count) {
         uint32_t i = it->idx++;
         htc_record_t *r = htc_arena_ptr(g->arena, i);
         if (!r || r->identity_hash == 0) continue;  /* freed/deleted slot */
-        if (__atomic_load_n(&r->flags, __ATOMIC_ACQUIRE) != 0) continue;  /* removed */
-        uint64_t ptr = __atomic_load_n(&r->user_value, __ATOMIC_RELAXED);
+        if (atomic_load_explicit(&r->flags, memory_order_acquire) != 0) continue;  /* removed */
+        uint64_t ptr = atomic_load_explicit(&r->user_value, memory_order_relaxed);
         if (!ptr) continue;
 
         htc_kv_entry_t *e = (htc_kv_entry_t *)(uintptr_t)ptr;
@@ -314,17 +314,17 @@ size_t htc_kv_memory_bytes(const htc_kv_t *kv) {
      * free the htc_kv_entry_t struct, making e->klen/e->vlen a UAF. */
     htc_epoch_pin(kv->t->epoch);
 
-    htc_table_gen_t *g = __atomic_load_n(&kv->t->current_gen, __ATOMIC_ACQUIRE);
+    htc_table_gen_t *g = atomic_load_explicit(&kv->t->current_gen, memory_order_acquire);
     if (g && g->arena) {
         /* Count blocks */
-        htc_arena_block_t *b = __atomic_load_n(&g->arena->head, __ATOMIC_RELAXED);
+        htc_arena_block_t *b = atomic_load_explicit(&g->arena->head, memory_order_relaxed);
         while (b) { total += sizeof(htc_arena_block_t); b = b->next; }
         total += (size_t)g->arena->free_cap * sizeof(uint32_t);
         for (uint32_t i = 0; i < g->arena->count; i++) {
             htc_record_t *r = htc_arena_ptr(g->arena, i);
             if (!r) continue;
-            if (__atomic_load_n(&r->flags, __ATOMIC_ACQUIRE) != 0) continue;
-            uint64_t ptr = __atomic_load_n(&r->user_value, __ATOMIC_RELAXED);
+            if (atomic_load_explicit(&r->flags, memory_order_acquire) != 0) continue;
+            uint64_t ptr = atomic_load_explicit(&r->user_value, memory_order_relaxed);
             if (ptr) {
                 htc_kv_entry_t *e = (htc_kv_entry_t *)(uintptr_t)ptr;
                 total += sizeof(htc_kv_entry_t) + e->klen + e->vlen;

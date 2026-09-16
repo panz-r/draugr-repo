@@ -19,6 +19,8 @@
 #include <string.h>
 #ifdef __CBMC__
 extern unsigned nondet_uint(void);
+#else
+#include <stdatomic.h>
 #endif
 
 /* ─── Tiny config ─────────────────────────────────────────────── */
@@ -241,7 +243,11 @@ static int thread_step(int tid) {
 }
 
 /* ─── Simple spinlock using CBMC-compatible atomics ───────────── */
+#ifdef __CBMC__
 static int global_lock = 0;
+#else
+static _Atomic int global_lock = 0;
+#endif
 
 static void lock_acquire(void) {
 #ifdef __CBMC__
@@ -249,7 +255,7 @@ static void lock_acquire(void) {
     assert(global_lock == 0);
     global_lock = 1;
 #else
-    while (__atomic_exchange_n(&global_lock, 1, __ATOMIC_ACQUIRE))
+    while (atomic_exchange_explicit(&global_lock, 1, memory_order_acquire))
         ;
 #endif
 }
@@ -258,7 +264,7 @@ static void lock_release(void) {
 #ifdef __CBMC__
     global_lock = 0;
 #else
-    __atomic_store_n(&global_lock, 0, __ATOMIC_RELEASE);
+    atomic_store_explicit(&global_lock, 0, memory_order_release);
 #endif
 }
 

@@ -481,10 +481,10 @@ static void test_seq_guard(void) {
     TEST("seq guard begin/end");
     htc_bucket_meta_t m = {0};
     htc_seq_guard_t g = htc_bucket_seq_begin(&m);
-    assert(__atomic_load_n(&m.seq, __ATOMIC_RELAXED) & HTC_SEQ_BUSY);
+    assert(atomic_load_explicit(&m.seq, memory_order_relaxed) & HTC_SEQ_BUSY);
     htc_bucket_seq_end(&m, g);
-    assert(!(__atomic_load_n(&m.seq, __ATOMIC_RELAXED) & HTC_SEQ_BUSY));
-    assert(__atomic_load_n(&m.seq, __ATOMIC_RELAXED) == 2);
+    assert(!(atomic_load_explicit(&m.seq, memory_order_relaxed) & HTC_SEQ_BUSY));
+    assert(atomic_load_explicit(&m.seq, memory_order_relaxed) == 2);
     PASS();
 }
 
@@ -492,21 +492,21 @@ static void test_spinlock(void) {
     TEST("spinlock lock/unlock");
     htc_spinlock_t lk = {0};
     htc_spin_lock(&lk);
-    assert(__atomic_load_n(&lk.flag, __ATOMIC_RELAXED) == 1);
+    assert(atomic_load_explicit(&lk.flag, memory_order_relaxed) == 1);
     htc_spin_unlock(&lk);
-    assert(__atomic_load_n(&lk.flag, __ATOMIC_RELAXED) == 0);
+    assert(atomic_load_explicit(&lk.flag, memory_order_relaxed) == 0);
     PASS();
 }
 
 static void test_epoch_pin_unpin(void) {
     TEST("epoch pin/unpin");
     htc_epoch_ctl_t ep = {0};
-    __atomic_store_n(&ep.global_epoch, 1, __ATOMIC_RELAXED);
+    atomic_store_explicit(&ep.global_epoch, 1, memory_order_relaxed);
     uint64_t e = htc_epoch_pin(&ep);
     assert(e == 1);
-    assert(__atomic_load_n(&ep.thread_epoch[0], __ATOMIC_RELAXED) == 1);
+    assert(atomic_load_explicit(&ep.thread_epoch[0], memory_order_relaxed) == 1);
     htc_epoch_unpin(&ep);
-    assert(__atomic_load_n(&ep.thread_epoch[0], __ATOMIC_RELAXED) == 0);
+    assert(atomic_load_explicit(&ep.thread_epoch[0], memory_order_relaxed) == 0);
     PASS();
 }
 
@@ -582,8 +582,8 @@ static void test_seq_busy_retry(void) {
 
     /* Manually mark bucket's seq as busy — find should retry until stable */
     uint32_t b1 = 0x42 & t->bucket_mask;
-    __atomic_fetch_or(&t->meta[b1].seq, HTC_SEQ_BUSY, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->meta[b1].seq, 2, __ATOMIC_RELEASE);
+    atomic_fetch_or_explicit(&t->meta[b1].seq, HTC_SEQ_BUSY, memory_order_release);
+    atomic_store_explicit(&t->meta[b1].seq, 2, memory_order_release);
 
     uint64_t out;
     assert(htc_find(t, 0x42, &out) == HTC_OK);
@@ -632,10 +632,12 @@ static void test_migration_crossgen_delete(void) {
     assert(htc_find(t, 42, NULL) == HTC_OK);
 
     /* Start lazy resize */
-    assert(htc_resize_start(t, t->num_buckets * 2));
+    uint32_t num_buckets = atomic_load_explicit(
+        &t->num_buckets, memory_order_relaxed);
+    assert(htc_resize_start(t, num_buckets * 2));
 
     /* Migrate the chunk containing entry 42 */
-    uint32_t chunk = htc_chunk_of((uint32_t)(42 & (t->num_buckets * 2 - 1)));
+    uint32_t chunk = htc_chunk_of((uint32_t)(42 & (num_buckets * 2 - 1)));
     htc_migrate_chunk(t, chunk);
 
     /* Delete entry from current gen — old copy was cleared by migration */
@@ -842,11 +844,11 @@ static void test_seq_wrap(void) {
 
     /* Insert entry, then manually advance seq to near-wrap */
     assert(htc_insert(t, 42, 100) == HTC_OK);
-    htc_table_gen_t *g = __atomic_load_n(&t->current_gen, __ATOMIC_ACQUIRE);
+    htc_table_gen_t *g = atomic_load_explicit(&t->current_gen, memory_order_acquire);
     uint32_t b1 = (uint32_t)(42 & g->bucket_mask);
 
     /* Set seq to near-wrapping value */
-    __atomic_store_n(&g->meta[b1].seq, UINT32_MAX - 3, __ATOMIC_RELEASE);
+    atomic_store_explicit(&g->meta[b1].seq, UINT32_MAX - 3, memory_order_release);
 
     /* Perform operations that advance seq */
     assert(htc_remove(t, 42) == HTC_OK);
@@ -1761,12 +1763,12 @@ static void test_bfs_before_stash(void) {
     /* Count stash occupancy as a proportion of total — should be nonzero
      * (proving BFS was attempted for some inserts that couldn't find
      * a path within budget, falling back to stash) */
-    htc_table_gen_t *g = __atomic_load_n(&t->current_gen, __ATOMIC_ACQUIRE);
+    htc_table_gen_t *g = atomic_load_explicit(&t->current_gen, memory_order_acquire);
     if (g && g->shards) {
         for (uint32_t si = 0; si < g->shard_count; si++) {
             const htc_stash_t *ss = &g->shards[si].stash;
             for (uint32_t ei = 0; ei < HTC_STASH_MAX; ei++) {
-                uint64_t w = __atomic_load_n(&ss->slots[ei], __ATOMIC_ACQUIRE);
+                uint64_t w = atomic_load_explicit(&ss->slots[ei], memory_order_acquire);
                 if (htc_slot_live(w)) stash_count++;
             }
         }
@@ -2072,7 +2074,7 @@ static void test_invariant_basis(void) {
 
     /* I7: generation seed is immutable while generation is visible. */
     {
-        htc_table_gen_t *g = __atomic_load_n(&t->current_gen, __ATOMIC_ACQUIRE);
+        htc_table_gen_t *g = atomic_load_explicit(&t->current_gen, memory_order_acquire);
         uint64_t s = g->seed;
         assert(g->seed == s);  /* seed does not change spontaneously */
     }

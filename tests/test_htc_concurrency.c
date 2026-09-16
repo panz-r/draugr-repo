@@ -455,7 +455,9 @@ static void test_migration_lazy_stress(void) {
         assert(htc_insert(t, hash_seq(i), (uint64_t)i) == HTC_OK);
 
     /* Start lazy resize (table is small enough that entries cluster) */
-    assert(htc_resize_start(t, t->num_buckets * 2));
+    uint32_t num_buckets = atomic_load_explicit(
+        &t->num_buckets, memory_order_relaxed);
+    assert(htc_resize_start(t, num_buckets * 2));
 
     /* Concurrently operate and migrate while workers are active */
     int T = 3;
@@ -470,7 +472,7 @@ static void test_migration_lazy_stress(void) {
     }
 
     /* Migrate a few chunks while workers run, then finish all chunks */
-    htc_table_gen_t *g = __atomic_load_n(&t->current_gen, __ATOMIC_ACQUIRE);
+    htc_table_gen_t *g = atomic_load_explicit(&t->current_gen, memory_order_acquire);
     uint32_t half = (g->chunk_count + 1) / 2;
     for (uint32_t ci = 0; ci < half; ci++)
         htc_migrate_chunk(t, ci);
@@ -479,7 +481,7 @@ static void test_migration_lazy_stress(void) {
         pthread_join(threads[ti], NULL);
 
     /* Reload gen (workers may have triggered grows) and complete migration */
-    g = __atomic_load_n(&t->current_gen, __ATOMIC_ACQUIRE);
+    g = atomic_load_explicit(&t->current_gen, memory_order_acquire);
     for (uint32_t ci = 0; ci < g->chunk_count; ci++)
         htc_migrate_chunk(t, ci);
 

@@ -33,7 +33,7 @@ static inline htc_filter_t *htc_filter_create(htc_amq_filter_t inner) {
     htc_filter_t *hf = (htc_filter_t *)malloc(sizeof(htc_filter_t));
     if (!hf) return NULL;
     hf->inner = inner;
-    hf->lock = 0;
+    atomic_init(&hf->lock, 0);
     return hf;
 }
 
@@ -43,25 +43,25 @@ static inline void htc_filter_destroy(htc_filter_t *hf) {
 
 static inline bool htc_filter_insert(void *hf, uint64_t hash) {
     htc_filter_t *f = (htc_filter_t *)hf;
-    while (__atomic_exchange_n(&f->lock, 1, __ATOMIC_ACQUIRE));
+    while (atomic_exchange_explicit(&f->lock, 1, memory_order_acquire));
     bool r = f->inner.insert(f->inner.filter, hash);
-    __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
+    atomic_store_explicit(&f->lock, 0, memory_order_release);
     return r;
 }
 
 static inline bool htc_filter_lookup(void *hf, uint64_t hash) {
     htc_filter_t *f = (htc_filter_t *)hf;
-    while (__atomic_exchange_n(&f->lock, 1, __ATOMIC_ACQUIRE));
+    while (atomic_exchange_explicit(&f->lock, 1, memory_order_acquire));
     bool r = f->inner.lookup(f->inner.filter, hash);
-    __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
+    atomic_store_explicit(&f->lock, 0, memory_order_release);
     return r;
 }
 
 static inline bool htc_filter_delete(void *hf, uint64_t hash) {
     htc_filter_t *f = (htc_filter_t *)hf;
-    while (__atomic_exchange_n(&f->lock, 1, __ATOMIC_ACQUIRE));
+    while (atomic_exchange_explicit(&f->lock, 1, memory_order_acquire));
     bool r = f->inner.delete(f->inner.filter, hash);
-    __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
+    atomic_store_explicit(&f->lock, 0, memory_order_release);
     return r;
 }
 

@@ -71,7 +71,8 @@ typedef enum {
  *   Writers serialize via per-shard spinlocks (ascending shard ID order).
  *
  * Memory model:
- *   user_value is stored with __ATOMIC_RELEASE and loaded with __ATOMIC_ACQUIRE.
+ *   user_value is stored with memory_order_release and loaded with
+ *   memory_order_acquire.
  *   If storing a pointer, the pointed-to object must be initialized and
  *   globally visible before being stored as the value.
  *

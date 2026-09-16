@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #if defined(__aarch64__) && !defined(__CBMC__)
 #include <arm_neon.h>
@@ -298,50 +299,45 @@ _Static_assert(__alignof__(htc_bucket_meta_t) == 16,  "htc_bucket_meta_t must be
  *
  * Usage: cmake -DCMAKE_C_FLAGS="-DHTC_TEST_RELAX_ATOMICS"
  *
- * When defined, all HTC_MO_ACQUIRE / HTC_MO_RELEASE / HTC_MO_ACQ_REL
- * expand to __ATOMIC_RELAXED, allowing the test suite to verify that
- * each non-relaxed order is actually required for correctness.
- *
- * As of v1, the following functions use HTC_MO macros directly:
- *   htc_place_entry, htc_stash_insert, htc_stash_remove_at,
- *   htc_remove, htc_find, htc_bucket_scan_seq, htc_bucket_scan,
- *   htc_stash_find, htc_find_in_old_gen, htc_front_cache_lookup,
- *   htc_bucket_seq_begin, htc_bucket_seq_end
- * Additional conversions are in progress. */
+ * When defined, the HTC_MO_* synchronization orders become
+ * memory_order_relaxed so the test suite can exercise weakened ordering. */
 #ifdef HTC_TEST_RELAX_ATOMICS
-#define HTC_MO_ACQUIRE  __ATOMIC_RELAXED
-#define HTC_MO_RELEASE  __ATOMIC_RELAXED
-#define HTC_MO_ACQ_REL  __ATOMIC_RELAXED
-#define HTC_MO_SEQ_CST  __ATOMIC_RELAXED
+#define HTC_MO_ACQUIRE  memory_order_relaxed
+#define HTC_MO_RELEASE  memory_order_relaxed
+#define HTC_MO_ACQ_REL  memory_order_relaxed
+#define HTC_MO_SEQ_CST  memory_order_relaxed
 #else
-/* Default: HTC_MO_* expand to the standard __ATOMIC_* constants.
- * These must NOT be self-referencing (use the literal __ATOMIC_* values). */
-#define HTC_MO_ACQUIRE  __ATOMIC_ACQUIRE
-#define HTC_MO_RELEASE  __ATOMIC_RELEASE
-#define HTC_MO_ACQ_REL  __ATOMIC_ACQ_REL
-#define HTC_MO_SEQ_CST  __ATOMIC_SEQ_CST
+/* Default synchronization orders. */
+#define HTC_MO_ACQUIRE  memory_order_acquire
+#define HTC_MO_RELEASE  memory_order_release
+#define HTC_MO_ACQ_REL  memory_order_acq_rel
+#define HTC_MO_SEQ_CST  memory_order_seq_cst
 #endif
 
 /* ─── Atomic abstraction layer (Phase 7) ──────────────────── */
-/* On AArch64 with LSE, the compiler generates CASAL/LDADD etc.
-   Without LSE it falls back to LL/SC loops via __atomic builtins.
-   This layer provides consistent naming and a single point to
-   add LSE hand-tuned paths later if needed. */
+/* These wrappers keep the common 64-bit operations concise while using
+ * the standard C11 atomic interface. */
 
-static inline uint64_t htc_atomic_load(const _Atomic uint64_t *p, int mo) {
-    return __atomic_load_n(p, mo);
+static inline uint64_t htc_atomic_load(const _Atomic uint64_t *p,
+                                       memory_order mo) {
+    return atomic_load_explicit(p, mo);
 }
-static inline void htc_atomic_store(_Atomic uint64_t *p, uint64_t v, int mo) {
-    __atomic_store_n(p, v, mo);
+static inline void htc_atomic_store(_Atomic uint64_t *p, uint64_t v,
+                                    memory_order mo) {
+    atomic_store_explicit(p, v, mo);
 }
-static inline uint64_t htc_atomic_xchg(_Atomic uint64_t *p, uint64_t v, int mo) {
-    return __atomic_exchange_n(p, v, mo);
+static inline uint64_t htc_atomic_xchg(_Atomic uint64_t *p, uint64_t v,
+                                       memory_order mo) {
+    return atomic_exchange_explicit(p, v, mo);
 }
-static inline bool htc_atomic_cas(_Atomic uint64_t *p, uint64_t *exp, uint64_t des, int mo_s, int mo_f) {
-    return __atomic_compare_exchange_n(p, exp, des, false, mo_s, mo_f);
+static inline bool htc_atomic_cas(_Atomic uint64_t *p, uint64_t *exp,
+                                  uint64_t des, memory_order mo_s,
+                                  memory_order mo_f) {
+    return atomic_compare_exchange_strong_explicit(p, exp, des, mo_s, mo_f);
 }
-static inline uint64_t htc_atomic_fetch_or(_Atomic uint64_t *p, uint64_t v, int mo) {
-    return __atomic_fetch_or(p, v, mo);
+static inline uint64_t htc_atomic_fetch_or(_Atomic uint64_t *p, uint64_t v,
+                                           memory_order mo) {
+    return atomic_fetch_or_explicit(p, v, mo);
 }
 
 /* ─── Spinlock for shard-level writer mutual exclusion ───── */
@@ -497,7 +493,7 @@ typedef struct htc_table_gen {
     htc_bucket_meta_t *meta;
     htc_arena_t       *arena;      /* per-shard arena access via htc_shard_arena() */
     htc_shard_t       *shards;
-    uint64_t          *migrated_bitmap;
+    _Atomic uint64_t  *migrated_bitmap;
     uint64_t           seed;       /* placement seed for this generation */
     uint32_t           bucket_mask;
     uint32_t           num_buckets;
@@ -576,12 +572,12 @@ typedef struct {
     _Atomic uint64_t grow_reseed_count;       /* number of times reseed was performed */
 } htc_stats_t;
 
-#define HTC_STAT_INC(s)   __atomic_fetch_add(&s, 1, __ATOMIC_RELAXED)
-#define HTC_STAT_ADD(s,v) __atomic_fetch_add(&s, v, __ATOMIC_RELAXED)
+#define HTC_STAT_INC(s)   atomic_fetch_add_explicit(&s, 1, memory_order_relaxed)
+#define HTC_STAT_ADD(s,v) atomic_fetch_add_explicit(&s, v, memory_order_relaxed)
 #define HTC_STAT_INC_SHARD(t, sid, fld) \
-    __atomic_fetch_add(&(t)->shards[sid].shard_stats.fld, 1, __ATOMIC_RELAXED)
+    atomic_fetch_add_explicit(&(t)->shards[sid].shard_stats.fld, 1, memory_order_relaxed)
 #define HTC_STAT_ADD_SHARD(t, sid, fld, v) \
-    __atomic_fetch_add(&(t)->shards[sid].shard_stats.fld, v, __ATOMIC_RELAXED)
+    atomic_fetch_add_explicit(&(t)->shards[sid].shard_stats.fld, v, memory_order_relaxed)
 
 /** Print all stats counters to stdout (requires HTC_STATS). */
 void htc_stats_print(const htc_table_t *t);
@@ -633,7 +629,7 @@ struct htc_table {
 
     _Atomic size_t     size;
     uint32_t bucket_mask;
-    uint32_t num_buckets;
+    _Atomic uint32_t num_buckets;
     double   max_load_factor;
 };
 
@@ -713,7 +709,7 @@ static inline uint64_t htc_clear_candidate(uint64_t mask, unsigned i) {
 }
 
 static inline uint64_t htc_ctrl_load(const htc_bucket_meta_t *m) {
-    return __atomic_load_n(&m->ctrl_tags, __ATOMIC_RELAXED);
+    return atomic_load_explicit(&m->ctrl_tags, memory_order_relaxed);
 }
 
 static inline void htc_cpu_relax(void) {
@@ -727,10 +723,11 @@ static inline void htc_cpu_relax(void) {
 static inline void htc_ctrl_set(htc_bucket_meta_t *m, unsigned i, uint8_t p) {
     uint64_t set = ((uint64_t)p) << (i * 8);
     uint64_t clr = ~(0xFFULL << (i * 8));
-    uint64_t old = __atomic_load_n(&m->ctrl_tags, __ATOMIC_RELAXED);
+    uint64_t old = atomic_load_explicit(&m->ctrl_tags, memory_order_relaxed);
     uint64_t desired = (old & clr) | set;
-    while (!__atomic_compare_exchange_n(&m->ctrl_tags, &old, desired,
-                                        false, HTC_MO_RELEASE, __ATOMIC_RELAXED)) {
+    while (!atomic_compare_exchange_strong_explicit(
+        &m->ctrl_tags, &old, desired, HTC_MO_RELEASE,
+        memory_order_relaxed)) {
         desired = (old & clr) | set;
         htc_cpu_relax();
     }
@@ -738,35 +735,36 @@ static inline void htc_ctrl_set(htc_bucket_meta_t *m, unsigned i, uint8_t p) {
 
 static inline void htc_ctrl_clear(htc_bucket_meta_t *m, unsigned i) {
     uint64_t clr = ~(0xFFULL << (i * 8));
-    uint64_t old = __atomic_load_n(&m->ctrl_tags, __ATOMIC_RELAXED);
+    uint64_t old = atomic_load_explicit(&m->ctrl_tags, memory_order_relaxed);
     uint64_t desired = old & clr;
-    while (!__atomic_compare_exchange_n(&m->ctrl_tags, &old, desired,
-                                        false, HTC_MO_RELEASE, __ATOMIC_RELAXED)) {
+    while (!atomic_compare_exchange_strong_explicit(
+        &m->ctrl_tags, &old, desired, HTC_MO_RELEASE,
+        memory_order_relaxed)) {
         desired = old & clr;
         htc_cpu_relax();
     }
 }
 
 static inline void htc_remap_inc(htc_bucket_meta_t *m, uint16_t tag) {
-    __atomic_fetch_or(&m->remap_filter,
-                      (uint16_t)(1U << (tag & 0xF)), __ATOMIC_RELAXED);
-    uint8_t c = __atomic_fetch_add(&m->remap_count, 1, __ATOMIC_RELAXED);
+    atomic_fetch_or_explicit(&m->remap_filter,
+                      (uint16_t)(1U << (tag & 0xF)), memory_order_relaxed);
+    uint8_t c = atomic_fetch_add_explicit(&m->remap_count, 1, memory_order_relaxed);
     if (c >= HTC_REMAP_SATURATED - 1)
-        __atomic_store_n(&m->remap_count, HTC_REMAP_SATURATED, __ATOMIC_RELAXED);
+        atomic_store_explicit(&m->remap_count, HTC_REMAP_SATURATED, memory_order_relaxed);
 }
 
 static inline void htc_remap_dec(htc_bucket_meta_t *m) {
-    uint8_t c = __atomic_load_n(&m->remap_count, __ATOMIC_RELAXED);
+    uint8_t c = atomic_load_explicit(&m->remap_count, memory_order_relaxed);
     if (c == 0 || c == HTC_REMAP_SATURATED) return;
-    __atomic_fetch_sub(&m->remap_count, 1, __ATOMIC_RELAXED);
+    atomic_fetch_sub_explicit(&m->remap_count, 1, memory_order_relaxed);
 }
 
 static inline bool htc_must_check_secondary(const htc_bucket_meta_t *m,
                                              uint16_t tag) {
-    uint8_t c = __atomic_load_n(&m->remap_count, __ATOMIC_RELAXED);
+    uint8_t c = atomic_load_explicit(&m->remap_count, memory_order_relaxed);
     if (c == 0) return false;
     if (c == HTC_REMAP_SATURATED) return true;
-    uint16_t f = __atomic_load_n(&m->remap_filter, __ATOMIC_RELAXED);
+    uint16_t f = atomic_load_explicit(&m->remap_filter, memory_order_relaxed);
     return (f & (1U << (tag & 0xF))) != 0;
 }
 
@@ -780,12 +778,12 @@ typedef enum {
  * ============================================================================ */
 
 static inline void htc_spin_lock(htc_spinlock_t *lk) {
-    while (__atomic_exchange_n(&lk->flag, 1, HTC_MO_ACQUIRE))
+    while (atomic_exchange_explicit(&lk->flag, 1, HTC_MO_ACQUIRE))
         htc_cpu_relax();
 }
 
 static inline void htc_spin_unlock(htc_spinlock_t *lk) {
-    __atomic_store_n(&lk->flag, 0, HTC_MO_RELEASE);
+    atomic_store_explicit(&lk->flag, 0, HTC_MO_RELEASE);
 }
 
 /* ============================================================================
@@ -794,23 +792,23 @@ static inline void htc_spin_unlock(htc_spinlock_t *lk) {
  * ============================================================================ */
 
 static inline htc_seq_guard_t htc_bucket_seq_begin(htc_bucket_meta_t *m) {
-    uint32_t old = __atomic_load_n(&m->seq, __ATOMIC_RELAXED);
+    uint32_t old = atomic_load_explicit(&m->seq, memory_order_relaxed);
     while (old & HTC_SEQ_BUSY) {
         htc_cpu_relax();
-        old = __atomic_load_n(&m->seq, HTC_MO_ACQUIRE);
+        old = atomic_load_explicit(&m->seq, HTC_MO_ACQUIRE);
     }
-    __atomic_store_n(&m->seq, old | HTC_SEQ_BUSY, HTC_MO_RELEASE);
-    __atomic_thread_fence(HTC_MO_ACQ_REL);
+    atomic_store_explicit(&m->seq, old | HTC_SEQ_BUSY, HTC_MO_RELEASE);
+    atomic_thread_fence(HTC_MO_ACQ_REL);
     return (htc_seq_guard_t){ .old_seq = old };
 }
 
 static inline void htc_bucket_seq_end(htc_bucket_meta_t *m, htc_seq_guard_t g) {
-    __atomic_thread_fence(HTC_MO_RELEASE);
+    atomic_thread_fence(HTC_MO_RELEASE);
     uint32_t new_seq = (g.old_seq + 2u) & ~HTC_SEQ_BUSY;
 #ifdef HTC_TEST_SMALL_SEQ_BITS
     new_seq &= (1u << HTC_TEST_SMALL_SEQ_BITS) - 1;
 #endif
-    __atomic_store_n(&m->seq, new_seq, HTC_MO_RELEASE);
+    atomic_store_explicit(&m->seq, new_seq, HTC_MO_RELEASE);
 }
 
 /* ============================================================================
@@ -864,12 +862,12 @@ static inline bool htc_front_cache_lookup(const htc_front_cache_t *c,
             htc_record_t *r = htc_arena_ptr(a, c->entries[i].arena_idx);
             if (r->generation == c->entries[i].generation
                 && r->identity_hash == hash
-                && __atomic_load_n(&r->flags, HTC_MO_ACQUIRE) == 0) {
-                *out_value = __atomic_load_n(&r->user_value, HTC_MO_ACQUIRE);
+                && atomic_load_explicit(&r->flags, HTC_MO_ACQUIRE) == 0) {
+                *out_value = atomic_load_explicit(&r->user_value, HTC_MO_ACQUIRE);
                 /* Double-check flags after value load: a concurrent delete
                  * may have set flags between the first flags check and the
                  * value load. (Battery 12 Q5) */
-                if (__atomic_load_n(&r->flags, HTC_MO_ACQUIRE) != 0)
+                if (atomic_load_explicit(&r->flags, HTC_MO_ACQUIRE) != 0)
                     continue;
                 return true;
             }
