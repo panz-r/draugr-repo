@@ -104,10 +104,10 @@ static struct arena_slab *slab_create(int size_class, uint8_t freq) {
     if (base == MAP_FAILED) return NULL;
 
     struct arena_slab *slab = base;
-	slab->bitmap[0] = UINT64_MAX;
-	slab->bitmap[1] = UINT64_MAX;
-	slab->bitmap[2] = UINT64_MAX;
-	slab->bitmap[3] = UINT64_MAX;
+	slab->bitmap[0] = 0;
+	slab->bitmap[1] = 0;
+	slab->bitmap[2] = 0;
+	slab->bitmap[3] = 0;
 	atomic_store_explicit(&slab->used_count, 0, memory_order_relaxed);
 	atomic_store_explicit(&slab->free_top, 0, memory_order_relaxed);
 	slab->size_class = (uint8_t)size_class;
@@ -118,68 +118,51 @@ static struct arena_slab *slab_create(int size_class, uint8_t freq) {
     return slab;
 }
 
-static _Thread_local uint32_t slab_color;
-
+/* The owning slab set holds its lock while allocating or freeing a slot. */
 static void *slab_alloc_slot(struct arena_slab *slab, int size_class) {
 	uint64_t *bitmap = slab->bitmap;
 	uint32_t top = atomic_load_explicit(&slab->free_top,
-		memory_order_acquire);
+		memory_order_relaxed);
 	while (top > 0) {
-		if (atomic_compare_exchange_weak_explicit(&slab->free_top, &top,
-			top - 1, memory_order_acquire, memory_order_acquire)) {
-			uint32_t slot = slab->free_stack[top - 1];
-			int word = slot / 64;
-			int bit = slot % 64;
-			uint64_t bits = atomic_load_explicit(&bitmap[word],
+		top--;
+		atomic_store_explicit(&slab->free_top, top, memory_order_relaxed);
+		uint32_t slot = slab->free_stack[top];
+		int word = (int)(slot / 64);
+		int bit = (int)(slot % 64);
+		uint64_t mask = 1ULL << bit;
+		if (!(bitmap[word] & mask)) {
+			bitmap[word] |= mask;
+			atomic_fetch_add_explicit(&slab->used_count, 1,
 				memory_order_relaxed);
-			uint64_t mask = 1ULL << bit;
-			if ((bits & mask) &&
-				atomic_compare_exchange_strong_explicit(
-					&bitmap[word], &bits, bits & ~mask,
-					memory_order_relaxed, memory_order_relaxed)) {
-				atomic_fetch_add_explicit(&slab->used_count, 1,
-					memory_order_relaxed);
-				size_t off = slab_data_offset();
-				void *ptr = (uint8_t *)slab + off + slot * g_slab_sizes[size_class];
+			size_t off = slab_data_offset();
+			void *ptr = (uint8_t *)slab + off +
+				slot * g_slab_sizes[size_class];
 #if defined(__SANITIZE_ADDRESS__)
-				__asan_unpoison_memory_region(ptr, g_slab_sizes[size_class]);
+			__asan_unpoison_memory_region(ptr, g_slab_sizes[size_class]);
 #endif
-				__builtin_prefetch(ptr, 1, 3);
-				return ptr;
-			}
-			continue;
+			__builtin_prefetch(ptr, 1, 3);
+			return ptr;
 		}
 	}
 
 	if (bitmap_find_nonfull_word(bitmap) < 0) return NULL;
 
-	uint32_t hint = slab_color++;
-	int start_word = (hint / 64) & 3;
-	int rot = hint & 63;
-
 	for (int i = 0; i < 4; i++) {
-		int word = (start_word + i) & 3;
-		uint64_t bits = atomic_load_explicit(&bitmap[word],
-			memory_order_relaxed);
+		uint64_t bits = bitmap[i];
 		if (ARENA_LIKELY(bits != UINT64_MAX)) {
-			uint64_t free_bits = ~bits;
-			uint64_t rotated = (free_bits >> rot) | (free_bits << (64 - rot));
-			int bit = (__builtin_ctzll(rotated) + rot) & 63;
-			uint64_t mask = ~(1ULL << bit);
-			if (atomic_compare_exchange_strong_explicit(
-				&bitmap[word], &bits, mask,
-				memory_order_relaxed, memory_order_relaxed)) {
-				atomic_fetch_add_explicit(&slab->used_count, 1,
-					memory_order_relaxed);
-				int slot = word * 64 + bit;
-				size_t off = slab_data_offset();
-				void *ptr = (uint8_t *)slab + off + slot * g_slab_sizes[size_class];
+			int bit = __builtin_ctzll(~bits);
+			bitmap[i] = bits | (1ULL << bit);
+			atomic_fetch_add_explicit(&slab->used_count, 1,
+				memory_order_relaxed);
+			uint32_t slot = (uint32_t)(i * 64 + bit);
+			size_t off = slab_data_offset();
+			void *ptr = (uint8_t *)slab + off +
+				slot * g_slab_sizes[size_class];
 #if defined(__SANITIZE_ADDRESS__)
-				__asan_unpoison_memory_region(ptr, g_slab_sizes[size_class]);
+			__asan_unpoison_memory_region(ptr, g_slab_sizes[size_class]);
 #endif
-				__builtin_prefetch(ptr, 1, 3);
-				return ptr;
-			}
+			__builtin_prefetch(ptr, 1, 3);
+			return ptr;
 		}
 	}
 	return NULL;
@@ -196,6 +179,7 @@ static bool slab_free_slot(struct arena_slab *slab, void *ptr) {
 	if (p < data_start) return false;
 	size_t offset = p - data_start;
 	if (offset >= data_size) return false;
+	if (offset % slot_size != 0) return false;
 
 	int slot = (int)(offset / slot_size);
 	if (slot < 0 || slot >= ARENA_SLAB_SLOTS) return false;
@@ -203,26 +187,22 @@ static bool slab_free_slot(struct arena_slab *slab, void *ptr) {
 	int word = slot / 64;
 	int bit = slot % 64;
 
-	uint64_t set_mask = (1ULL << bit);
-	uint64_t old_bits, new_bits;
-	do {
-		old_bits = atomic_load_explicit(&slab->bitmap[word],
-			memory_order_relaxed);
-		if (old_bits & set_mask) return false;
-		new_bits = old_bits | set_mask;
-	} while (!atomic_compare_exchange_strong_explicit(
-		&slab->bitmap[word], &old_bits, new_bits,
-		memory_order_release, memory_order_relaxed));
+	uint64_t mask = 1ULL << bit;
+	if (!(slab->bitmap[word] & mask)) return false;
+	slab->bitmap[word] &= ~mask;
 	atomic_fetch_sub_explicit(&slab->used_count, 1, memory_order_relaxed);
 
 #if defined(__SANITIZE_ADDRESS__)
 	__asan_poison_memory_region(ptr, g_slab_sizes[slab->size_class]);
 #endif
 
-	uint32_t idx = atomic_fetch_add_explicit(&slab->free_top, 1,
-		memory_order_release);
-	if (idx < ARENA_SLAB_SLOTS)
-		slab->free_stack[idx] = slot;
+	uint32_t top = atomic_load_explicit(&slab->free_top,
+		memory_order_relaxed);
+	if (top < ARENA_SLAB_SLOTS) {
+		slab->free_stack[top] = (uint32_t)slot;
+		atomic_store_explicit(&slab->free_top, top + 1,
+			memory_order_relaxed);
+	}
 
 	return true;
 }
@@ -241,6 +221,9 @@ static bool slab_contains(struct arena_slab *slab, void *ptr) {
 }
 
 void *slab_set_alloc(struct arena_slab_set *set, int sc) {
+	if (!set || sc < 0 || sc >= ARENA_SLAB_SIZES) return NULL;
+
+	pthread_mutex_lock(&set->lock);
 	int count = atomic_load_explicit(&set->slab_count, memory_order_relaxed);
 
 	for (int i = 0; i < count && i < 8; i++) {
@@ -251,23 +234,25 @@ void *slab_set_alloc(struct arena_slab_set *set, int sc) {
 		if (ptr) {
 			atomic_fetch_sub_explicit(&set->free_slots, 1,
 				memory_order_relaxed);
+			pthread_mutex_unlock(&set->lock);
 			return ptr;
 		}
 	}
 
-	if (count >= 8) return NULL;
+	if (count >= 8) {
+		pthread_mutex_unlock(&set->lock);
+		return NULL;
+	}
 
     struct arena_slab *slab = slab_create(sc, ARENA_FREQ_WARM);
-    if (!slab) return NULL;
+    if (!slab) {
+		pthread_mutex_unlock(&set->lock);
+		return NULL;
+	}
 
-    int slot = atomic_fetch_add_explicit(&set->slab_count, 1,
-                                         memory_order_relaxed);
-    if (slot < 8) {
-        set->slabs[slot] = slab;
-    } else {
-        munmap(slab, slab->mmap_size);
-        return NULL;
-    }
+    set->slabs[count] = slab;
+    atomic_store_explicit(&set->slab_count, count + 1,
+                          memory_order_relaxed);
 
     atomic_fetch_add_explicit(&set->total_slots, ARENA_SLAB_SLOTS,
                               memory_order_relaxed);
@@ -279,12 +264,14 @@ void *slab_set_alloc(struct arena_slab_set *set, int sc) {
         atomic_fetch_sub_explicit(&set->free_slots, 1,
                                   memory_order_relaxed);
     }
+	pthread_mutex_unlock(&set->lock);
     return ptr;
 }
 
 bool slab_set_free(struct arena_slab_set *set, void *ptr) {
-    if (!ptr) return false;
+    if (!set || !ptr) return false;
 
+	pthread_mutex_lock(&set->lock);
 	int count = atomic_load_explicit(&set->slab_count, memory_order_relaxed);
 	for (int i = 0; i < count && i < 8; i++) {
 		struct arena_slab *slab = set->slabs[i];
@@ -294,23 +281,31 @@ bool slab_set_free(struct arena_slab_set *set, void *ptr) {
             if (slab_free_slot(slab, ptr)) {
                 atomic_fetch_add_explicit(&set->free_slots, 1,
                                           memory_order_relaxed);
+				pthread_mutex_unlock(&set->lock);
                 return true;
             }
+			pthread_mutex_unlock(&set->lock);
             return false;
         }
     }
+	pthread_mutex_unlock(&set->lock);
     return false;
 }
 
 bool slab_set_contains(struct arena_slab_set *set, void *ptr) {
-    if (!ptr) return false;
+    if (!set || !ptr) return false;
 
+	pthread_mutex_lock(&set->lock);
 	int count = atomic_load_explicit(&set->slab_count, memory_order_relaxed);
 	for (int i = 0; i < count && i < 8; i++) {
         struct arena_slab *slab = set->slabs[i];
         if (!slab) continue;
-        if (slab_contains(slab, ptr)) return true;
+		if (slab_contains(slab, ptr)) {
+			pthread_mutex_unlock(&set->lock);
+			return true;
+		}
     }
+	pthread_mutex_unlock(&set->lock);
     return false;
 }
 
@@ -814,11 +809,16 @@ struct arena *arena_create(size_t initial_capacity) {
     a->config.enable_thread_cache = 1;
 
 	for (int sc = 0; sc < ARENA_SLAB_SIZES; sc++) {
-		a->arenas[ARENA_FREQ_WARM][sc].u.slabs = calloc(1, sizeof(struct arena_slab_set));
-		if (!a->arenas[ARENA_FREQ_WARM][sc].u.slabs) goto fail;
-		atomic_store_explicit(&a->arenas[ARENA_FREQ_WARM][sc].u.slabs->slab_count, 0, memory_order_relaxed);
-		atomic_store_explicit(&a->arenas[ARENA_FREQ_WARM][sc].u.slabs->total_slots, 0, memory_order_relaxed);
-		atomic_store_explicit(&a->arenas[ARENA_FREQ_WARM][sc].u.slabs->free_slots, 0, memory_order_relaxed);
+		struct arena_slab_set *set = calloc(1, sizeof(*set));
+		if (!set) goto fail;
+		if (pthread_mutex_init(&set->lock, NULL) != 0) {
+			free(set);
+			goto fail;
+		}
+		a->arenas[ARENA_FREQ_WARM][sc].u.slabs = set;
+		atomic_store_explicit(&set->slab_count, 0, memory_order_relaxed);
+		atomic_store_explicit(&set->total_slots, 0, memory_order_relaxed);
+		atomic_store_explicit(&set->free_slots, 0, memory_order_relaxed);
 	}
 
 	for (int sc = 0; sc < ARENA_SLAB_SIZES; sc++) {
@@ -864,12 +864,15 @@ void arena_destroy(struct arena *a) {
     for (int sc = 0; sc < ARENA_SLAB_SIZES; sc++) {
         struct arena_slab_set *set = a->arenas[ARENA_FREQ_WARM][sc].u.slabs;
         if (set) {
+			pthread_mutex_lock(&set->lock);
             int count = atomic_load_explicit(&set->slab_count, memory_order_relaxed);
             for (int i = 0; i < count && i < 8; i++) {
                 if (set->slabs[i]) {
                     munmap(set->slabs[i], set->slabs[i]->mmap_size);
                 }
             }
+			pthread_mutex_unlock(&set->lock);
+			pthread_mutex_destroy(&set->lock);
             free(set);
         }
     }
@@ -1092,19 +1095,22 @@ void arena_clear(struct arena *a) {
     for (int sc = 0; sc < ARENA_SLAB_SIZES; sc++) {
         struct arena_slab_set *set = a->arenas[ARENA_FREQ_WARM][sc].u.slabs;
         if (set) {
+			pthread_mutex_lock(&set->lock);
             int count = atomic_load_explicit(&set->slab_count, memory_order_relaxed);
             for (int i = 0; i < count && i < 8; i++) {
                 if (set->slabs[i]) {
                     for (int w = 0; w < 4; w++) {
-                        atomic_store_explicit(&set->slabs[i]->bitmap[w],
-                                              UINT64_MAX, memory_order_relaxed);
+						set->slabs[i]->bitmap[w] = 0;
                     }
+					memset(set->slabs[i]->free_stack, 0,
+					       sizeof(set->slabs[i]->free_stack));
                     atomic_store_explicit(&set->slabs[i]->used_count, 0, memory_order_relaxed);
                     atomic_store_explicit(&set->slabs[i]->free_top, 0, memory_order_relaxed);
                 }
             }
             unsigned int total = atomic_load_explicit(&set->total_slots, memory_order_relaxed);
             atomic_store_explicit(&set->free_slots, total, memory_order_relaxed);
+			pthread_mutex_unlock(&set->lock);
         }
 
 	if (a->arenas[ARENA_FREQ_COLD][sc].u.segs) {

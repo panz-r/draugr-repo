@@ -41,19 +41,20 @@ enum arena_freq {
 #define ARENA_SLAB_SLOTS  256
 
 struct arena_slab {
-uint64_t bitmap[4];
-_Atomic unsigned int used_count;
-_Atomic uint32_t free_top;
-uint32_t free_stack[ARENA_SLAB_SLOTS];
-uint8_t size_class;
-uint8_t freq;
-uint16_t node_id;
-size_t mmap_size;
-uint8_t data[];
+    uint64_t bitmap[4];
+    _Atomic unsigned int used_count;
+    _Atomic uint32_t free_top;
+    uint32_t free_stack[ARENA_SLAB_SLOTS];
+    uint8_t size_class;
+    uint8_t freq;
+    uint16_t node_id;
+    size_t mmap_size;
+    uint8_t data[];
 };
 
 struct arena_slab_set {
     struct arena_slab *slabs[8];
+    pthread_mutex_t lock;
     _Atomic int slab_count;
     _Atomic unsigned int total_slots;
     _Atomic unsigned int free_slots;

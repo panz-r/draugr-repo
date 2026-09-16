@@ -33,12 +33,19 @@ static int tests_failed = 0;
 
 #define SLAB_NTHREADS 8
 #define SLAB_ALLOCS_PER_THREAD 200
+#define SLAB_CYCLE_ALLOCS 64
+#define SLAB_CYCLES 100
 
 typedef struct {
     struct arena *arena;
     atomic_int alloc_ok;
     void *ptrs[SLAB_ALLOCS_PER_THREAD];
 } slab_thread_ctx_t;
+
+typedef struct {
+    struct arena *arena;
+    atomic_int failures;
+} slab_cycle_ctx_t;
 
 static void *slab_allocator(void *arg) {
     slab_thread_ctx_t *ctx = arg;
@@ -53,6 +60,28 @@ static void *slab_allocator(void *arg) {
             ctx->ptrs[i] = NULL;
         }
     }
+    return NULL;
+}
+
+static void *slab_allocator_cycle(void *arg) {
+    slab_cycle_ctx_t *ctx = arg;
+
+    for (int cycle = 0; cycle < SLAB_CYCLES; cycle++) {
+        void *ptrs[SLAB_CYCLE_ALLOCS];
+        for (int i = 0; i < SLAB_CYCLE_ALLOCS; i++) {
+            ptrs[i] = arena_alloc(ctx->arena, 16);
+            if (!ptrs[i]) {
+                atomic_fetch_add_explicit(&ctx->failures, 1,
+                                          memory_order_relaxed);
+                continue;
+            }
+            memset(ptrs[i], (uint8_t)(cycle + i), 16);
+        }
+        for (int i = 0; i < SLAB_CYCLE_ALLOCS; i++) {
+            if (ptrs[i]) arena_free(ctx->arena, ptrs[i], 16);
+        }
+    }
+
     return NULL;
 }
 
@@ -113,7 +142,64 @@ static void test_concurrent_slab_alloc(void) {
         if (all_ptrs[i] == all_ptrs[i - 1]) dupes++;
     }
     TEST_ASSERT_EQ(dupes, 0, "duplicate pointers found — slab corruption");
+
+    struct arena_slab_set *set =
+        a->arenas[ARENA_FREQ_WARM][1].u.slabs;
+    TEST_ASSERT(set != NULL, "16-byte slab set missing");
+    TEST_ASSERT(atomic_load_explicit(&set->slab_count,
+                                     memory_order_relaxed) > 0,
+                "16-byte allocations did not create a warm slab");
+
+    for (int i = 0; i < n_ptrs; i++) {
+        arena_free(a, all_ptrs[i], 16);
+    }
     free(all_ptrs);
+
+    arena_destroy(a);
+}
+
+static void test_concurrent_slab_alloc_free(void) {
+    printf("Running: %s\n", __func__);
+
+    struct arena *a = arena_create(0);
+    TEST_ASSERT(a != NULL, "arena_create returned NULL");
+    if (!a) return;
+
+    slab_cycle_ctx_t ctx = {.arena = a};
+    atomic_init(&ctx.failures, 0);
+    pthread_t threads[SLAB_NTHREADS];
+
+    for (int i = 0; i < SLAB_NTHREADS; i++) {
+        TEST_ASSERT_EQ(pthread_create(&threads[i], NULL,
+                                      slab_allocator_cycle, &ctx), 0,
+                       "pthread_create failed");
+    }
+    for (int i = 0; i < SLAB_NTHREADS; i++) {
+        TEST_ASSERT_EQ(pthread_join(threads[i], NULL), 0,
+                       "pthread_join failed");
+    }
+
+    TEST_ASSERT_EQ(atomic_load_explicit(&ctx.failures, memory_order_relaxed),
+                   0, "slab allocation failed during concurrent cycles");
+    arena_destroy(a);
+}
+
+static void test_slab_rejects_double_free(void) {
+    printf("Running: %s\n", __func__);
+
+    struct arena *a = arena_create(0);
+    TEST_ASSERT(a != NULL, "arena_create returned NULL");
+    if (!a) return;
+
+    void *ptr = arena_alloc(a, 16);
+    TEST_ASSERT(ptr != NULL, "slab allocation failed");
+    if (ptr) {
+        struct arena_slab_set *set =
+            a->arenas[ARENA_FREQ_WARM][1].u.slabs;
+        TEST_ASSERT(set != NULL, "16-byte slab set missing");
+        TEST_ASSERT(slab_set_free(set, ptr), "first slab free failed");
+        TEST_ASSERT(!slab_set_free(set, ptr), "double free was accepted");
+    }
 
     arena_destroy(a);
 }
@@ -223,6 +309,8 @@ int main(void) {
     test_concurrent_slab_alloc();
     test_cross_arena_invalidation();
     test_segment_reuse();
+    test_concurrent_slab_alloc_free();
+    test_slab_rejects_double_free();
 
     printf("\n=== Results ===\n");
     printf("Tests run: %d\n", tests_run);
