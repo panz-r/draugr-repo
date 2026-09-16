@@ -3,6 +3,8 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,6 +51,103 @@ static inline void *DRAUGR_CALLOC(void *ctx, size_t n, size_t sz) {
     void *p = ctx ? arena_alloc(ctx, total) : calloc(1, total);
     if (p) memset(p, 0, total);
     return p;
+}
+
+#endif
+
+/*
+ * Paired aligned allocation helpers for internal users that require more
+ * alignment than an allocator's ordinary small-object path promises. The
+ * requested alignment must be a nonzero power of two. Ordinary DRAUGR_ALLOC
+ * and DRAUGR_CALLOC retain their existing behavior.
+ */
+typedef struct {
+    void *raw;
+} draugr_aligned_allocation_t;
+
+static inline bool draugr_alignment_valid(size_t alignment) {
+    return alignment != 0 && (alignment & (alignment - 1)) == 0;
+}
+
+static inline void *draugr_malloc_aligned_calloc(size_t count,
+                                                  size_t element_size,
+                                                  size_t alignment) {
+    if (count == 0 || element_size == 0 ||
+        !draugr_alignment_valid(alignment) ||
+        count > SIZE_MAX / element_size)
+        return NULL;
+
+    if (alignment < _Alignof(draugr_aligned_allocation_t))
+        alignment = _Alignof(draugr_aligned_allocation_t);
+
+    size_t payload_size = count * element_size;
+    if (payload_size > SIZE_MAX - sizeof(draugr_aligned_allocation_t))
+        return NULL;
+    size_t with_header = payload_size + sizeof(draugr_aligned_allocation_t);
+    if (with_header > SIZE_MAX - (alignment - 1)) return NULL;
+
+    size_t raw_size = with_header + alignment - 1;
+    void *raw = malloc(raw_size);
+    if (!raw) return NULL;
+
+    uintptr_t raw_address = (uintptr_t)raw;
+    if (raw_address > UINTPTR_MAX - sizeof(draugr_aligned_allocation_t)) {
+        free(raw);
+        return NULL;
+    }
+    uintptr_t start = raw_address + sizeof(draugr_aligned_allocation_t);
+    if (start > UINTPTR_MAX - (alignment - 1)) {
+        free(raw);
+        return NULL;
+    }
+
+    uintptr_t aligned = (start + alignment - 1) &
+        ~(uintptr_t)(alignment - 1);
+    draugr_aligned_allocation_t *header =
+        (draugr_aligned_allocation_t *)(aligned -
+                                        sizeof(draugr_aligned_allocation_t));
+    header->raw = raw;
+    memset((void *)aligned, 0, payload_size);
+    return (void *)aligned;
+}
+
+static inline void draugr_malloc_aligned_free(void *ptr) {
+    if (!ptr) return;
+    draugr_aligned_allocation_t *header =
+        (draugr_aligned_allocation_t *)((uintptr_t)ptr -
+                                        sizeof(draugr_aligned_allocation_t));
+    free(header->raw);
+}
+
+#ifdef DRAUGR_USE_MALLOC
+
+#define DRAUGR_ALIGNED_CALLOC(ctx, n, sz, alignment) \
+    draugr_malloc_aligned_calloc((n), (sz), (alignment))
+#define DRAUGR_ALIGNED_FREE(ctx, ptr) draugr_malloc_aligned_free((ptr))
+
+#else
+
+static inline void *DRAUGR_ALIGNED_CALLOC(void *ctx, size_t count,
+                                           size_t element_size,
+                                           size_t alignment) {
+    if (!ctx)
+        return draugr_malloc_aligned_calloc(count, element_size, alignment);
+    if (count == 0 || element_size == 0 ||
+        count > SIZE_MAX / element_size)
+        return NULL;
+
+    size_t payload_size = count * element_size;
+    void *ptr = arena_alloc_aligned(ctx, payload_size, alignment);
+    if (ptr) memset(ptr, 0, payload_size);
+    return ptr;
+}
+
+static inline void DRAUGR_ALIGNED_FREE(void *ctx, void *ptr) {
+    if (!ctx) {
+        draugr_malloc_aligned_free(ptr);
+        return;
+    }
+    arena_free_aligned(ctx, ptr);
 }
 
 #endif

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 static int tests_run = 0;
 static int tests_failed = 0;
@@ -217,6 +218,38 @@ static void test_arena_zero_size(void) {
     arena_destroy(a);
 }
 
+static void test_arena_alloc_aligned(void) {
+    printf("Running: %s\n", __func__);
+
+    struct arena *a = arena_create(64 * 1024);
+    TEST_ASSERT_PTR(a, "arena_create returned NULL");
+    if (!a) return;
+
+    const size_t sizes[] = {1, 7, 64, 129, 4097};
+    const size_t alignments[] = {1, 8, 16, 64, 256};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        for (size_t j = 0; j < sizeof(alignments) / sizeof(alignments[0]);
+             j++) {
+            void *ptr = arena_alloc_aligned(a, sizes[i], alignments[j]);
+            TEST_ASSERT_PTR(ptr, "arena_alloc_aligned returned NULL");
+            if (!ptr) continue;
+            TEST_ASSERT((uintptr_t)ptr % alignments[j] == 0,
+                        "arena_alloc_aligned returned a misaligned pointer");
+            memset(ptr, 0xA5, sizes[i]);
+            arena_free_aligned(a, ptr);
+        }
+    }
+
+    TEST_ASSERT(arena_alloc_aligned(a, 0, 64) == NULL,
+                "arena_alloc_aligned(0) should return NULL");
+    TEST_ASSERT(arena_alloc_aligned(a, 16, 0) == NULL,
+                "zero alignment should be rejected");
+    TEST_ASSERT(arena_alloc_aligned(a, 16, 3) == NULL,
+                "non-power-of-two alignment should be rejected");
+    arena_free_aligned(a, NULL);
+    arena_destroy(a);
+}
+
 static void test_arena_compact(void) {
     printf("Running: %s\n", __func__);
 
@@ -278,8 +311,11 @@ static void test_arena_null_ops(void) {
     printf("Running: %s\n", __func__);
 
     TEST_ASSERT(arena_alloc(NULL, 64) == NULL, "arena_alloc(NULL) should return NULL");
+    TEST_ASSERT(arena_alloc_aligned(NULL, 64, 64) == NULL,
+                "arena_alloc_aligned(NULL) should return NULL");
     TEST_ASSERT(arena_realloc(NULL, NULL, 0, 64) == NULL, "arena_realloc(NULL) should return NULL");
     arena_free(NULL, NULL, 0);
+    arena_free_aligned(NULL, NULL);
     arena_clear(NULL);
     arena_compact(NULL, ARENA_FREQ_WARM);
     TEST_ASSERT(arena_get_stats(NULL, NULL) == -1, "arena_get_stats(NULL) should return -1");
@@ -300,6 +336,7 @@ int main(void) {
     test_arena_clear();
     test_arena_stress();
     test_arena_zero_size();
+    test_arena_alloc_aligned();
     test_arena_compact();
     test_arena_tcache_cycle();
     test_arena_multiple_destroy();

@@ -722,6 +722,35 @@ static void tuner_adapt(struct arena *a) {
     t->sample_count = 0;
 }
 
+/*
+ * Opt-in aligned allocations retain the ordinary allocation so arena_free can
+ * return it through its existing size-class and segment paths. The header is
+ * immediately before the aligned payload and is itself naturally aligned.
+ */
+typedef struct {
+    void *raw;
+    size_t raw_size;
+} arena_aligned_allocation_t;
+
+static bool arena_alignment_valid(size_t alignment) {
+    return alignment != 0 && (alignment & (alignment - 1)) == 0;
+}
+
+static bool arena_aligned_raw_size(size_t size, size_t alignment,
+                                   size_t *raw_size) {
+    if (size == 0 || !arena_alignment_valid(alignment)) return false;
+
+    if (alignment < _Alignof(arena_aligned_allocation_t))
+        alignment = _Alignof(arena_aligned_allocation_t);
+
+    if (size > SIZE_MAX - sizeof(arena_aligned_allocation_t)) return false;
+    size_t with_header = size + sizeof(arena_aligned_allocation_t);
+    if (with_header > SIZE_MAX - (alignment - 1)) return false;
+
+    *raw_size = with_header + alignment - 1;
+    return true;
+}
+
 /* ══════════════════════════════════════════════════════════════════
    PUBLIC API
    ══════════════════════════════════════════════════════════════════ */
@@ -889,6 +918,40 @@ void *arena_alloc(struct arena *a, size_t size) {
     return ptr;
 }
 
+void *arena_alloc_aligned(struct arena *a, size_t size, size_t alignment) {
+    if (!a) return NULL;
+
+    size_t raw_size;
+    if (!arena_aligned_raw_size(size, alignment, &raw_size)) return NULL;
+
+    if (alignment < _Alignof(arena_aligned_allocation_t))
+        alignment = _Alignof(arena_aligned_allocation_t);
+
+    void *raw = arena_alloc(a, raw_size);
+    if (!raw) return NULL;
+
+    uintptr_t raw_address = (uintptr_t)raw;
+    if (raw_address > UINTPTR_MAX - sizeof(arena_aligned_allocation_t)) {
+        arena_free(a, raw, raw_size);
+        return NULL;
+    }
+
+    uintptr_t start = raw_address + sizeof(arena_aligned_allocation_t);
+    if (start > UINTPTR_MAX - (alignment - 1)) {
+        arena_free(a, raw, raw_size);
+        return NULL;
+    }
+
+    uintptr_t aligned = (start + alignment - 1) &
+        ~(uintptr_t)(alignment - 1);
+    arena_aligned_allocation_t *header =
+        (arena_aligned_allocation_t *)(aligned -
+                                       sizeof(arena_aligned_allocation_t));
+    header->raw = raw;
+    header->raw_size = raw_size;
+    return (void *)aligned;
+}
+
 void *arena_realloc(struct arena *a, void *ptr, size_t old_size, size_t new_size) {
     if (!a) return NULL;
     if (new_size == 0) {
@@ -959,6 +1022,15 @@ void arena_free(struct arena *a, void *ptr, size_t size) {
     }
 
     sys_free(ptr, size);
+}
+
+void arena_free_aligned(struct arena *a, void *ptr) {
+    if (!a || !ptr) return;
+
+    arena_aligned_allocation_t *header =
+        (arena_aligned_allocation_t *)((uintptr_t)ptr -
+                                       sizeof(arena_aligned_allocation_t));
+    arena_free(a, header->raw, header->raw_size);
 }
 
 void arena_free_deferred(struct arena *a, void *ptr, size_t size) {

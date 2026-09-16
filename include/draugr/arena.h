@@ -170,17 +170,24 @@ struct arena {
 /* ─── Public API ──────────────────────────────────────────────── */
 
 /*
- * Thread safety: arena_create, arena_alloc, arena_free, and arena_destroy
- * are individually safe for concurrent access. arena_clear and arena_compact
- * require external synchronization — no concurrent alloc/free may be in
- * progress when these are called.
+ * Thread safety: arena_create, arena_alloc, arena_alloc_aligned, arena_free,
+ * arena_free_aligned, and arena_destroy are individually safe for concurrent
+ * access. arena_clear and arena_compact require external synchronization — no
+ * concurrent alloc/free may be in progress when these are called.
  */
 struct arena *arena_create(size_t initial_capacity);
 void arena_destroy(struct arena *a);
 
 void *arena_alloc(struct arena *a, size_t size);
+/*
+ * Allocate size bytes aligned to alignment, which must be a nonzero power of
+ * two. This is opt-in: arena_alloc retains its existing allocation layout and
+ * alignment behavior. Free a successful allocation with arena_free_aligned.
+ */
+void *arena_alloc_aligned(struct arena *a, size_t size, size_t alignment);
 void *arena_realloc(struct arena *a, void *ptr, size_t old_size, size_t new_size);
 void arena_free(struct arena *a, void *ptr, size_t size);
+void arena_free_aligned(struct arena *a, void *ptr);
 
 void arena_free_deferred(struct arena *a, void *ptr, size_t size);
 void arena_flush_deferred(struct arena *a);
