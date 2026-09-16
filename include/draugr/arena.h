@@ -66,7 +66,6 @@ struct arena_slab_set {
 struct arena_tcache_bin {
 	void *entries[ARENA_TCACHE_DEPTH];
 	unsigned int count;
-	pthread_mutex_t lock;
 } __attribute__((aligned(ARENA_CACHE_LINE)));
 
 struct arena_tcache {
@@ -116,14 +115,6 @@ struct arena_prefetch_ctl {
     uint8_t prefetch_distance;
 };
 
-/* ─── Adaptive tuner [9] ───────────────────────────────────────── */
-struct arena_tuner {
-	uint8_t freq_thresholds[ARENA_FREQ_COUNT];
-	uint8_t last_tune_epoch;
-	uint32_t hist[64];
-	uint32_t sample_count;
-};
-
 /* ─── Deferred free list (mimalloc-style batched free) ────────── */
 struct arena_deferred_entry {
     void *ptr;
@@ -151,13 +142,10 @@ struct arena {
 
     struct arena_epoch_ctl epoch_ctl;
     struct arena_prefetch_ctl prefetch_ctl;
-    struct arena_tuner tuner;
 
     struct {
-        uint8_t warm_threshold;
         uint8_t enable_prefetch;
         uint8_t enable_thread_cache;
-        uint8_t enable_adaptive_tuning;
     } config;
 
     size_t write_amplification;
@@ -170,10 +158,11 @@ struct arena {
 /* ─── Public API ──────────────────────────────────────────────── */
 
 /*
- * Thread safety: arena_create, arena_alloc, arena_alloc_aligned, arena_free,
- * arena_free_aligned, and arena_destroy are individually safe for concurrent
- * access. arena_clear and arena_compact require external synchronization — no
- * concurrent alloc/free may be in progress when these are called.
+ * Thread safety: arena_alloc, arena_alloc_aligned, arena_free, and
+ * arena_free_aligned are individually safe while the arena remains live.
+ * arena_destroy, arena_clear, arena_compact, deferred-free maintenance, and
+ * any observation requiring a consistent snapshot need external
+ * synchronization with all operations on the same arena.
  */
 struct arena *arena_create(size_t initial_capacity);
 void arena_destroy(struct arena *a);
@@ -185,6 +174,15 @@ void *arena_alloc(struct arena *a, size_t size);
  * alignment behavior. Free a successful allocation with arena_free_aligned.
  */
 void *arena_alloc_aligned(struct arena *a, size_t size, size_t alignment);
+
+/*
+ * For a non-NULL ptr, lifetime operations require the arena that allocated it.
+ * Size-taking operations also require its current allocation size. Each
+ * allocation must be released exactly once unless arena_clear or
+ * arena_destroy invalidates it. Passing a stale pointer, an incorrect size,
+ * a pointer from another arena, or an allocation that was already released is
+ * invalid.
+ */
 void *arena_realloc(struct arena *a, void *ptr, size_t old_size, size_t new_size);
 void arena_free(struct arena *a, void *ptr, size_t size);
 void arena_free_aligned(struct arena *a, void *ptr);

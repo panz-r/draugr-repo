@@ -118,6 +118,101 @@ static void test_concurrent_slab_alloc(void) {
     arena_destroy(a);
 }
 
+struct segment_reuse {
+    struct arena *arena;
+    atomic_bool ready;
+    uintptr_t address;
+};
+
+static uintptr_t write_segment(struct arena *a) {
+    /* Bypass the warm slabs and thread cache. Touch every granule. */
+    unsigned char *p = arena_alloc(a, 256);
+    if (!p) return 0;
+    uintptr_t address = (uintptr_t)p;
+    for (size_t i = 0; i < 256; i += ARENA_SEG_GRANULARITY)
+        ((volatile unsigned char *)p)[i] = 1;
+    arena_free(a, p, 256);
+    return address;
+}
+
+static void *reuse_segment(void *arg) {
+    struct segment_reuse *ctx = arg;
+    /* Schedule reuse without supplying the happens-before edge under test. */
+    while (!atomic_load_explicit(&ctx->ready, memory_order_relaxed)) {}
+    ctx->address = write_segment(ctx->arena);
+    return NULL;
+}
+
+static void test_segment_reuse(void) {
+    struct segment_reuse ctx = {.arena = arena_create(0)};
+    TEST_ASSERT(ctx.arena != NULL, "could not create arena for segment reuse");
+    if (!ctx.arena) return;
+    atomic_init(&ctx.ready, false);
+    pthread_t thread;
+    int rc = pthread_create(&thread, NULL, reuse_segment, &ctx);
+    TEST_ASSERT(rc == 0, "could not start segment reuse worker");
+    if (rc == 0) {
+        uintptr_t first = write_segment(ctx.arena);
+        atomic_store_explicit(&ctx.ready, true, memory_order_relaxed);
+        pthread_join(thread, NULL);
+        TEST_ASSERT(first && ctx.address == first, "expected first-fit segment reuse");
+    }
+    arena_destroy(ctx.arena);
+}
+
+struct cache_race {
+    struct arena *live, *retired, *replacement;
+    atomic_int phase;
+    atomic_bool destroyed;
+    bool ok;
+};
+
+static bool cache_round_trip(struct arena *a) {
+    void *p = arena_alloc(a, 16);
+    if (!p) return false;
+    bool owned = arena_contains(a, p);
+    arena_free(a, p, 16);
+    return owned;
+}
+
+static void *cache_worker(void *arg) {
+    struct cache_race *ctx = arg;
+    /* Put the retiring node ahead of the live one in this thread's list. */
+    ctx->ok = cache_round_trip(ctx->live) && cache_round_trip(ctx->retired);
+    atomic_store(&ctx->phase, 1);
+    while (atomic_load(&ctx->phase) == 1) {}
+    for (unsigned i = 0; i < 4096; ++i)
+        if (!cache_round_trip(ctx->live)) ctx->ok = false;
+    while (!atomic_load(&ctx->destroyed)) {}
+    if (!cache_round_trip(ctx->replacement)) ctx->ok = false;
+    return NULL;
+}
+
+static void test_cross_arena_invalidation(void) {
+    struct cache_race ctx = {
+        .live = arena_create(0), .retired = arena_create(0),
+        .replacement = arena_create(0)
+    };
+    atomic_init(&ctx.phase, 0);
+    atomic_init(&ctx.destroyed, false);
+    pthread_t thread;
+    bool ready = ctx.live && ctx.retired && ctx.replacement;
+    bool started = ready && pthread_create(&thread, NULL, cache_worker, &ctx) == 0;
+    TEST_ASSERT(started, "could not start cross-arena test");
+    if (started) {
+        while (atomic_load(&ctx.phase) != 1) {}
+        atomic_store(&ctx.phase, 2);
+        arena_destroy(ctx.retired);
+        atomic_store(&ctx.destroyed, true);
+        pthread_join(thread, NULL);
+        TEST_ASSERT(ctx.ok, "cache returned memory from a different arena");
+    } else if (ctx.retired) {
+        arena_destroy(ctx.retired);
+    }
+    if (ctx.live) arena_destroy(ctx.live);
+    if (ctx.replacement) arena_destroy(ctx.replacement);
+}
+
 /* ══════════════════════════════════════════════════════════════════
    Main
    ══════════════════════════════════════════════════════════════════ */
@@ -126,6 +221,8 @@ int main(void) {
     printf("=== Arena Concurrent Tests ===\n\n");
 
     test_concurrent_slab_alloc();
+    test_cross_arena_invalidation();
+    test_segment_reuse();
 
     printf("\n=== Results ===\n");
     printf("Tests run: %d\n", tests_run);

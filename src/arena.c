@@ -316,55 +316,92 @@ bool slab_set_contains(struct arena_slab_set *set, void *ptr) {
 
 /* ══════════════════════════════════════════════════════════════════
    THREAD CACHE
-   Per-thread free-list sharding (mimalloc-inspired).
-   Uses pthread_key for truly per-thread caches, linked-list
-   tracked so arena_destroy/arena_clear can flush all.
+   Per-thread free-list sharding. Each thread retains one cache per arena so
+   cached pointers never cross allocator ownership boundaries. A thread scanning
+   its list for one arena can race with destruction of another. Publish
+   vacancy after clearing the bins so only the owning thread can reuse
+   the node, and only after it observes the cleared cache.
    ══════════════════════════════════════════════════════════════════ */
 
 struct tcache_node {
-    struct tcache_node *next;
+    _Atomic(struct arena *) owner;
+    struct tcache_node *thread_next;
+    struct tcache_node *registry_next;
     struct arena_tcache tc;
+};
+
+struct tcache_thread_state {
+    struct tcache_node *nodes;
 };
 
 static pthread_key_t tcache_key;
 static pthread_once_t tcache_key_once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t tcache_list_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct tcache_node *tcache_list;
+static int tcache_key_status;
+static pthread_mutex_t tcache_registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct tcache_node *tcache_registry;
 
-static void tcache_destroy(void *ptr) {
-    struct tcache_node *node = ptr;
-    if (!node) return;
-    for (int b = 0; b < ARENA_TCACHE_BINS; b++)
-        pthread_mutex_destroy(&node->tc.bins[b].lock);
-    pthread_mutex_lock(&tcache_list_lock);
-    struct tcache_node **pp = &tcache_list;
-    while (*pp) {
-        if (*pp == node) { *pp = node->next; break; }
-        pp = &(*pp)->next;
+static void tcache_thread_destroy(void *ptr) {
+    struct tcache_thread_state *state = ptr;
+    if (!state) return;
+
+    pthread_mutex_lock(&tcache_registry_lock);
+    struct tcache_node *node = state->nodes;
+    while (node) {
+        struct tcache_node *next = node->thread_next;
+        struct tcache_node **link = &tcache_registry;
+        while (*link && *link != node)
+            link = &(*link)->registry_next;
+        if (*link == node)
+            *link = node->registry_next;
+        free(node);
+        node = next;
     }
-    pthread_mutex_unlock(&tcache_list_lock);
-    free(node);
+    pthread_mutex_unlock(&tcache_registry_lock);
+    free(state);
 }
 
 static void tcache_key_init_once(void) {
-    pthread_key_create(&tcache_key, tcache_destroy);
+    tcache_key_status = pthread_key_create(&tcache_key, tcache_thread_destroy);
 }
 
 static struct arena_tcache *tcache_get(struct arena *a) {
-    (void)a;
     pthread_once(&tcache_key_once, tcache_key_init_once);
-    struct tcache_node *node = pthread_getspecific(tcache_key);
-    if (ARENA_UNLIKELY(!node)) {
-        node = calloc(1, sizeof(*node));
-        if (!node) return NULL;
-        for (int b = 0; b < ARENA_TCACHE_BINS; b++)
-            pthread_mutex_init(&node->tc.bins[b].lock, NULL);
-        pthread_setspecific(tcache_key, node);
-        pthread_mutex_lock(&tcache_list_lock);
-        node->next = tcache_list;
-        tcache_list = node;
-        pthread_mutex_unlock(&tcache_list_lock);
+    if (tcache_key_status != 0) return NULL;
+    struct tcache_thread_state *state = pthread_getspecific(tcache_key);
+    if (ARENA_UNLIKELY(!state)) {
+        state = calloc(1, sizeof(*state));
+        if (!state) return NULL;
+        if (pthread_setspecific(tcache_key, state) != 0) {
+            free(state);
+            return NULL;
+        }
     }
+
+    struct tcache_node *available = NULL;
+    for (struct tcache_node *node = state->nodes; node;
+         node = node->thread_next) {
+        struct arena *owner = atomic_load_explicit(&node->owner, memory_order_acquire);
+        if (owner == a)
+            return &node->tc;
+        if (!owner && !available)
+            available = node;
+    }
+
+    if (available) {
+        memset(&available->tc, 0, sizeof(available->tc));
+        atomic_store_explicit(&available->owner, a, memory_order_release);
+        return &available->tc;
+    }
+
+    struct tcache_node *node = calloc(1, sizeof(*node));
+    if (!node) return NULL;
+    atomic_init(&node->owner, a);
+    node->thread_next = state->nodes;
+    state->nodes = node;
+    pthread_mutex_lock(&tcache_registry_lock);
+    node->registry_next = tcache_registry;
+    tcache_registry = node;
+    pthread_mutex_unlock(&tcache_registry_lock);
     return &node->tc;
 }
 
@@ -374,53 +411,58 @@ static void *tcache_try_get(struct arena *a, int sc) {
     if (ARENA_UNLIKELY(sc < 0 || sc >= ARENA_TCACHE_BINS)) return NULL;
 
     struct arena_tcache_bin *bin = &tc->bins[sc];
-    pthread_mutex_lock(&bin->lock);
-    if (ARENA_UNLIKELY(bin->count == 0)) {
-        pthread_mutex_unlock(&bin->lock);
-        return NULL;
-    }
+    if (ARENA_UNLIKELY(bin->count == 0)) return NULL;
     bin->count--;
     void *ptr = bin->entries[bin->count];
     bin->entries[bin->count] = NULL;
-    pthread_mutex_unlock(&bin->lock);
     return ptr;
 }
 
-static void tcache_put(struct arena *a, void *ptr, int sc) {
+static bool tcache_put(struct arena *a, void *ptr, int sc) {
     struct arena_tcache *tc = tcache_get(a);
-    if (ARENA_UNLIKELY(!tc)) return;
-    if (ARENA_UNLIKELY(sc < 0 || sc >= ARENA_TCACHE_BINS)) return;
+    if (ARENA_UNLIKELY(!tc)) return false;
+    if (ARENA_UNLIKELY(sc < 0 || sc >= ARENA_TCACHE_BINS)) return false;
 
     struct arena_tcache_bin *bin = &tc->bins[sc];
-    pthread_mutex_lock(&bin->lock);
-    if (ARENA_UNLIKELY(bin->count >= ARENA_TCACHE_DEPTH)) {
-        pthread_mutex_unlock(&bin->lock);
-        return;
-    }
+    if (ARENA_UNLIKELY(bin->count >= ARENA_TCACHE_DEPTH)) return false;
     bin->entries[bin->count] = ptr;
     bin->count++;
-    pthread_mutex_unlock(&bin->lock);
+    return true;
 }
 
-static void tcache_clear(struct arena *a) {
-    (void)a;
-    pthread_mutex_lock(&tcache_list_lock);
-    for (struct tcache_node *n = tcache_list; n; n = n->next) {
-        for (int b = 0; b < ARENA_TCACHE_BINS; b++) {
-            pthread_mutex_lock(&n->tc.bins[b].lock);
-            n->tc.bins[b].count = 0;
-            memset(n->tc.bins[b].entries, 0, sizeof(n->tc.bins[b].entries));
-            pthread_mutex_unlock(&n->tc.bins[b].lock);
-        }
+static void tcache_clear(struct arena *a, bool invalidate) {
+    pthread_mutex_lock(&tcache_registry_lock);
+    for (struct tcache_node *node = tcache_registry; node;
+         node = node->registry_next) {
+        if (node->owner != a) continue;
+        memset(&node->tc, 0, sizeof(node->tc));
+        if (invalidate)
+            atomic_store_explicit(&node->owner, NULL, memory_order_release);
     }
-    pthread_mutex_unlock(&tcache_list_lock);
+    pthread_mutex_unlock(&tcache_registry_lock);
 }
+
+#ifdef DRAUGR_ARENA_TESTING
+size_t arena_test_tcache_node_count(void) {
+    size_t count = 0;
+
+    pthread_mutex_lock(&tcache_registry_lock);
+    for (struct tcache_node *node = tcache_registry; node;
+         node = node->registry_next) {
+        count++;
+    }
+    pthread_mutex_unlock(&tcache_registry_lock);
+
+    return count;
+}
+#endif
 
 /* ══════════════════════════════════════════════════════════════════
    LARGE ALLOCATION TRACKING
    ══════════════════════════════════════════════════════════════════ */
 
 struct sys_alloc_record {
+    const struct arena *owner;
     void *ptr;
     size_t size;
 };
@@ -430,42 +472,62 @@ static size_t sys_alloc_count;
 static size_t sys_alloc_cap;
 static pthread_mutex_t sys_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void sys_alloc_track(void *ptr, size_t size) {
+static bool sys_alloc_track(const struct arena *owner, void *ptr,
+                            size_t size) {
     pthread_mutex_lock(&sys_alloc_lock);
     if (sys_alloc_count >= sys_alloc_cap) {
+        if (sys_alloc_cap > SIZE_MAX / 2) {
+            pthread_mutex_unlock(&sys_alloc_lock);
+            return false;
+        }
         size_t new_cap = sys_alloc_cap == 0 ? 64 : sys_alloc_cap * 2;
+        if (new_cap > SIZE_MAX / sizeof(*sys_alloc_records)) {
+            pthread_mutex_unlock(&sys_alloc_lock);
+            return false;
+        }
         struct sys_alloc_record *new_arr = realloc(sys_alloc_records,
             new_cap * sizeof(struct sys_alloc_record));
-        if (!new_arr) { pthread_mutex_unlock(&sys_alloc_lock); return; }
+        if (!new_arr) {
+            pthread_mutex_unlock(&sys_alloc_lock);
+            return false;
+        }
         sys_alloc_records = new_arr;
         sys_alloc_cap = new_cap;
     }
+    sys_alloc_records[sys_alloc_count].owner = owner;
     sys_alloc_records[sys_alloc_count].ptr = ptr;
     sys_alloc_records[sys_alloc_count].size = size;
     sys_alloc_count++;
     pthread_mutex_unlock(&sys_alloc_lock);
+    return true;
 }
 
-static void sys_alloc_untrack(const void *ptr) {
+static bool sys_alloc_untrack(const struct arena *owner, const void *ptr,
+                              size_t *size) {
     pthread_mutex_lock(&sys_alloc_lock);
     for (size_t i = 0; i < sys_alloc_count; i++) {
-        if (sys_alloc_records[i].ptr == ptr) {
+        if (sys_alloc_records[i].owner == owner &&
+            sys_alloc_records[i].ptr == ptr) {
+            *size = sys_alloc_records[i].size;
             sys_alloc_records[i] = sys_alloc_records[sys_alloc_count - 1];
             sys_alloc_count--;
-            break;
+            pthread_mutex_unlock(&sys_alloc_lock);
+            return true;
         }
     }
     pthread_mutex_unlock(&sys_alloc_lock);
+    return false;
 }
 
-static bool sys_alloc_contains(const void *ptr) {
+static bool sys_alloc_contains(const struct arena *owner, const void *ptr) {
 	pthread_mutex_lock(&sys_alloc_lock);
 	for (size_t i = 0; i < sys_alloc_count; i++) {
 		const struct sys_alloc_record *r = &sys_alloc_records[i];
+		if (r->owner != owner) continue;
 		uintptr_t start = (uintptr_t)r->ptr;
-		uintptr_t end = start + r->size;
 		uintptr_t p = (uintptr_t)ptr;
-		if (p >= start && p < end) {
+		if (r->size <= UINTPTR_MAX - start && p >= start &&
+		    p - start < r->size) {
 			pthread_mutex_unlock(&sys_alloc_lock);
 			return true;
 		}
@@ -474,19 +536,43 @@ static bool sys_alloc_contains(const void *ptr) {
 	return false;
 }
 
-static void *sys_alloc(size_t size) {
+static void sys_alloc_release_owner(const struct arena *owner) {
+    for (;;) {
+        void *ptr = NULL;
+        size_t size = 0;
+
+        pthread_mutex_lock(&sys_alloc_lock);
+        for (size_t i = 0; i < sys_alloc_count; i++) {
+            if (sys_alloc_records[i].owner != owner) continue;
+            ptr = sys_alloc_records[i].ptr;
+            size = sys_alloc_records[i].size;
+            sys_alloc_records[i] = sys_alloc_records[sys_alloc_count - 1];
+            sys_alloc_count--;
+            break;
+        }
+        pthread_mutex_unlock(&sys_alloc_lock);
+
+        if (!ptr) return;
+        (void)munmap(ptr, size);
+    }
+}
+
+static void *sys_alloc(const struct arena *owner, size_t size) {
     void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ptr != MAP_FAILED) {
-        sys_alloc_track(ptr, size);
-        return ptr;
+        if (sys_alloc_track(owner, ptr, size)) return ptr;
+        (void)munmap(ptr, size);
     }
     return NULL;
 }
 
-static void sys_free(void *ptr, size_t size) {
-    sys_alloc_untrack(ptr);
-    if (ptr) munmap(ptr, size);
+static void sys_free(const struct arena *owner, void *ptr) {
+    if (!ptr) return;
+
+    size_t size;
+    if (sys_alloc_untrack(owner, ptr, &size))
+        (void)munmap(ptr, size);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -522,6 +608,8 @@ static void *seg_alloc(struct arena_segment *seg, size_t size) {
 	size_t granularity = ARENA_SEG_GRANULARITY;
 	size_t slots_needed = (size + granularity - 1) / granularity;
 
+	/* Each successful claim acquires the previous user's release of
+	 * that granule. A range can span multiple words and prior owners. */
 	_Atomic uint64_t *bm = seg->hdr.free_bitmap;
 	size_t consecutive = 0;
 	size_t start_slot = 0;
@@ -556,7 +644,7 @@ static void *seg_alloc(struct arena_segment *seg, size_t size) {
 						new_b = old_b & ~(1ULL << b);
 					} while (!atomic_compare_exchange_strong_explicit(
 						&bm[w], &old_b, new_b,
-						memory_order_relaxed, memory_order_relaxed));
+						memory_order_acquire, memory_order_relaxed));
 				}
 
 				uint64_t ctrl = atomic_load_explicit(&seg->hdr.control,
@@ -609,7 +697,7 @@ static bool seg_free(struct arena_segment *seg, void *ptr, size_t size) {
 			new_b = old_b | (1ULL << b);
 	} while (!atomic_compare_exchange_strong_explicit(
 		&seg->hdr.free_bitmap[w], &old_b, new_b,
-		memory_order_relaxed, memory_order_relaxed));
+		memory_order_release, memory_order_relaxed));
 	}
 
 	uint64_t ctrl = atomic_load_explicit(&seg->hdr.control, memory_order_relaxed);
@@ -683,45 +771,6 @@ static inline void prefetch_range(const void *ptr, size_t len) {
     }
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   ADAPTIVE TUNER [9]
-   ══════════════════════════════════════════════════════════════════ */
-
-static void tuner_record(struct arena_tuner *t, size_t size) {
-    int bucket = (int)(size >> 4);
-    if (bucket >= 64) bucket = 63;
-    t->hist[bucket]++;
-    t->sample_count++;
-}
-
-static void tuner_adapt(struct arena *a) {
-    struct arena_tuner *t = &a->tuner;
-    if (t->sample_count < 1024) return;
-
-    uint64_t total_small = 0, total_large = 0;
-    for (int i = 0; i < 8; i++) total_small += t->hist[i];
-    for (int i = 32; i < 64; i++) total_large += t->hist[i];
-
-    uint64_t total = t->sample_count;
-
-    if (total_small * 100 / total > 70) {
-        a->config.warm_threshold = 8;
-    } else if (total_large * 100 / total > 50) {
-        a->config.warm_threshold = 20;
-    } else {
-        a->config.warm_threshold = 10;
-    }
-
-    t->freq_thresholds[ARENA_FREQ_WARM] = a->config.warm_threshold;
-    t->freq_thresholds[ARENA_FREQ_COLD] = (uint8_t)(a->config.warm_threshold * 2);
-
-    uint8_t new_epoch = (uint8_t)(atomic_load_explicit(&a->epoch_ctl.global_epoch, memory_order_relaxed) & 0xFF);
-    t->last_tune_epoch = new_epoch;
-
-    memset(t->hist, 0, sizeof(t->hist));
-    t->sample_count = 0;
-}
-
 /*
  * Opt-in aligned allocations retain the ordinary allocation so arena_free can
  * return it through its existing size-class and segment paths. The header is
@@ -761,10 +810,8 @@ struct arena *arena_create(size_t initial_capacity) {
     struct arena *a = calloc(1, sizeof(struct arena));
     if (!a) return NULL;
 
-    a->config.warm_threshold = 10;
     a->config.enable_prefetch = 1;
     a->config.enable_thread_cache = 1;
-    a->config.enable_adaptive_tuning = 1;
 
 	for (int sc = 0; sc < ARENA_SLAB_SIZES; sc++) {
 		a->arenas[ARENA_FREQ_WARM][sc].u.slabs = calloc(1, sizeof(struct arena_slab_set));
@@ -796,11 +843,6 @@ struct arena *arena_create(size_t initial_capacity) {
 	a->prefetch_ctl.enabled = a->config.enable_prefetch;
     a->prefetch_ctl.prefetch_distance = 2;
 
-    a->tuner.freq_thresholds[ARENA_FREQ_WARM] = a->config.warm_threshold;
-    a->tuner.freq_thresholds[ARENA_FREQ_COLD] = a->config.warm_threshold * 2;
-    a->tuner.last_tune_epoch = 0;
-    a->tuner.sample_count = 0;
-
     return a;
 
 fail:
@@ -816,7 +858,8 @@ void arena_destroy(struct arena *a) {
         free(a->deferred);
     }
 
-    tcache_clear(a);
+    tcache_clear(a, true);
+    sys_alloc_release_owner(a);
 
     for (int sc = 0; sc < ARENA_SLAB_SIZES; sc++) {
         struct arena_slab_set *set = a->arenas[ARENA_FREQ_WARM][sc].u.slabs;
@@ -848,13 +891,6 @@ void arena_destroy(struct arena *a) {
 
 void *arena_alloc(struct arena *a, size_t size) {
     if (ARENA_UNLIKELY(!a || size == 0)) return NULL;
-
-    if (ARENA_LIKELY(a->config.enable_adaptive_tuning)) {
-        tuner_record(&a->tuner, size);
-        if (ARENA_UNLIKELY(a->tuner.sample_count % 4096 == 0)) {
-            tuner_adapt(a);
-        }
-    }
 
     if (ARENA_LIKELY(size <= 128)) {
         int sc = size_to_slab_class(size);
@@ -910,7 +946,7 @@ void *arena_alloc(struct arena *a, size_t size) {
         }
     }
 
-    void *ptr = sys_alloc(size);
+    void *ptr = sys_alloc(a, size);
     if (ptr) {
         atomic_fetch_add_explicit(&a->alloc_count, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&a->alloc_bytes, size, memory_order_relaxed);
@@ -980,19 +1016,8 @@ void arena_free(struct arena *a, void *ptr, size_t size) {
     if (ARENA_LIKELY(size <= 128)) {
         int sc = size_to_slab_class(size);
 
-        if (a->config.enable_thread_cache) {
-            struct arena_tcache *tc = tcache_get(a);
-            if (tc && sc >= 0 && sc < ARENA_TCACHE_BINS) {
-                unsigned int count;
-                pthread_mutex_lock(&tc->bins[sc].lock);
-                count = tc->bins[sc].count;
-                pthread_mutex_unlock(&tc->bins[sc].lock);
-                if (count < ARENA_TCACHE_DEPTH) {
-                    tcache_put(a, ptr, sc);
-                    return;
-                }
-            }
-        }
+        if (a->config.enable_thread_cache && tcache_put(a, ptr, sc))
+            return;
 
         if (sc >= 0 && sc < ARENA_SLAB_SIZES &&
             a->arenas[ARENA_FREQ_WARM][sc].u.slabs) {
@@ -1021,7 +1046,7 @@ void arena_free(struct arena *a, void *ptr, size_t size) {
         }
     }
 
-    sys_free(ptr, size);
+    sys_free(a, ptr);
 }
 
 void arena_free_aligned(struct arena *a, void *ptr) {
@@ -1062,7 +1087,7 @@ void arena_flush_deferred(struct arena *a) {
 void arena_clear(struct arena *a) {
     if (!a) return;
 
-    tcache_clear(a);
+    tcache_clear(a, false);
 
     for (int sc = 0; sc < ARENA_SLAB_SIZES; sc++) {
         struct arena_slab_set *set = a->arenas[ARENA_FREQ_WARM][sc].u.slabs;
@@ -1196,7 +1221,7 @@ bool arena_contains(const struct arena *a, const void *ptr) {
         }
     }
 
-    if (sys_alloc_contains(ptr))
+    if (sys_alloc_contains(a, ptr))
         return true;
 
     return false;

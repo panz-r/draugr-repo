@@ -3,6 +3,7 @@
  */
 
 #include "draugr/arena.h"
+#include "draugr/arena_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -288,6 +289,72 @@ static void test_arena_tcache_cycle(void) {
     arena_destroy(a);
 }
 
+static void test_arena_tcache_node_reuse(void) {
+    printf("Running: %s\n", __func__);
+
+    size_t before = arena_test_tcache_node_count();
+    size_t after_first = before;
+
+    for (int i = 0; i < 8; i++) {
+        struct arena *a = arena_create(0);
+        TEST_ASSERT_PTR(a, "arena_create returned NULL");
+        if (!a) return;
+
+        void *ptr = arena_alloc(a, 16);
+        TEST_ASSERT_PTR(ptr, "small allocation returned NULL");
+        if (ptr) arena_free(a, ptr, 16);
+        arena_destroy(a);
+
+        size_t count = arena_test_tcache_node_count();
+        if (i == 0) {
+            after_first = count;
+            TEST_ASSERT(after_first <= before + 1,
+                        "first arena cycle allocated too many cache nodes");
+        } else {
+            TEST_ASSERT_EQ(count, after_first,
+                           "destroyed arena cache node was not reused");
+        }
+    }
+}
+
+static void test_arena_cache_and_system_ownership(void) {
+    printf("Running: %s\n", __func__);
+
+    struct arena *first = arena_create(0);
+    struct arena *second = arena_create(0);
+    TEST_ASSERT_PTR(first, "first arena_create returned NULL");
+    TEST_ASSERT_PTR(second, "second arena_create returned NULL");
+    if (!first || !second) {
+        arena_destroy(first);
+        arena_destroy(second);
+        return;
+    }
+
+    void *first_small = arena_alloc(first, 16);
+    TEST_ASSERT_PTR(first_small, "first small allocation returned NULL");
+    arena_free(first, first_small, 16);
+
+    void *second_small = arena_alloc(second, 16);
+    TEST_ASSERT_PTR(second_small, "second small allocation returned NULL");
+    TEST_ASSERT_NEQ(second_small, first_small,
+                    "thread cache returned memory owned by another arena");
+    TEST_ASSERT(arena_contains(second, second_small),
+                "second arena should contain its small allocation");
+
+    void *first_large = arena_alloc(first, 8192);
+    TEST_ASSERT_PTR(first_large, "first large allocation returned NULL");
+    TEST_ASSERT(arena_contains(first, first_large),
+                "first arena should contain its large allocation");
+    TEST_ASSERT(!arena_contains(second, first_large),
+                "second arena must not contain another arena's large allocation");
+    arena_free(first, first_large, 8192);
+
+    arena_destroy(first);
+    memset(second_small, 0x5A, 16);
+    arena_free(second, second_small, 16);
+    arena_destroy(second);
+}
+
 static void test_arena_multiple_destroy(void) {
     printf("Running: %s\n", __func__);
 
@@ -339,6 +406,8 @@ int main(void) {
     test_arena_alloc_aligned();
     test_arena_compact();
     test_arena_tcache_cycle();
+    test_arena_tcache_node_reuse();
+    test_arena_cache_and_system_ownership();
     test_arena_multiple_destroy();
     test_arena_null_ops();
 
