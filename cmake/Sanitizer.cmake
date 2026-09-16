@@ -28,11 +28,6 @@ if(ENABLE_TSAN)
     list(APPEND DRAUGR_SANITIZER_COMPILE_FLAGS
         -fsanitize=thread
         -fno-omit-frame-pointer)
-    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
-        # GCC warns that the htc atomic fences are not instrumented by TSan;
-        # keep that diagnostic visible without turning it into a build error.
-        list(APPEND DRAUGR_SANITIZER_COMPILE_FLAGS -Wno-error=tsan)
-    endif()
     list(APPEND DRAUGR_SANITIZER_LINK_FLAGS -fsanitize=thread)
     set(DRAUGR_SANITIZER_ENABLED ON)
 endif()

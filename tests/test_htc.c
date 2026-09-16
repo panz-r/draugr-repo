@@ -485,6 +485,13 @@ static void test_seq_guard(void) {
     htc_bucket_seq_end(&m, g);
     assert(!(atomic_load_explicit(&m.seq, memory_order_relaxed) & HTC_SEQ_BUSY));
     assert(atomic_load_explicit(&m.seq, memory_order_relaxed) == 2);
+
+    atomic_store_explicit(&m.seq, 42, memory_order_relaxed);
+    g = htc_bucket_seq_begin(&m);
+    assert(g.old_seq == 42);
+    assert(atomic_load_explicit(&m.seq, memory_order_relaxed) == 43);
+    htc_bucket_seq_end(&m, g);
+    assert(atomic_load_explicit(&m.seq, memory_order_relaxed) == 44);
     PASS();
 }
 

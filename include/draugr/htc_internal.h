@@ -206,10 +206,9 @@ typedef struct __attribute__((aligned(16))) {
  *   Reader validates: s0 ACQUIRE, scan, s1 ACQUIRE; if s0==s1,
  *   writes between are invisible, confirming consistent snapshot.
  *
- * bucket.seq STORE (begin):
- *   RELEASE (old|BUSY) — paired with reader's ACQUIRE.  Reader
- *   sees BUSY and retries, ensuring no partial-write observation.
- *   ACQ_REL fence between BUSY store and slot writes.
+ * bucket.seq RMW (begin):
+ *   ACQ_REL fetch-or claims BUSY and prevents later bucket mutations
+ *   from preceding that publication.  Readers that see BUSY retry.
  *
  * bucket.seq STORE (end):
  *   RELEASE (old+2) — pairs with reader's ACQUIRE.  Reader sees
@@ -787,18 +786,16 @@ static inline void htc_spin_unlock(htc_spinlock_t *lk) {
  * ============================================================================ */
 
 static inline htc_seq_guard_t htc_bucket_seq_begin(htc_bucket_meta_t *m) {
-    uint32_t old = atomic_load_explicit(&m->seq, memory_order_relaxed);
-    while (old & HTC_SEQ_BUSY) {
+    for (;;) {
+        uint32_t old = atomic_fetch_or_explicit(&m->seq, HTC_SEQ_BUSY,
+                                                HTC_MO_ACQ_REL);
+        if (!(old & HTC_SEQ_BUSY))
+            return (htc_seq_guard_t){ .old_seq = old };
         htc_cpu_relax();
-        old = atomic_load_explicit(&m->seq, HTC_MO_ACQUIRE);
     }
-    atomic_store_explicit(&m->seq, old | HTC_SEQ_BUSY, HTC_MO_RELEASE);
-    atomic_thread_fence(HTC_MO_ACQ_REL);
-    return (htc_seq_guard_t){ .old_seq = old };
 }
 
 static inline void htc_bucket_seq_end(htc_bucket_meta_t *m, htc_seq_guard_t g) {
-    atomic_thread_fence(HTC_MO_RELEASE);
     uint32_t new_seq = (g.old_seq + 2u) & ~HTC_SEQ_BUSY;
 #ifdef HTC_TEST_SMALL_SEQ_BITS
     new_seq &= (1u << HTC_TEST_SMALL_SEQ_BITS) - 1;
