@@ -13,6 +13,14 @@ include(CheckCCompilerFlag)
 # ─── Library target ──────────────────────────────────────────────────
 option(ENABLE_ASAN "Enable Address Sanitizer" OFF)
 option(
+    ENABLE_UBSAN
+    "Enable Undefined Behavior Sanitizer"
+    OFF)
+option(
+    ENABLE_TSAN
+    "Enable Thread Sanitizer"
+    OFF)
+option(
     ENABLE_COVERAGE
     "Enable GCC/Clang source coverage instrumentation"
     OFF)
@@ -22,6 +30,8 @@ option(
     HT_ECRD_TELEMETRY
     "Enable optional E-CRD telemetry and formatting APIs"
     OFF)
+
+include(Sanitizer)
 
 # Warnings as errors — target-scoped so they don't leak to subdirectories
 add_library(draugr STATIC
@@ -36,17 +46,14 @@ target_compile_options(draugr PRIVATE
     -Wall -Wextra -Wunused -Werror -pedantic
 )
 
+draugr_apply_sanitizer_compile(draugr)
+
 if(ENABLE_COVERAGE)
     target_compile_options(draugr PRIVATE -O0 -g --coverage)
     target_link_options(draugr INTERFACE --coverage)
 endif()
 
 target_link_libraries(draugr PRIVATE m)
-
-if(ENABLE_ASAN)
-    target_compile_options(draugr PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-    target_link_options(draugr PRIVATE -fsanitize=address)
-endif()
 
 # Compiler support alone does not establish the deployment CPU's ISA.
 option(DRAUGR_ARENA_AVX2 "Require AVX2 for the x86-64 arena bitmap scan" OFF)
@@ -93,6 +100,11 @@ target_include_directories(draugr
 
 # ─── Benchmark targets ─────────────────────────────────────────────
 option(BUILD_BENCHMARKS "Build benchmarks" ON)
+
+if(DRAUGR_SANITIZER_ENABLED AND BUILD_BENCHMARKS)
+    message(FATAL_ERROR
+        "Sanitized builds require BUILD_BENCHMARKS=OFF; benchmarks are not instrumented")
+endif()
 
 # Declare the test option before benchmarks register CTest entries.
 option(BUILD_TESTS "Build tests" ON)

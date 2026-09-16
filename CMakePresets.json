@@ -47,7 +47,8 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
-        "ENABLE_ASAN": "ON"
+        "ENABLE_ASAN": "ON",
+        "BUILD_BENCHMARKS": "OFF"
       }
     },
 
@@ -71,10 +72,35 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
         "ENABLE_ASAN": "ON",
-        "DRAUGR_USE_MALLOC": "ON"
+        "DRAUGR_USE_MALLOC": "ON",
+        "BUILD_BENCHMARKS": "OFF"
       }
     },
 
+    {
+      "name": "tsan",
+      "displayName": "TSan",
+      "description": "ThreadSanitizer build for externally synchronized concurrency tests",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
+        "BUILD_BENCHMARKS": "OFF",
+        "ENABLE_TSAN": "ON"
+      }
+    },
+    {
+      "name": "ubsan",
+      "displayName": "UBSan",
+      "description": "UndefinedBehaviorSanitizer build",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O1 -g",
+        "BUILD_BENCHMARKS": "OFF",
+        "ENABLE_UBSAN": "ON"
+      }
+    },
     {
       "name": "coverage",
       "displayName": "Coverage",
@@ -119,6 +145,14 @@
       "configurePreset": "malloc-asan"
     },
     {
+      "name": "tsan",
+      "configurePreset": "tsan"
+    },
+    {
+      "name": "ubsan",
+      "configurePreset": "ubsan"
+    },
+    {
       "name": "coverage",
       "configurePreset": "coverage"
     },
@@ -160,6 +194,20 @@
     {
       "name": "malloc-asan",
       "configurePreset": "malloc-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "ubsan",
+      "configurePreset": "ubsan",
       "output": {
         "outputOnFailure": true
       }
