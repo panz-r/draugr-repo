@@ -779,9 +779,62 @@ static void test_grow_cache_safety(void) {
     PASS();
 }
 
-/* ─── Grow stash preservation test (Q9) ─────────────────────── */
+static bool first_generation_stash_entry(const htc_table_gen_t *gen,
+                                         uint64_t *hash,
+                                         uint64_t *value)
+{
+    for (uint32_t shard = 0; shard < gen->shard_count; shard++) {
+        for (uint32_t slot = 0; slot < HTC_STASH_MAX; slot++) {
+            uint64_t word = atomic_load_explicit(
+                &gen->stashes[shard].slots[slot], memory_order_acquire);
+            if (!htc_slot_live(word)) continue;
+            htc_record_t *record = htc_arena_ptr(
+                gen->arena, htc_slot_index(word));
+            *hash = atomic_load_explicit(&record->identity_hash,
+                                         memory_order_acquire);
+            *value = atomic_load_explicit(&record->user_value,
+                                          memory_order_acquire);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void force_generation_stash_entry(htc_table_t *table,
+                                         uint64_t hash,
+                                         uint64_t value)
+{
+    htc_table_gen_t *gen = atomic_load_explicit(
+        &table->current_gen, memory_order_acquire);
+    uint64_t placement = htc_placement_hash(hash, gen->seed);
+    uint32_t primary = (uint32_t)(placement & gen->bucket_mask);
+    uint32_t shard = htc_shard_of(primary, gen->shard_count);
+    uint32_t index = htc_arena_alloc(table->arena, hash, placement, value);
+    assert(index != UINT32_MAX);
+    uint64_t word = htc_slot_pack(index, htc_tag16(placement),
+                                  HTC_STATE_LIVE, false);
+    assert(htc_stash_insert(&gen->stashes[shard], word) >= 0);
+    atomic_fetch_add_explicit(&table->size, 1, memory_order_relaxed);
+}
+
+static void force_generation_overflow_entry(htc_table_t *table,
+                                            uint64_t hash,
+                                            uint64_t value)
+{
+    htc_table_gen_t *gen = atomic_load_explicit(
+        &table->current_gen, memory_order_acquire);
+    uint64_t placement = htc_placement_hash(hash, gen->seed);
+    uint32_t index = htc_arena_alloc(table->arena, hash, placement, value);
+    assert(index != UINT32_MAX);
+    uint64_t word = htc_slot_pack(index, htc_tag16(placement),
+                                  HTC_STATE_LIVE, false);
+    assert(htc_stash_insert(&gen->overflow, word) >= 0);
+    atomic_fetch_add_explicit(&table->size, 1, memory_order_relaxed);
+}
+
+/* ─── Grow/reseed stash preservation test (Q9) ──────────────── */
 static void test_grow_stash_preserve(void) {
-    TEST("grow stash preservation");
+    TEST("grow/reseed stash preservation");
     htc_config_t cfg = {8, 0.95, 0, HTC_CFG_DISABLE_FRONT_CACHE};
     htc_table_t *t = htc_create(&cfg);
 
@@ -790,8 +843,27 @@ static void test_grow_stash_preserve(void) {
     for (int i = 0; i < N; i++)
         assert(htc_insert(t, (uint64_t)i << 32, (uint64_t)i) == HTC_OK);
 
-    /* Trigger grow */
-    htc_grow(t, false);
+    force_generation_stash_entry(t, UINT64_C(0xfedcba9876543210),
+                                  UINT64_C(0x123456789abcdef0));
+
+    htc_table_gen_t *before = atomic_load_explicit(
+        &t->current_gen, memory_order_acquire);
+    uint64_t stashed_hash = 0;
+    uint64_t stashed_value = 0;
+    assert(first_generation_stash_entry(before, &stashed_hash,
+                                         &stashed_value));
+    uint64_t old_seed = before->seed;
+    uint64_t old_checksum = htc_debug_checksum(t);
+    size_t old_size = htc_size(t);
+
+    /* Reseeding changes tags and shard selection, so every stash entry
+     * must be rebuilt into generation-owned storage. */
+    assert(htc_grow(t, true) == HTC_OK);
+    htc_table_gen_t *after = atomic_load_explicit(
+        &t->current_gen, memory_order_acquire);
+    assert(after->seed != old_seed);
+    assert(htc_debug_checksum(t) == old_checksum);
+    assert(htc_size(t) == old_size);
 
     /* All entries still findable */
     for (int i = 0; i < N; i++) {
@@ -804,7 +876,102 @@ static void test_grow_stash_preserve(void) {
     assert(htc_debug_check_ctrl(t) == 0);
     assert(htc_debug_live_count(t) == htc_size(t));
 
+    uint64_t out = 0;
+    assert(htc_find(t, stashed_hash, &out) == HTC_OK);
+    assert(out == stashed_value);
+    assert(htc_upsert(t, stashed_hash, UINT64_C(0xfeedface)) == HTC_OK);
+    assert(htc_find(t, stashed_hash, &out) == HTC_OK);
+    assert(out == UINT64_C(0xfeedface));
+    assert(htc_remove(t, stashed_hash) == HTC_OK);
+    assert(htc_find(t, stashed_hash, NULL) == HTC_ERR_NOT_FOUND);
+    assert(htc_size(t) == old_size - 1);
+    uint32_t faults = htc_debug_verify_all(t);
+    if (faults != 0)
+        fprintf(stderr, "  reseed stash verification faults=0x%x\n", faults);
+    assert(faults == 0);
+
     htc_destroy(t);
+    PASS();
+}
+
+static void test_lazy_resize_stash_preserve(void)
+{
+    TEST("lazy resize stash preservation");
+    htc_config_t cfg = {8, 0.95, 0, HTC_CFG_DISABLE_FRONT_CACHE};
+    htc_table_t *t = htc_create(&cfg);
+    enum { N = 40 };
+
+    for (int i = 0; i < N; i++)
+        assert(htc_insert(t, (uint64_t)i << 32, (uint64_t)i) == HTC_OK);
+
+    force_generation_stash_entry(t, UINT64_C(0xfedcba9876543210),
+                                  UINT64_C(0x123456789abcdef0));
+
+    htc_table_gen_t *before = atomic_load_explicit(
+        &t->current_gen, memory_order_acquire);
+    uint64_t stashed_hash = 0;
+    uint64_t stashed_value = 0;
+    assert(first_generation_stash_entry(before, &stashed_hash,
+                                         &stashed_value));
+    uint64_t checksum = htc_debug_checksum(t);
+    uint32_t old_buckets = before->num_buckets;
+
+    assert(htc_resize_start(t, old_buckets * 2));
+    assert(htc_debug_checksum(t) == checksum);
+
+    /* The eagerly copied stash entry exists in both generations until the
+     * old generation is retired.  Removal must clear the old reference so
+     * record-index reuse cannot make an unpublished record visible. */
+    assert(htc_remove(t, stashed_hash) == HTC_OK);
+    assert(htc_find(t, stashed_hash, NULL) == HTC_ERR_NOT_FOUND);
+    assert(htc_insert(t, stashed_hash, stashed_value) == HTC_OK);
+    uint64_t observed = 0;
+    assert(htc_find(t, stashed_hash, &observed) == HTC_OK);
+    assert(observed == stashed_value);
+
+    htc_table_gen_t *current = atomic_load_explicit(
+        &t->current_gen, memory_order_acquire);
+    for (uint32_t chunk = 0; chunk < current->chunk_count; chunk++)
+        htc_migrate_chunk(t, chunk);
+    htc_resize_finish(t);
+
+    for (int i = 0; i < N; i++) {
+        uint64_t out = 0;
+        assert(htc_find(t, (uint64_t)i << 32, &out) == HTC_OK);
+        assert(out == (uint64_t)i);
+    }
+    assert(htc_find(t, stashed_hash, &observed) == HTC_OK);
+    assert(observed == stashed_value);
+    assert(htc_debug_verify_all(t) == 0);
+
+    htc_destroy(t);
+    PASS();
+}
+
+static void test_generation_overflow_duplicate_check(void)
+{
+    TEST("generation overflow duplicate check");
+    htc_config_t cfg = {
+        .initial_buckets = 8,
+        .max_load_factor = 1.0,
+        .flags = HTC_CFG_DISABLE_FRONT_CACHE,
+    };
+    htc_table_t *table = htc_create(&cfg);
+    assert(table != NULL);
+    const uint64_t hash = UINT64_C(0x9f27d4a16b3ce805);
+    const uint64_t value = UINT64_C(0x1020304050607080);
+    force_generation_overflow_entry(table, hash, value);
+    size_t size = htc_size(table);
+
+    assert(htc_insert(table, hash, UINT64_C(0xaaaaaaaaaaaaaaaa)) ==
+           HTC_ERR_DUPLICATE);
+    assert(htc_size(table) == size);
+    uint64_t observed = 0;
+    assert(htc_find(table, hash, &observed) == HTC_OK);
+    assert(observed == value);
+    assert(htc_debug_verify_all(table) == 0);
+
+    htc_destroy(table);
     PASS();
 }
 
@@ -1778,9 +1945,9 @@ static void test_bfs_before_stash(void) {
      * (proving BFS was attempted for some inserts that couldn't find
      * a path within budget, falling back to stash) */
     htc_table_gen_t *g = atomic_load_explicit(&t->current_gen, memory_order_acquire);
-    if (g && g->shards) {
+    if (g && g->stashes) {
         for (uint32_t si = 0; si < g->shard_count; si++) {
-            const htc_stash_t *ss = &g->shards[si].stash;
+            const htc_stash_t *ss = &g->stashes[si];
             for (uint32_t ei = 0; ei < HTC_STASH_MAX; ei++) {
                 uint64_t w = atomic_load_explicit(&ss->slots[ei], memory_order_acquire);
                 if (htc_slot_live(w)) stash_count++;
@@ -2566,6 +2733,8 @@ int run_htc_phase1_tests(void) {
     test_grow_cache_safety();
     /* Grow stash preservation */
     test_grow_stash_preserve();
+    test_lazy_resize_stash_preserve();
+    test_generation_overflow_duplicate_check();
     /* Grow failure injection / rollback */
     test_grow_failure_injection();
     /* Upsert under delete */

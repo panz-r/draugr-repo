@@ -26,6 +26,22 @@
 
 static uint64_t hash_seq(int i) { return (uint64_t)i * 0x9e3779b97f4a7c15ULL; }
 
+static void force_stash_entry(htc_table_t *table, uint64_t hash,
+                              uint64_t value)
+{
+    htc_table_gen_t *gen = atomic_load_explicit(
+        &table->current_gen, memory_order_acquire);
+    uint64_t placement = htc_placement_hash(hash, gen->seed);
+    uint32_t primary = (uint32_t)(placement & gen->bucket_mask);
+    uint32_t shard = htc_shard_of(primary, gen->shard_count);
+    uint32_t index = htc_arena_alloc(table->arena, hash, placement, value);
+    assert(index != UINT32_MAX);
+    uint64_t word = htc_slot_pack(index, htc_tag16(placement),
+                                  HTC_STATE_LIVE, false);
+    assert(htc_stash_insert(&gen->stashes[shard], word) >= 0);
+    atomic_fetch_add_explicit(&table->size, 1, memory_order_relaxed);
+}
+
 typedef struct {
     htc_epoch_ctl_t *epoch;
     _Atomic unsigned *ready;
@@ -547,6 +563,71 @@ static void test_migration_lazy_stress(void) {
     PASS();
 }
 
+typedef struct {
+    htc_table_t *table;
+    uint64_t hash;
+    uint64_t value;
+    _Atomic bool *stop;
+    _Atomic unsigned *ready;
+    _Atomic unsigned *failures;
+} stash_reseed_reader_arg_t;
+
+static void *stash_reseed_reader(void *opaque)
+{
+    stash_reseed_reader_arg_t *arg = (stash_reseed_reader_arg_t *)opaque;
+    atomic_fetch_add_explicit(arg->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(arg->stop, memory_order_acquire)) {
+        uint64_t value = 0;
+        if (htc_find(arg->table, arg->hash, &value) != HTC_OK ||
+            value != arg->value)
+            atomic_fetch_add_explicit(arg->failures, 1,
+                                      memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void test_stash_readers_during_reseed(void)
+{
+    TEST("stash readers during reseed");
+    htc_config_t cfg = {
+        .initial_buckets = 8,
+        .max_load_factor = 1.0,
+        .flags = HTC_CFG_DISABLE_FRONT_CACHE,
+    };
+    htc_table_t *table = htc_create(&cfg);
+    assert(table != NULL);
+    const uint64_t hash = UINT64_C(0xfedcba9876543210);
+    const uint64_t value = UINT64_C(0x123456789abcdef0);
+    force_stash_entry(table, hash, value);
+
+    _Atomic bool stop = false;
+    _Atomic unsigned ready = 0;
+    _Atomic unsigned failures = 0;
+    stash_reseed_reader_arg_t arg = {
+        table, hash, value, &stop, &ready, &failures,
+    };
+    pthread_t readers[4];
+    for (size_t i = 0; i < 4; i++)
+        assert(pthread_create(&readers[i], NULL,
+                              stash_reseed_reader, &arg) == 0);
+
+    while (atomic_load_explicit(&ready, memory_order_acquire) != 4)
+        htc_cpu_relax();
+
+    assert(htc_grow(table, true) == HTC_OK);
+    atomic_store_explicit(&stop, true, memory_order_release);
+    for (size_t i = 0; i < 4; i++)
+        assert(pthread_join(readers[i], NULL) == 0);
+
+    assert(atomic_load_explicit(&failures, memory_order_relaxed) == 0);
+    uint64_t observed = 0;
+    assert(htc_find(table, hash, &observed) == HTC_OK);
+    assert(observed == value);
+    assert(htc_debug_verify_all(table) == 0);
+    htc_destroy(table);
+    PASS();
+}
+
 /* ─── Long-running churn stress (Battery 10/11) ─────────────── */
 typedef struct {
     htc_table_t *t;
@@ -604,6 +685,7 @@ int main(void) {
     test_stress_multithreaded();      /* stress */
     test_bfs_concurrent();            /* BFS */
     test_migration_lazy_stress();     /* lazy */
+    test_stash_readers_during_reseed();
     test_churn_stress();              /* churn */
 
     printf("htc concurrency PASS (%d/%d)\n", tests_passed, tests_total);

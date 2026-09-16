@@ -118,7 +118,7 @@ typedef struct __attribute__((aligned(16))) {
  *   RETIRED (on epoch retire_gen list)
  *     │
  *     ▼ (epoch_collect: retire_epoch < min_ep)
- *   FREED (meta+buckets+migrated_bitmap freed, gen struct freed)
+ *   FREED (buckets, metadata, stashes, bitmap, and gen struct freed)
  *
  * Thread epoch lifecycle:
  *   UNPINNED
@@ -364,9 +364,9 @@ typedef struct {
 } htc_arena_t;
 _Static_assert(sizeof(htc_arena_t) == 56, "htc_arena_t layout changed; review packing");
 
-/* Stash: per-shard overflow, fixed at HTC_STASH_MAX entries.
- * Uses an embedded array so lock-free readers never see a dangling
- * pointer from concurrent reallocation. */
+/* Stash: fixed-size generation-owned overflow for one shard.
+ * The embedded slots remain stable for the lifetime of their generation,
+ * so lock-free readers never observe a dangling array during resize. */
 #define HTC_STASH_MIN      4
 #define HTC_STASH_DEFAULT  8
 #define HTC_STASH_MAX     32
@@ -400,7 +400,6 @@ typedef struct {
 /* ─── Shard: one per shard, covers a range of buckets ───── */
 typedef struct __attribute__((aligned(64))) {
     htc_spinlock_t  lock;
-    htc_stash_t     stash;
     htc_arena_t     arena;          /* per-shard record allocator */
     uint32_t        bucket_begin;
     uint32_t        bucket_count;
@@ -488,6 +487,7 @@ typedef struct htc_table_gen {
     htc_bucket_meta_t *meta;
     htc_arena_t       *arena;      /* per-shard arena access via htc_shard_arena() */
     htc_shard_t       *shards;
+    htc_stash_t       *stashes;    /* generation-owned, one per shard */
     htc_stash_t        overflow;
     _Atomic uint64_t  *migrated_bitmap;
     uint64_t           seed;       /* placement seed for this generation */
