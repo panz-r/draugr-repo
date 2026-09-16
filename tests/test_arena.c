@@ -184,6 +184,53 @@ static void test_arena_clear(void) {
     arena_destroy(a);
 }
 
+static void test_arena_clear_reclaims_allocation_classes(void) {
+    printf("Running: %s\n", __func__);
+
+    struct arena *a = arena_create(0);
+    TEST_ASSERT_PTR(a, "arena_create returned NULL");
+    if (!a) return;
+
+    void *large = arena_alloc(a, 8192);
+    void *deferred = arena_alloc(a, 16);
+    TEST_ASSERT_PTR(large, "large allocation returned NULL");
+    TEST_ASSERT_PTR(deferred, "deferred allocation returned NULL");
+    if (!large || !deferred) {
+        arena_destroy(a);
+        return;
+    }
+
+    TEST_ASSERT(arena_contains(a, large),
+                "arena should contain its large allocation");
+    arena_free_deferred(a, deferred, 16);
+    arena_clear(a);
+    TEST_ASSERT(!arena_contains(a, large),
+                "clear should release the large allocation mapping");
+
+    void *live[ARENA_SLAB_SLOTS];
+    for (size_t i = 0; i < ARENA_SLAB_SLOTS; i++) {
+        live[i] = arena_alloc(a, 16);
+        TEST_ASSERT_PTR(live[i], "slab allocation after clear returned NULL");
+    }
+
+    arena_flush_deferred(a);
+    void *next = arena_alloc(a, 16);
+    TEST_ASSERT_PTR(next, "allocation after deferred flush returned NULL");
+    if (next) {
+        bool duplicate = false;
+        for (size_t i = 0; i < ARENA_SLAB_SLOTS; i++) {
+            if (next == live[i]) {
+                duplicate = true;
+                break;
+            }
+        }
+        TEST_ASSERT(!duplicate,
+                    "clear left a deferred pointer that duplicated a live slot");
+    }
+
+    arena_destroy(a);
+}
+
 static void test_arena_stress(void) {
     printf("Running: %s\n", __func__);
 
@@ -401,6 +448,7 @@ int main(void) {
     test_arena_realloc();
     test_arena_stats();
     test_arena_clear();
+    test_arena_clear_reclaims_allocation_classes();
     test_arena_stress();
     test_arena_zero_size();
     test_arena_alloc_aligned();

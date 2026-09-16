@@ -191,6 +191,7 @@ void arena_free_aligned(struct arena *a, void *ptr);
 void arena_free_deferred(struct arena *a, void *ptr, size_t size);
 void arena_flush_deferred(struct arena *a);
 
+/* Invalidate all allocations, discard deferred frees, and release mappings. */
 void arena_clear(struct arena *a);
 void arena_compact(struct arena *a, int freq);
 

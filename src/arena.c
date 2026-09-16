@@ -1090,7 +1090,9 @@ void arena_flush_deferred(struct arena *a) {
 void arena_clear(struct arena *a) {
     if (!a) return;
 
+    if (a->deferred) a->deferred->count = 0;
     tcache_clear(a, false);
+    sys_alloc_release_owner(a);
 
     for (int sc = 0; sc < ARENA_SLAB_SIZES; sc++) {
         struct arena_slab_set *set = a->arenas[ARENA_FREQ_WARM][sc].u.slabs;
