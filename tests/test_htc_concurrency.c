@@ -26,6 +26,55 @@
 
 static uint64_t hash_seq(int i) { return (uint64_t)i * 0x9e3779b97f4a7c15ULL; }
 
+typedef struct {
+    htc_epoch_ctl_t *epoch;
+    _Atomic unsigned *ready;
+    _Atomic unsigned *successes;
+    _Atomic bool *release;
+} epoch_slot_arg_t;
+
+static void *epoch_slot_worker(void *arg)
+{
+    epoch_slot_arg_t *a = (epoch_slot_arg_t *)arg;
+    uint64_t epoch = htc_epoch_pin(a->epoch);
+    if (epoch != 0)
+        atomic_fetch_add_explicit(a->successes, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(a->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(a->release, memory_order_acquire))
+        htc_cpu_relax();
+    if (epoch != 0) htc_epoch_unpin(a->epoch);
+    return NULL;
+}
+
+static void test_epoch_slot_exhaustion(void)
+{
+    TEST("epoch slots are unique and exhaustion is reported");
+    htc_epoch_ctl_t epoch = {0};
+    atomic_init(&epoch.global_epoch, 1);
+    _Atomic unsigned ready = 0;
+    _Atomic unsigned successes = 0;
+    _Atomic bool release = false;
+    pthread_t threads[HTC_EPOCH_MAX_THREADS + 1];
+    epoch_slot_arg_t arg = {&epoch, &ready, &successes, &release};
+
+    for (unsigned i = 0; i < HTC_EPOCH_MAX_THREADS + 1; i++)
+        assert(pthread_create(&threads[i], NULL,
+                              epoch_slot_worker, &arg) == 0);
+    while (atomic_load_explicit(&ready, memory_order_acquire)
+           != HTC_EPOCH_MAX_THREADS + 1)
+        htc_cpu_relax();
+
+    assert(atomic_load_explicit(&successes, memory_order_relaxed)
+           == HTC_EPOCH_MAX_THREADS);
+    atomic_store_explicit(&release, true, memory_order_release);
+    for (unsigned i = 0; i < HTC_EPOCH_MAX_THREADS + 1; i++)
+        assert(pthread_join(threads[i], NULL) == 0);
+    for (unsigned i = 0; i < HTC_EPOCH_MAX_THREADS; i++)
+        assert(atomic_load_explicit(&epoch.thread_epoch[i],
+                                    memory_order_relaxed) == 0);
+    PASS();
+}
+
 /* ─── C1: Upsert concurrent with grow ─────────────────────────── */
 
 typedef struct {
@@ -545,6 +594,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("htc concurrency tests:\n");
 
+    test_epoch_slot_exhaustion();
     test_upsert_concurrent_grow();    /* C1 */
     test_find_scoped_epoch_race();    /* C2 */
     test_remove_oldgen_race();        /* C3 */

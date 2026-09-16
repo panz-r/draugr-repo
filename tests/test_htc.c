@@ -505,8 +505,22 @@ static void test_epoch_pin_unpin(void) {
     uint64_t e = htc_epoch_pin(&ep);
     assert(e == 1);
     assert(atomic_load_explicit(&ep.thread_epoch[0], memory_order_relaxed) == 1);
+
+    /* Nested pins on one controller share the outer lease. */
+    assert(htc_epoch_pin(&ep) == 1);
+    htc_epoch_unpin(&ep);
+    assert(atomic_load_explicit(&ep.thread_epoch[0],
+                                memory_order_relaxed) == 1);
+
+    /* A thread cannot nest protection for an unrelated controller. */
+    htc_epoch_ctl_t other = {0};
+    atomic_store_explicit(&other.global_epoch, 1, memory_order_relaxed);
+    assert(htc_epoch_pin(&other) == 0);
+
     htc_epoch_unpin(&ep);
     assert(atomic_load_explicit(&ep.thread_epoch[0], memory_order_relaxed) == 0);
+    assert(htc_epoch_pin(&other) == 1);
+    htc_epoch_unpin(&other);
     PASS();
 }
 
@@ -2455,13 +2469,11 @@ static void test_reader_during_arena_expansion(void) {
     uint64_t first_hash = 42;
     assert(htc_insert(t, first_hash, 100) == HTC_OK);
 
-    /* Force arena expansion by inserting many more entries.
-     * The arena expands internally (htc_arena_alloc → realloc when full). */
-    for (int i = 0; i < 500; i++)
+    /* Cross a block boundary so the arena appends another stable page. */
+    for (int i = 0; i < (int)HTC_ARENA_BLOCK_SIZE + 500; i++)
         (void)htc_insert(t, (uint64_t)(1000 + i), (uint64_t)i);
 
-    /* The first entry must still be findable — proving its idx remained
-     * valid through arena reallocations. */
+    /* The first entry must still resolve through the same arena index. */
     uint64_t out;
     assert(htc_find(t, first_hash, &out) == HTC_OK);
     assert(out == 100);
@@ -2471,33 +2483,26 @@ static void test_reader_during_arena_expansion(void) {
     PASS();
 }
 
-/* Test that htc_epoch_retire safely falls back to synchronous free
- * when malloc for the retire node fails.  (Battery 27 §17) */
-static void test_retire_sync_fallback(void) {
-    TEST("retire synchronous-free fallback on malloc failure");
+/* Failed retirement leaves an unreachable record quarantined rather than
+ * reusing it while a reader could still hold its arena index. */
+static void test_retire_failure_quarantines(void) {
+    TEST("retire failure quarantines record");
     htc_config_t cfg = {2, 0.99, 0, HTC_CFG_DISABLE_FRONT_CACHE};
     htc_table_t *t = htc_create(&cfg);
     assert(t);
 
-    /* Insert and remove entries to exercise epoch retire */
-    for (int i = 0; i < 5; i++)
-        assert(htc_insert(t, (uint64_t)i, (uint64_t)i) == HTC_OK);
-    for (int i = 0; i < 5; i++)
-        assert(htc_remove(t, (uint64_t)i) == HTC_OK);
-
-    /* After all removes, entries should not be findable */
-    for (int i = 0; i < 5; i++) {
-        uint64_t out;
-        assert(htc_find(t, (uint64_t)i, &out) == HTC_ERR_NOT_FOUND);
-    }
-
-    /* No invariant violations */
-    assert(htc_debug_verify_all(t) == 0);
+    uint32_t idx = htc_arena_alloc(t->arena, 7, 11, 13);
+    assert(idx != UINT32_MAX);
+    assert(!htc_epoch_retire(NULL, t->arena, idx));
+    htc_record_t *record = htc_arena_ptr(t->arena, idx);
+    assert(atomic_load_explicit(&record->identity_hash,
+                                memory_order_acquire) == 7);
+    assert(t->arena->free_count == 0);
 
     htc_destroy(t);
     PASS();
 }
-#endif /* !DRAUGR_USE_MALLOC -- test_bfs_before_stash..test_retire_sync_fallback */
+#endif /* !DRAUGR_USE_MALLOC -- test_bfs_before_stash..test_retire_failure_quarantines */
 
 int run_htc_phase1_tests(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -2653,7 +2658,7 @@ int run_htc_phase1_tests(void) {
     /* Battery 27: grow allocation failure atomicity */
     test_grow_allocation_failure();
     /* Battery 27: retire synchronous-fallback on malloc failure */
-    test_retire_sync_fallback();
+    test_retire_failure_quarantines();
     /* Spec-drift tripwire: key constants (Battery 16 Q30) */
     {
         /* ─── htc_spec.lock (Battery 23 Q29) ──────────────────────

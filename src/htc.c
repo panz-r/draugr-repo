@@ -67,19 +67,22 @@ _Thread_local htc_witness_log_t htc_witness_log = {0};
 htc_record_t *htc_arena_ptr(htc_arena_t *a, uint32_t idx) {
     uint32_t bi = idx >> HTC_ARENA_BLOCK_SHIFT;
     uint32_t si = idx & HTC_ARENA_BLOCK_MASK;
-    htc_arena_block_t *b = atomic_load_explicit(&a->head, memory_order_relaxed);
-    for (uint32_t i = 0; b && i < bi; i++) b = b->next;
+    htc_arena_block_t *b = atomic_load_explicit(&a->head, HTC_MO_ACQUIRE);
+    for (uint32_t i = 0; b && i < bi; i++)
+        b = atomic_load_explicit(&b->next, HTC_MO_ACQUIRE);
     return b ? &b->recs[si] : NULL;
 }
 
 /* Helper: zero a record's fields.  Caller must hold a->lock. */
 static inline void htc_arena_rec_zero(htc_record_t *r) {
-    r->identity_hash  = 0;
+    atomic_store_explicit(&r->identity_hash, 0, memory_order_relaxed);
     r->placement_hash = 0;
-    r->generation++;
+    uint32_t generation = atomic_load_explicit(
+        &r->generation, memory_order_relaxed) + 1;
 #ifdef HTC_TEST_SMALL_RECORD_GEN_BITS
-    r->generation &= (1u << HTC_TEST_SMALL_RECORD_GEN_BITS) - 1;
+    generation &= (1u << HTC_TEST_SMALL_RECORD_GEN_BITS) - 1;
 #endif
+    atomic_store_explicit(&r->generation, generation, HTC_MO_RELEASE);
     atomic_store_explicit(&r->user_value, 0, HTC_MO_RELEASE);
 }
 
@@ -92,41 +95,55 @@ uint32_t htc_arena_alloc(htc_arena_t *a, uint64_t identity_hash,
         a->free_count--;
         uint32_t idx = a->free_idx[a->free_count];
         r = htc_arena_ptr(a, idx);
-        r->generation++;
-        r->identity_hash  = identity_hash;
+        uint32_t generation = atomic_load_explicit(
+            &r->generation, memory_order_relaxed) + 1;
+#ifdef HTC_TEST_SMALL_RECORD_GEN_BITS
+        generation &= (1u << HTC_TEST_SMALL_RECORD_GEN_BITS) - 1;
+#endif
+        atomic_store_explicit(&r->identity_hash, identity_hash,
+                              memory_order_relaxed);
         r->placement_hash = placement_hash;
         atomic_store_explicit(&r->flags, 0, memory_order_relaxed);
         atomic_store_explicit(&r->user_value, value, HTC_MO_RELEASE);
-#ifdef HTC_TEST_SMALL_RECORD_GEN_BITS
-        r->generation &= (1u << HTC_TEST_SMALL_RECORD_GEN_BITS) - 1;
-#endif
+        atomic_store_explicit(&r->generation, generation, HTC_MO_RELEASE);
         htc_spin_unlock(&a->lock);
         return idx;
     }
     /* Allocate a new block when current one is full */
-    uint32_t bi = a->count >> HTC_ARENA_BLOCK_SHIFT;
+    uint32_t count = atomic_load_explicit(&a->count, memory_order_relaxed);
+    uint32_t bi = count >> HTC_ARENA_BLOCK_SHIFT;
     uint32_t needed = bi + 1;
     uint32_t have = 0;
     {
-        htc_arena_block_t *b = a->head;
-        while (b) { have++; b = b->next; }
+        htc_arena_block_t *b = atomic_load_explicit(
+            &a->head, memory_order_relaxed);
+        while (b) {
+            have++;
+            b = atomic_load_explicit(&b->next, memory_order_relaxed);
+        }
     }
     while (have < needed) {
         htc_arena_block_t *nb = (htc_arena_block_t *)DRAUGR_CALLOC(a->allocator, 1, sizeof(htc_arena_block_t));
         if (!nb) { htc_spin_unlock(&a->lock); return UINT32_MAX; }
-        nb->next = a->head;
-        atomic_store_explicit(&a->head, nb, memory_order_release);
+        atomic_init(&nb->next, NULL);
+        if (a->tail)
+            atomic_store_explicit(&a->tail->next, nb, HTC_MO_RELEASE);
+        else
+            atomic_store_explicit(&a->head, nb, HTC_MO_RELEASE);
+        a->tail = nb;
         have++;
     }
-    uint32_t idx = a->count++;
+    uint32_t idx = count;
     r = htc_arena_ptr(a, idx);
-    r->identity_hash  = identity_hash;
+    atomic_init(&r->identity_hash, identity_hash);
     r->placement_hash = placement_hash;
-    atomic_store_explicit(&r->flags, 0, memory_order_relaxed);
-    atomic_store_explicit(&r->user_value, value, HTC_MO_RELEASE);
+    atomic_init(&r->generation, 0);
+    atomic_init(&r->flags, 0);
+    atomic_init(&r->user_value, value);
 #ifdef HTC_TEST_SMALL_RECORD_GEN_BITS
-    r->generation &= (1u << HTC_TEST_SMALL_RECORD_GEN_BITS) - 1;
+    atomic_store_explicit(&r->generation, 0, memory_order_relaxed);
 #endif
+    atomic_store_explicit(&a->count, count + 1, HTC_MO_RELEASE);
     htc_spin_unlock(&a->lock);
     return idx;
 }
@@ -151,9 +168,10 @@ void htc_arena_free(htc_arena_t *a, uint32_t idx)
 
 void htc_arena_destroy(htc_arena_t *a)
 {
-    htc_arena_block_t *b = a->head;
+    htc_arena_block_t *b = atomic_load_explicit(&a->head, memory_order_relaxed);
     while (b) {
-        htc_arena_block_t *next = b->next;
+        htc_arena_block_t *next = atomic_load_explicit(
+            &b->next, memory_order_relaxed);
         DRAUGR_FREE(a->allocator, b, sizeof(htc_arena_block_t));
         b = next;
     }
@@ -165,12 +183,12 @@ void htc_arena_destroy(htc_arena_t *a)
  * and free_idx allocated.  Safe for subsequent htc_arena_alloc calls. */
 static void htc_arena_clear(htc_arena_t *a)
 {
-    htc_arena_block_t *b = a->head;
+    htc_arena_block_t *b = atomic_load_explicit(&a->head, memory_order_relaxed);
     while (b) {
         memset(b->recs, 0, sizeof(b->recs));
-        b = b->next;
+        b = atomic_load_explicit(&b->next, memory_order_relaxed);
     }
-    a->count = 0;
+    atomic_store_explicit(&a->count, 0, HTC_MO_RELEASE);
     a->free_count = 0;
 }
 
@@ -190,7 +208,8 @@ int htc_stash_find(const htc_stash_t *s, htc_arena_t *a,
         if (!htc_slot_live(w)) continue;
         if (htc_slot_tag(w) != tag) continue;
         htc_record_t *rec = htc_arena_ptr(a, htc_slot_index(w));
-        if (rec->identity_hash != identity_hash) continue;
+        if (atomic_load_explicit(&rec->identity_hash,
+                                 HTC_MO_ACQUIRE) != identity_hash) continue;
         if (atomic_load_explicit(&rec->flags, HTC_MO_ACQUIRE) != 0) continue;
         return (int)i;
     }
@@ -237,14 +256,15 @@ void htc_stash_maintain(htc_stash_t *s)
  * Epoch-based record retirement
  * ========================================================================= */
 
-void htc_epoch_retire(htc_epoch_ctl_t *ep, htc_arena_t *a, uint32_t arena_idx)
+bool htc_epoch_retire(htc_epoch_ctl_t *ep, htc_arena_t *a, uint32_t arena_idx)
 {
-    if (!ep) { htc_arena_free(a, arena_idx); return; }
+    (void)a;
+    if (!ep) return false;
     HTC_SCHED_HOOK(14); /* before epoch retire free */
     uint64_t cur = atomic_load_explicit(&ep->global_epoch, memory_order_relaxed);
 
     htc_retire_node_t *n = (htc_retire_node_t *)DRAUGR_ALLOC(ep->allocator, sizeof(htc_retire_node_t));
-    if (!n) { htc_arena_free(a, arena_idx); return; }
+    if (!n) return false;
     n->arena_idx    = arena_idx;
     n->shard_id     = 0;
     n->retire_epoch = cur + 2;
@@ -258,18 +278,19 @@ void htc_epoch_retire(htc_epoch_ctl_t *ep, htc_arena_t *a, uint32_t arena_idx)
         n->next = old;
     } while (!atomic_compare_exchange_strong_explicit(
         &ep->retire_head, &old, n, HTC_MO_RELEASE, memory_order_relaxed));
+    return true;
 }
 
-/* Retire a custom object with a callback. On OOM, the callback is
- * invoked synchronously as a fallback. */
-void htc_epoch_retire_custom(htc_epoch_ctl_t *ep,
+/* Retire a custom object with a callback.  Allocation failure leaves
+ * ownership with the caller; synchronous reclamation is not reader-safe. */
+bool htc_epoch_retire_custom(htc_epoch_ctl_t *ep,
                               htc_retire_fn cb, void *ctx)
 {
-    if (!ep || !cb) { if (cb) cb(ctx); return; }
+    if (!ep || !cb) return false;
     uint64_t cur = atomic_load_explicit(&ep->global_epoch, memory_order_relaxed);
 
     htc_retire_node_t *n = (htc_retire_node_t *)DRAUGR_ALLOC(ep->allocator, sizeof(htc_retire_node_t));
-    if (!n) { cb(ctx); return; }  /* OOM: synchronous fallback */
+    if (!n) return false;
     n->arena_idx    = 0;
     n->shard_id     = 0;
     n->retire_epoch = cur + 2;
@@ -282,6 +303,29 @@ void htc_epoch_retire_custom(htc_epoch_ctl_t *ep,
         n->next = old;
     } while (!atomic_compare_exchange_strong_explicit(
         &ep->retire_head, &old, n, HTC_MO_RELEASE, memory_order_relaxed));
+    return true;
+}
+
+static void htc_generation_chain_free(void *allocator, htc_table_gen_t *gen)
+{
+    (void)allocator;
+    while (gen) {
+        htc_table_gen_t *old = atomic_load_explicit(
+            &gen->old, memory_order_relaxed);
+        DRAUGR_FREE(allocator, gen->meta,
+                    (size_t)gen->num_buckets * sizeof(htc_bucket_meta_t));
+        DRAUGR_FREE(allocator, gen->buckets,
+                    (size_t)gen->num_buckets * sizeof(htc_bucket_t));
+        if (gen->migrated_bitmap) {
+            size_t words = (gen->chunk_count + 63) / 64;
+            (void)words;
+            DRAUGR_FREE(allocator, gen->migrated_bitmap,
+                        words * sizeof(*gen->migrated_bitmap));
+        }
+        htc_stash_destroy(&gen->overflow);
+        DRAUGR_FREE(allocator, gen, sizeof(*gen));
+        gen = old;
+    }
 }
 
 uint64_t htc_epoch_collect(htc_epoch_ctl_t *ep, htc_arena_t *a)
@@ -341,11 +385,9 @@ uint64_t htc_epoch_collect(htc_epoch_ctl_t *ep, htc_arena_t *a)
     }
 
     /* Reclaim retired generations whose retire_epoch < min_ep.
-     * Safe because: (a) htc_grow always sets new_gen->old = NULL
-     * before retiring the old gen, severing the chain that
-     * htc_find_in_old_gen would traverse; (b) min_ep ensures no
-     * thread can still hold a pointer to the gen's buckets.
-     * Gens not yet safe are re-pended. */
+     * Detachment from the published generation chain precedes enqueue;
+     * min_ep then ensures no pinned reader still holds the detached gen.
+     * Generations not yet safe are re-pended. */
     {
         htc_retire_gen_t *rg = atomic_exchange_explicit(&ep->retire_gen_head, NULL,
                                                      HTC_MO_ACQUIRE);
@@ -354,17 +396,7 @@ uint64_t htc_epoch_collect(htc_epoch_ctl_t *ep, htc_arena_t *a)
             htc_retire_gen_t *next = rg->next;
             if (rg->retire_epoch < min_ep) {
                 htc_table_gen_t *gen = rg->gen;
-                DRAUGR_FREE(ep->allocator, gen->meta,
-                            (size_t)gen->num_buckets * sizeof(htc_bucket_meta_t));
-                DRAUGR_FREE(ep->allocator, gen->buckets,
-                            (size_t)gen->num_buckets * sizeof(htc_bucket_t));
-                if (gen->migrated_bitmap) {
-                    size_t bm_w = ((gen->chunk_count + 63) / 64);
-                    (void)bm_w;
-                    DRAUGR_FREE(ep->allocator, gen->migrated_bitmap,
-                                bm_w * sizeof(*gen->migrated_bitmap));
-                }
-                DRAUGR_FREE(ep->allocator, gen, sizeof(htc_table_gen_t));
+                htc_generation_chain_free(ep->allocator, gen);
                 DRAUGR_FREE(ep->allocator, rg, sizeof(htc_retire_gen_t));
                 reclaimed++;
             } else {
@@ -416,75 +448,109 @@ bool htc_epoch_retire_gen(htc_epoch_ctl_t *ep, htc_table_gen_t *gen)
     return true;
 }
 
-/* Thread-local epoch slot. UINT_MAX = unregistered.
- * Registered on first call to htc_epoch_pin(). */
-static _Thread_local unsigned htc_epoch_tid = UINT_MAX;
-
-static void htc_epoch_register(htc_epoch_ctl_t *ep)
+static bool htc_detach_and_retire_gen(htc_epoch_ctl_t *ep,
+                                      htc_table_gen_t *parent,
+                                      htc_table_gen_t *gen)
 {
-    for (unsigned i = 0; i < HTC_EPOCH_MAX_THREADS; i++) {
-        uint64_t zero = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &ep->thread_epoch[i], &zero, 1,
-                HTC_MO_RELEASE, HTC_MO_ACQUIRE)) {
-            htc_epoch_tid = i;
-            return;
-        }
+    if (!ep || !parent || !gen) return false;
+    htc_retire_gen_t *n = (htc_retire_gen_t *)DRAUGR_ALLOC(
+        ep->allocator, sizeof(*n));
+    if (!n) return false;
+
+    htc_table_gen_t *expected = gen;
+    if (!atomic_compare_exchange_strong_explicit(
+            &parent->old, &expected, NULL,
+            HTC_MO_ACQ_REL, HTC_MO_ACQUIRE)) {
+        DRAUGR_FREE(ep->allocator, n, sizeof(*n));
+        return false;
     }
+
+    n->gen = gen;
+    n->retire_epoch = atomic_load_explicit(
+        &ep->global_epoch, memory_order_relaxed) + 2;
+    htc_retire_gen_t *old = atomic_load_explicit(
+        &ep->retire_gen_head, memory_order_relaxed);
+    do {
+        n->next = old;
+    } while (!atomic_compare_exchange_strong_explicit(
+        &ep->retire_gen_head, &old, n,
+        HTC_MO_RELEASE, memory_order_relaxed));
+    return true;
 }
+
+typedef struct {
+    htc_epoch_ctl_t *owner;
+    uint64_t epoch;
+    unsigned slot;
+    unsigned depth;
+} htc_epoch_tls_t;
+
+static _Thread_local htc_epoch_tls_t htc_epoch_tls = {
+    .owner = NULL, .epoch = 0, .slot = UINT_MAX, .depth = 0
+};
 
 uint64_t htc_epoch_pin(htc_epoch_ctl_t *ep)
 {
-    if (htc_epoch_tid >= HTC_EPOCH_MAX_THREADS)
-        htc_epoch_register(ep);
-    if (htc_epoch_tid >= HTC_EPOCH_MAX_THREADS)
-        return 0;
+    if (!ep) return 0;
+    if (htc_epoch_tls.depth != 0) {
+        if (htc_epoch_tls.owner != ep) return 0;
+        htc_epoch_tls.depth++;
+        return htc_epoch_tls.epoch;
+    }
     uint64_t e = atomic_load_explicit(&ep->global_epoch, HTC_MO_ACQUIRE);
-    atomic_store_explicit(&ep->thread_epoch[htc_epoch_tid], e, HTC_MO_RELEASE);
-    /* ── Epoch-pin ordering proof (Battery 29 §1) ──────────────
-     *
-     * Required invariant: caller dereferences records safely while
-     * collector sees thread_epoch[tid] >= retire_epoch before free.
-     *
-     * No fence required because:
-     *   ARMv8: STLR + LDAR to distinct addresses are ordered without
-     *     DMB (ARM ARM §B2.3.7).  The first ACQUIRE load after return
-     *     (slot word or current_gen) pairs with the preceding STLR.
-     *   x86:  All stores are release, all loads are acquire.
-     *   Compiler: return value creates data dependency preventing
-     *     reordering of the store past the function boundary.
-     *
-     * Breaks if thread_epoch store were relaxed: collector sees tid==0
-     * while reader dereferences a record whose retire_epoch passed.
-     * Fence removed 2026-05-17; verified 50x ASAN stress. */
+    if (e == 0) e = 1;
+    unsigned slot = UINT_MAX;
+    for (unsigned i = 0; i < HTC_EPOCH_MAX_THREADS; i++) {
+        uint64_t zero = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &ep->thread_epoch[i], &zero, e,
+                HTC_MO_ACQ_REL, HTC_MO_ACQUIRE)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == UINT_MAX) return 0;
+    htc_epoch_tls.owner = ep;
+    htc_epoch_tls.epoch = e;
+    htc_epoch_tls.slot = slot;
+    htc_epoch_tls.depth = 1;
+    /* The successful ACQ_REL claim publishes protection before the
+     * caller's subsequent generation, slot, or record loads.  Collector
+     * ACQUIRE loads observe either this lease or an earlier conservative
+     * epoch; both prevent premature reclamation. */
     return e;
 }
 
 void htc_epoch_unpin(htc_epoch_ctl_t *ep)
 {
-    if (htc_epoch_tid < HTC_EPOCH_MAX_THREADS)
-        atomic_store_explicit(&ep->thread_epoch[htc_epoch_tid], 0, HTC_MO_RELEASE);
+    if (htc_epoch_tls.depth == 0 || htc_epoch_tls.owner != ep) return;
+    if (--htc_epoch_tls.depth != 0) return;
+    atomic_store_explicit(&ep->thread_epoch[htc_epoch_tls.slot], 0,
+                          HTC_MO_RELEASE);
+    htc_epoch_tls.owner = NULL;
+    htc_epoch_tls.epoch = 0;
+    htc_epoch_tls.slot = UINT_MAX;
 }
 
 /* Release the calling thread's epoch slot and clear its front cache.
- * Call before thread exit if the thread has ever called htc_epoch_pin.
- * (Battery 8 Q3) */
-/* Release the calling thread's epoch slot and clear its front cache.
- * Call before thread exit if the thread has ever called htc_epoch_pin.
- * Must not be called while the thread is epoch-pinned (i.e. between
- * htc_epoch_pin / htc_epoch_unpin).  (Battery 8 Q3, Battery 9 Q8) */
+ * Must not be called while the thread is epoch-pinned. */
 void htc_thread_detach(void)
 {
+    assert(htc_epoch_tls.depth == 0);
     /* Clear the front cache to prevent stale cross-table hits. */
     memset(&htc_thread_cache, 0, sizeof(htc_thread_cache));
-    /* Reset the thread ID so next pin re-registers (slots were zeroed
-     * by the corresponding unpin). */
-    htc_epoch_tid = UINT_MAX;
+    htc_epoch_tls.owner = NULL;
+    htc_epoch_tls.epoch = 0;
+    htc_epoch_tls.slot = UINT_MAX;
 }
 
 /* =========================================================================
  * Lazy chunk migration (Phase 6)
  * ========================================================================= */
+
+static bool htc_place_entry(htc_table_t *t, htc_table_gen_t *gen,
+                            uint64_t ph, uint64_t slot_word,
+                            htc_stash_t *stash_override);
 
 /* Start a resize: allocate a new generation, link the old one, publish. */
 bool htc_resize_start(htc_table_t *t, uint32_t new_num_buckets)
@@ -512,14 +578,15 @@ bool htc_resize_start(htc_table_t *t, uint32_t new_num_buckets)
     gen->arena        = old_gen->arena;
     gen->shards       = old_gen->shards;
     gen->shard_count  = old_gen->shard_count;
+    gen->overflow.allocator = t->allocator;
     gen->bucket_mask  = nb - 1;
     gen->num_buckets  = nb;
     gen->chunk_count  = (nb + HTC_CHUNK_SIZE - 1) / HTC_CHUNK_SIZE;
-    gen->old          = old_gen;
+    atomic_init(&gen->old, old_gen);
     gen->seed         = old_gen->seed;
 
     /* Freeze old generation — writers must now target the new gen */
-    atomic_store_explicit(&old_gen->state, HTC_GEN_OLD, HTC_MO_RELEASE);
+    atomic_store_explicit(&old_gen->state, HTC_GEN_FREEZING, HTC_MO_RELEASE);
 
     /* Allocate migrated bitmap (one bit per chunk) */
     size_t bm_words = (gen->chunk_count + 63) / 64;
@@ -536,6 +603,31 @@ bool htc_resize_start(htc_table_t *t, uint32_t new_num_buckets)
         atomic_init(&gen->migrated_bitmap[wi], 0);
     atomic_store_explicit(&gen->state, HTC_GEN_ACTIVE, HTC_MO_RELEASE);
 
+    for (uint32_t i = 0; i < HTC_STASH_MAX; i++) {
+        uint64_t w = atomic_load_explicit(&old_gen->overflow.slots[i],
+                                          HTC_MO_ACQUIRE);
+        if (!htc_slot_live(w)) continue;
+        htc_record_t *rec = htc_arena_ptr(old_gen->arena,
+                                          htc_slot_index(w));
+        uint64_t identity = atomic_load_explicit(
+            &rec->identity_hash, HTC_MO_ACQUIRE);
+        uint64_t ph = htc_placement_hash(identity, gen->seed);
+        uint64_t nw = htc_slot_pack(htc_slot_index(w), htc_tag16(ph),
+                                    HTC_STATE_LIVE, false);
+        if (!htc_place_entry(t, gen, ph, nw, &gen->overflow)) {
+            atomic_store_explicit(&old_gen->state, HTC_GEN_ACTIVE,
+                                  HTC_MO_RELEASE);
+            DRAUGR_FREE(t->allocator, gen->migrated_bitmap,
+                        bm_words * sizeof(*gen->migrated_bitmap));
+            DRAUGR_FREE(t->allocator, gen->meta,
+                        (size_t)nb * sizeof(*gen->meta));
+            DRAUGR_FREE(t->allocator, gen->buckets,
+                        (size_t)nb * sizeof(*gen->buckets));
+            DRAUGR_FREE(t->allocator, gen, sizeof(*gen));
+            return false;
+        }
+    }
+
     /* Publish the new generation */
     atomic_store_explicit(&t->current_gen, gen, HTC_MO_RELEASE);
     return true;
@@ -545,7 +637,7 @@ bool htc_resize_start(htc_table_t *t, uint32_t new_num_buckets)
 void htc_migrate_chunk(htc_table_t *t, uint32_t chunk_id)
 {
     htc_table_gen_t *g = atomic_load_explicit(&t->current_gen, HTC_MO_ACQUIRE);
-    htc_table_gen_t *old = g->old;
+    htc_table_gen_t *old = atomic_load_explicit(&g->old, HTC_MO_ACQUIRE);
     if (!old) return;
 
     uint32_t start = chunk_id * HTC_CHUNK_SIZE;
@@ -625,7 +717,8 @@ void htc_migrate_chunk(htc_table_t *t, uint32_t chunk_id)
 void htc_ensure_chunk_migrated(htc_table_t *t, uint32_t bucket_id)
 {
     htc_table_gen_t *g = atomic_load_explicit(&t->current_gen, HTC_MO_ACQUIRE);
-    if (!g || !g->old || !g->migrated_bitmap) return;
+    if (!g || !atomic_load_explicit(&g->old, HTC_MO_ACQUIRE)
+        || !g->migrated_bitmap) return;
 
     uint32_t chunk = htc_chunk_of(bucket_id);
     if (chunk >= g->chunk_count) return;
@@ -649,7 +742,9 @@ void htc_ensure_chunk_migrated(htc_table_t *t, uint32_t bucket_id)
 void htc_resize_finish(htc_table_t *t)
 {
     htc_table_gen_t *g = atomic_load_explicit(&t->current_gen, HTC_MO_ACQUIRE);
-    if (!g || !g->old) return;
+    if (!g) return;
+    htc_table_gen_t *old = atomic_load_explicit(&g->old, HTC_MO_ACQUIRE);
+    if (!old) return;
 
     /* Check if all chunks are migrated */
     bool all_done = true;
@@ -665,20 +760,7 @@ void htc_resize_finish(htc_table_t *t)
 
     /* All migrated — free old generation's buckets/meta, but keep arena
      * and shards (shared with the current generation). */
-    htc_table_gen_t *old = g->old;
-    g->old = NULL;
-    HTC_STAT_ADD(t->stats.reclaimed_record_count, htc_epoch_collect(t->epoch, old->arena));
-    htc_epoch_advance(t->epoch);
-    HTC_STAT_ADD(t->stats.reclaimed_record_count, htc_epoch_collect(t->epoch, old->arena));
-    DRAUGR_FREE(t->allocator, old->meta, (size_t)old->num_buckets * sizeof(htc_bucket_meta_t));
-    DRAUGR_FREE(t->allocator, old->buckets, (size_t)old->num_buckets * sizeof(htc_bucket_t));
-    if (old->migrated_bitmap) {
-        size_t bm_old = ((old->chunk_count + 63) / 64);
-        (void)bm_old;
-        DRAUGR_FREE(t->allocator, old->migrated_bitmap,
-                    bm_old * sizeof(*old->migrated_bitmap));
-    }
-    DRAUGR_FREE(t->allocator, old, sizeof(htc_table_gen_t));
+    (void)htc_detach_and_retire_gen(t->epoch, g, old);
 }
 
 /* Search recursively through old generations for a key. */
@@ -720,8 +802,20 @@ bool htc_find_in_old_gen(const htc_table_gen_t *g, htc_arena_t *arena,
         }
     }
 
+    int overflow_slot = htc_stash_find(&g->overflow, arena,
+                                       identity_hash, ptag);
+    if (overflow_slot >= 0) {
+        uint64_t w = atomic_load_explicit(
+            &g->overflow.slots[overflow_slot], HTC_MO_ACQUIRE);
+        htc_record_t *r = htc_arena_ptr(arena, htc_slot_index(w));
+        if (out_value)
+            *out_value = atomic_load_explicit(&r->user_value, HTC_MO_ACQUIRE);
+        return true;
+    }
+
     /* Recurse to older generation */
-    return htc_find_in_old_gen(g->old, arena, identity_hash, tag, out_value);
+    return htc_find_in_old_gen(atomic_load_explicit(&g->old, HTC_MO_ACQUIRE),
+                               arena, identity_hash, tag, out_value);
 }
 
 /* =========================================================================
@@ -1156,13 +1250,14 @@ static bool htc_place_entry(htc_table_t *t, htc_table_gen_t *gen,
                             uint64_t ph, uint64_t slot_word,
                             htc_stash_t *stash_override)
 {
+    (void)t;
     uint16_t tag     = htc_tag16(ph);
     uint8_t  partial = htc_partial8(tag);
-    uint32_t b1      = (uint32_t)(ph & (gen ? gen->bucket_mask : t->bucket_mask));
-    uint32_t b2      = htc_alt_bucket(b1, ph, tag) & (gen ? gen->bucket_mask : t->bucket_mask);
+    uint32_t b1      = (uint32_t)(ph & gen->bucket_mask);
+    uint32_t b2      = htc_alt_bucket(b1, ph, tag) & gen->bucket_mask;
 
-    htc_bucket_t      *buckets = gen ? gen->buckets : t->buckets;
-    htc_bucket_meta_t *meta    = gen ? gen->meta : t->meta;
+    htc_bucket_t      *buckets = gen->buckets;
+    htc_bucket_meta_t *meta    = gen->meta;
 
     /* try primary — CAS-based slot claim */
     {
@@ -1205,13 +1300,8 @@ static bool htc_place_entry(htc_table_t *t, htc_table_gen_t *gen,
     }
 
     /* stash */
-    htc_stash_t *s = stash_override ? stash_override : &t->stash;
+    htc_stash_t *s = stash_override ? stash_override : &gen->overflow;
     return htc_stash_insert(s, slot_word) >= 0;
-}
-
-static bool htc_rehash_place(htc_table_t *t, uint64_t ph, uint64_t slot_word)
-{
-    return htc_place_entry(t, NULL, ph, slot_word, NULL);
 }
 
 static uint64_t htc_seed(void) {
@@ -1278,21 +1368,29 @@ htc_error_t htc_grow(htc_table_t *t, bool reseed)
         htc_spin_unlock(&t->grow_lock);
         return HTC_ERR_OOM;
     }
-    /* new_buckets and new_meta are now owned by this function until
-     * either published via new_gen or freed on error. */
+    htc_table_gen_t *new_gen = (htc_table_gen_t *)DRAUGR_CALLOC(
+        t->allocator, 1, sizeof(htc_table_gen_t));
+    if (!new_gen) {
+        DRAUGR_FREE(t->allocator, new_buckets, bsz);
+        DRAUGR_FREE(t->allocator, new_meta, msz);
+        for (uint32_t si = t->shard_count; si > 0; si--)
+            htc_spin_unlock(&t->shards[si - 1].lock);
+        atomic_store_explicit(&old_gen->state, HTC_GEN_ACTIVE, HTC_MO_RELEASE);
+        htc_spin_unlock(&t->grow_lock);
+        return HTC_ERR_OOM;
+    }
 
-    htc_bucket_t *old_buckets      = t->buckets;
-    htc_bucket_meta_t *old_meta    = t->meta;
-    htc_stash_t        old_stash   = t->stash;
-
-    /* Ownership of old buckets/meta/stash transfers to local variables.
-     * t->buckets/meta/stash now own new_buckets/new_meta/empty. */
-    t->buckets     = new_buckets;
-    t->meta        = new_meta;
-    atomic_store_explicit(
-        &t->num_buckets, new_count, memory_order_relaxed);
-    t->bucket_mask = new_count - 1;
-    memset(&t->stash, 0, sizeof(t->stash));
+    atomic_init(&new_gen->state, HTC_GEN_ACTIVE);
+    new_gen->buckets = new_buckets;
+    new_gen->meta = new_meta;
+    new_gen->arena = old_gen->arena;
+    new_gen->shards = old_gen->shards;
+    new_gen->bucket_mask = new_count - 1;
+    new_gen->num_buckets = new_count;
+    new_gen->shard_count = old_gen->shard_count;
+    new_gen->overflow.allocator = t->allocator;
+    new_gen->chunk_count = (new_count + HTC_CHUNK_SIZE - 1) / HTC_CHUNK_SIZE;
+    atomic_init(&new_gen->old, old_gen);
 
     /* Rehash under full protection (all shards locked, old gen frozen) */
     htc_spin_lock(&t->arena->lock);
@@ -1304,41 +1402,44 @@ htc_error_t htc_grow(htc_table_t *t, bool reseed)
     bool ok = true;
     for (uint32_t bi = 0; bi < old_bucket_count && ok; bi++) {
         for (unsigned si = 0; si < HTC_BUCKET_SLOTS && ok; si++) {
-            uint64_t w = atomic_load_explicit(&old_buckets[bi].slot[si], memory_order_relaxed);
+            uint64_t w = atomic_load_explicit(
+                &old_gen->buckets[bi].slot[si], memory_order_relaxed);
             if (!htc_slot_live(w)) continue;
             w &= ~HTC_SLOT_HOT_MASK;
             htc_record_t *rec = htc_arena_ptr(t->arena, htc_slot_index(w));
-            uint64_t ph = htc_placement_hash(rec->identity_hash, new_seed);
+            uint64_t ph = htc_placement_hash(atomic_load_explicit(
+                &rec->identity_hash, memory_order_relaxed), new_seed);
             uint16_t new_tag = htc_tag16(ph);
             uint64_t new_w = htc_slot_pack(htc_slot_index(w), new_tag,
                                             HTC_STATE_LIVE, 0);
-            ok = htc_rehash_place(t, ph, new_w);
+            ok = htc_place_entry(t, new_gen, ph, new_w,
+                                 &new_gen->overflow);
             if (ok) {
                 HTC_STAT_INC(t->stats.grow_copied_bucket_entries);
             }
         }
     }
 
-    /* Global stash rehash is skipped: the global stash (t->stash) was
-     * either empty (if per-shard stashes are active, which is the default)
-     * or, in the no-shards case, entries were rehashed from the old
-     * buckets to the new buckets above.  Per-shard stashes are shared
-     * via new_gen->shards = t->shards and survive without rehashing. */
+    for (uint32_t si = 0; si < HTC_STASH_MAX && ok; si++) {
+        uint64_t w = atomic_load_explicit(&old_gen->overflow.slots[si],
+                                          memory_order_relaxed);
+        if (!htc_slot_live(w)) continue;
+        htc_record_t *rec = htc_arena_ptr(t->arena, htc_slot_index(w));
+        uint64_t ph = htc_placement_hash(atomic_load_explicit(
+            &rec->identity_hash, memory_order_relaxed), new_seed);
+        uint64_t new_w = htc_slot_pack(htc_slot_index(w), htc_tag16(ph),
+                                       HTC_STATE_LIVE, false);
+        ok = htc_place_entry(t, new_gen, ph, new_w, &new_gen->overflow);
+        if (ok) HTC_STAT_INC(t->stats.grow_copied_stash_entries);
+    }
 
     htc_spin_unlock(&t->arena->lock);
 
     if (!ok) {
-        /* Rehash failed.  Ownership: new_buckets/new_meta are freed here;
-         * old_buckets/old_meta/old_stash are restored to t. */
-        htc_stash_destroy(&t->stash);
-        t->buckets     = old_buckets;
-        t->meta        = old_meta;
-        atomic_store_explicit(
-            &t->num_buckets, old_bucket_count, memory_order_relaxed);
-        t->bucket_mask = old_bucket_count - 1;
-        t->stash       = old_stash;
+        htc_stash_destroy(&new_gen->overflow);
         DRAUGR_FREE(t->allocator, new_buckets, bsz);
         DRAUGR_FREE(t->allocator, new_meta, msz);
+        DRAUGR_FREE(t->allocator, new_gen, sizeof(*new_gen));
         for (uint32_t si = t->shard_count; si > 0; si--)
             htc_spin_unlock(&t->shards[si - 1].lock);
         atomic_store_explicit(&old_gen->state, HTC_GEN_ACTIVE, HTC_MO_RELEASE);
@@ -1346,40 +1447,7 @@ htc_error_t htc_grow(htc_table_t *t, bool reseed)
         return HTC_ERR_OOM;
     }
 
-    /* Rehash succeeded.  old_stash is no longer needed. */
-    htc_stash_destroy(&old_stash);
-
-    /* Create the new generation — set its state to ACTIVE */
-    htc_table_gen_t *new_gen = (htc_table_gen_t *)DRAUGR_CALLOC(t->allocator, 1, sizeof(htc_table_gen_t));
-    if (!new_gen) {
-        /* OOM on gen allocation.  Ownership: new_buckets/new_meta freed,
-         * old state restored, old_stash already destroyed. */
-        htc_stash_destroy(&t->stash);
-        t->buckets     = old_buckets;
-        t->meta        = old_meta;
-        atomic_store_explicit(
-            &t->num_buckets, old_bucket_count, memory_order_relaxed);
-        t->bucket_mask = old_bucket_count - 1;
-        t->stash       = old_stash;
-        DRAUGR_FREE(t->allocator, new_buckets, bsz);
-        DRAUGR_FREE(t->allocator, new_meta, msz);
-        for (uint32_t si = t->shard_count; si > 0; si--)
-            htc_spin_unlock(&t->shards[si - 1].lock);
-        atomic_store_explicit(&old_gen->state, HTC_GEN_ACTIVE, HTC_MO_RELEASE);
-        htc_spin_unlock(&t->grow_lock);
-        return HTC_ERR_OOM;
-    }
-    /* new_gen now owns new_buckets and new_meta. */
-    new_gen->state        = HTC_GEN_ACTIVE;
     new_gen->seed         = new_seed;
-    new_gen->buckets      = new_buckets;
-    new_gen->meta         = new_meta;
-    new_gen->arena        = old_gen->arena;
-    new_gen->shards       = t->shards;
-    new_gen->bucket_mask  = new_count - 1;
-    new_gen->num_buckets  = new_count;
-    new_gen->shard_count  = old_gen->shard_count;
-    new_gen->chunk_count  = (new_count + HTC_CHUNK_SIZE - 1) / HTC_CHUNK_SIZE;
     size_t bm_words = (new_gen->chunk_count + 63) / 64;
     new_gen->migrated_bitmap = (_Atomic uint64_t *)DRAUGR_CALLOC(
         t->allocator, bm_words, sizeof(*new_gen->migrated_bitmap));
@@ -1387,38 +1455,32 @@ htc_error_t htc_grow(htc_table_t *t, bool reseed)
         for (size_t wi = 0; wi < bm_words; wi++)
             atomic_init(&new_gen->migrated_bitmap[wi], ~0ULL);
     }
-    new_gen->old          = old_gen;
-
     /* Mark old generation as read-only and publish new gen */
     HTC_SCHED_HOOK(12); /* before publish new gen */
     atomic_store_explicit(&old_gen->state, HTC_GEN_OLD, HTC_MO_RELEASE);
+    t->buckets = new_buckets;
+    t->meta = new_meta;
+    t->bucket_mask = new_count - 1;
+    atomic_store_explicit(&t->num_buckets, new_count, memory_order_relaxed);
     atomic_store_explicit(&t->current_gen, new_gen, HTC_MO_RELEASE);
     t->seed = new_seed;
     HTC_SCHED_HOOK(13); /* after publish new gen */
 
-    /* Retire old generation via epoch system so its buckets/meta can be
-     * freed once all readers have drained.  On OOM, free synchronously
-     * (safe because all shards are still locked). */
-    new_gen->old = NULL;
-    if (!htc_epoch_retire_gen(t->epoch, old_gen)) {
-        DRAUGR_FREE(t->allocator, old_gen->meta, (size_t)old_gen->num_buckets * sizeof(htc_bucket_meta_t));
-        DRAUGR_FREE(t->allocator, old_gen->buckets, (size_t)old_gen->num_buckets * sizeof(htc_bucket_t));
-        if (old_gen->migrated_bitmap) {
-            size_t obm = ((old_gen->chunk_count + 63) / 64);
-            (void)obm;
-            DRAUGR_FREE(t->allocator, old_gen->migrated_bitmap,
-                        obm * sizeof(*old_gen->migrated_bitmap));
-        }
-        DRAUGR_FREE(t->allocator, old_gen, sizeof(htc_table_gen_t));
-    }
+    size_t old_generation_bytes =
+        (size_t)old_gen->num_buckets * sizeof(htc_bucket_t) +
+        (size_t)old_gen->num_buckets * sizeof(htc_bucket_meta_t);
+    /* Keep the old generation linked if retirement metadata allocation
+     * fails.  A later maintenance pass may detach it safely. */
+    (void)htc_detach_and_retire_gen(t->epoch, new_gen, old_gen);
 
     /* Track old generation memory for diagnostics */
 #ifdef HTC_STATS
     HTC_STAT_INC(t->stats.old_gen_count);
     atomic_fetch_add_explicit(&t->stats.old_gen_buckets_bytes,
-                       (size_t)old_gen->num_buckets * sizeof(htc_bucket_t) +
-                       (size_t)old_gen->num_buckets * sizeof(htc_bucket_meta_t),
+                       old_generation_bytes,
                        memory_order_relaxed);
+#else
+    (void)old_generation_bytes;
 #endif
 
     /* Release all shards.  epoch_collect is not called here because
@@ -1534,7 +1596,8 @@ htc_table_t *htc_create_with_arena(const htc_config_t *cfg,
         gen->shard_count  = sc;
         gen->seed         = t->seed;
         gen->chunk_count  = (nb + HTC_CHUNK_SIZE - 1) / HTC_CHUNK_SIZE;
-        gen->old          = NULL;
+        gen->overflow.allocator = alloc;
+        atomic_init(&gen->old, NULL);
         atomic_store_explicit(&t->current_gen, gen, HTC_MO_RELEASE);
     }
     return t;
@@ -1571,45 +1634,31 @@ void htc_destroy(htc_table_t *t)
                                                      NULL, HTC_MO_ACQUIRE);
         while (rg) {
             htc_retire_gen_t *next = rg->next;
-            htc_table_gen_t *rgen = rg->gen;
-            DRAUGR_FREE(alloc, rgen->meta, (size_t)rgen->num_buckets * sizeof(htc_bucket_meta_t));
-            DRAUGR_FREE(alloc, rgen->buckets, (size_t)rgen->num_buckets * sizeof(htc_bucket_t));
-            if (rgen->migrated_bitmap) {
-                size_t bm_words_rg = ((rgen->chunk_count + 63) / 64);
-                (void)bm_words_rg;
-                DRAUGR_FREE(alloc, rgen->migrated_bitmap,
-                            bm_words_rg * sizeof(*rgen->migrated_bitmap));
-            }
-            DRAUGR_FREE(alloc, rgen, sizeof(htc_table_gen_t));
+            htc_generation_chain_free(alloc, rg->gen);
             DRAUGR_FREE(t->epoch->allocator, rg, sizeof(htc_retire_gen_t));
             rg = next;
         }
     }
 
-    /* Free the current generation (old gens were freed above).
-     * Arena and shards are shared — free once. */
+    /* Generation-local storage may include an old chain retained after
+     * retirement-node allocation failure.  Arena and shards are shared. */
     if (g) {
-        if (g->arena) {
-            htc_arena_destroy(g->arena);
-            DRAUGR_FREE(alloc, g->arena, sizeof(htc_arena_t));
+        htc_arena_t *shared_arena = g->arena;
+        htc_shard_t *shared_shards = g->shards;
+        uint32_t shared_shard_count = g->shard_count;
+        htc_generation_chain_free(alloc, g);
+        if (shared_arena) {
+            htc_arena_destroy(shared_arena);
+            DRAUGR_FREE(alloc, shared_arena, sizeof(*shared_arena));
         }
-        DRAUGR_FREE(alloc, g->meta, (size_t)g->num_buckets * sizeof(htc_bucket_meta_t));
-        DRAUGR_FREE(alloc, g->buckets, (size_t)g->num_buckets * sizeof(htc_bucket_t));
-        if (g->shards) {
-            for (uint32_t i = 0; i < g->shard_count; i++)
-                htc_stash_destroy(&g->shards[i].stash);
-            DRAUGR_FREE(alloc, g->shards, (size_t)g->shard_count * sizeof(htc_shard_t));
+        if (shared_shards) {
+            for (uint32_t i = 0; i < shared_shard_count; i++)
+                htc_stash_destroy(&shared_shards[i].stash);
+            DRAUGR_FREE(alloc, shared_shards,
+                        (size_t)shared_shard_count * sizeof(*shared_shards));
         }
-        if (g->migrated_bitmap) {
-            size_t bm_words_g = ((g->chunk_count + 63) / 64);
-            (void)bm_words_g;
-            DRAUGR_FREE(alloc, g->migrated_bitmap,
-                        bm_words_g * sizeof(*g->migrated_bitmap));
-        }
-        DRAUGR_FREE(alloc, g, sizeof(htc_table_gen_t));
     }
 
-    htc_stash_destroy(&t->stash);
     DRAUGR_FREE(alloc, t->epoch, sizeof(htc_epoch_ctl_t));
     DRAUGR_FREE(alloc, t, sizeof(htc_table_t));
 }
@@ -1628,7 +1677,9 @@ void htc_clear(htc_table_t *t)
         for (uint32_t i = 0; i < t->shard_count; i++)
             htc_stash_destroy(&t->shards[i].stash);
     }
-    htc_stash_destroy(&t->stash);
+    htc_table_gen_t *gen = atomic_load_explicit(
+        &t->current_gen, HTC_MO_ACQUIRE);
+    if (gen) htc_stash_destroy(&gen->overflow);
     uint32_t num_buckets = atomic_load_explicit(
         &t->num_buckets, memory_order_relaxed);
     memset(t->buckets, 0, (size_t)num_buckets * sizeof(htc_bucket_t));
@@ -1868,9 +1919,9 @@ uint64_t htc_debug_check_duplicate_hash(const htc_table_t *t) {
                 hashes[n++] = r->identity_hash;
             }
 
-    /* Scan global stash */
+    /* Scan generation-local overflow. */
     for (uint32_t ei = 0; ei < HTC_STASH_MAX; ei++) {
-        uint64_t w = atomic_load_explicit(&t->stash.slots[ei], HTC_MO_ACQUIRE);
+        uint64_t w = atomic_load_explicit(&g->overflow.slots[ei], HTC_MO_ACQUIRE);
         if (!htc_slot_live(w)) continue;
         htc_record_t *r = htc_arena_ptr(g->arena, htc_slot_index(w));
         for (uint32_t j = 0; j < n; j++)
@@ -1957,7 +2008,7 @@ uint32_t htc_debug_verify_all(const htc_table_t *t) {
                     }
                 }
                 for (uint32_t ei = 0; ei < HTC_STASH_MAX; ei++) {
-                    uint64_t w = atomic_load_explicit(&t->stash.slots[ei], HTC_MO_ACQUIRE);
+                    uint64_t w = atomic_load_explicit(&g->overflow.slots[ei], HTC_MO_ACQUIRE);
                     if (!htc_slot_live(w)) continue;
                     uint32_t idx = htc_slot_index(w);
                     if (idx < max_idx) refcount[idx]++;
@@ -2000,7 +2051,7 @@ size_t htc_debug_live_count(const htc_table_t *t) {
             }
         }
     for (uint32_t ei = 0; ei < HTC_STASH_MAX; ei++) {
-        uint64_t w = atomic_load_explicit(&t->stash.slots[ei], memory_order_relaxed);
+        uint64_t w = atomic_load_explicit(&g->overflow.slots[ei], memory_order_relaxed);
         if (htc_slot_live(w)) count++;
     }
     return count;
@@ -2050,7 +2101,9 @@ bool htc_debug_slow_find(const htc_table_t *t, uint64_t hash,
     }
 
     /* Scan stash */
-    const htc_stash_t *ss = t->shards ? &t->shards[htc_shard_of(b1, t->shard_count)].stash : &t->stash;
+    const htc_stash_t *overflow = &g->overflow;
+    const htc_stash_t *ss = t->shards ?
+        &t->shards[htc_shard_of(b1, t->shard_count)].stash : overflow;
     for (uint32_t i = 0; i < HTC_STASH_MAX; i++) {
         uint64_t w = atomic_load_explicit(&ss->slots[i], HTC_MO_ACQUIRE);
         if (!htc_slot_live(w)) continue;
@@ -2061,10 +2114,10 @@ bool htc_debug_slow_find(const htc_table_t *t, uint64_t hash,
             return true;
         }
     }
-    /* Try global stash too */
-    if (ss != &t->stash) {
+    /* Try generation-local overflow too. */
+    if (ss != overflow) {
         for (uint32_t i = 0; i < HTC_STASH_MAX; i++) {
-            uint64_t w = atomic_load_explicit(&t->stash.slots[i], HTC_MO_ACQUIRE);
+            uint64_t w = atomic_load_explicit(&overflow->slots[i], HTC_MO_ACQUIRE);
             if (!htc_slot_live(w)) continue;
             if (htc_slot_tag(w) != tag) continue;
             htc_record_t *r = htc_arena_ptr(t->arena, htc_slot_index(w));
@@ -2136,7 +2189,9 @@ void htc_debug_explain_miss(const htc_table_t *t, uint64_t hash) {
 
     /* Stashes */
     printf("--- stashes ---\n");
-    const htc_stash_t *ss = t->shards ? &t->shards[htc_shard_of(b1, t->shard_count)].stash : &t->stash;
+    const htc_stash_t *overflow = &g->overflow;
+    const htc_stash_t *ss = t->shards ?
+        &t->shards[htc_shard_of(b1, t->shard_count)].stash : overflow;
     for (uint32_t i = 0; i < HTC_STASH_MAX; i++) {
         uint64_t w = atomic_load_explicit(&ss->slots[i], HTC_MO_ACQUIRE);
         if (!htc_slot_live(w)) { printf("  stash[%u]: EMPTY\n", i); continue; }
@@ -2148,21 +2203,23 @@ void htc_debug_explain_miss(const htc_table_t *t, uint64_t hash) {
         printf("  stash[%u]: LIVE idx=%lu tag_match=%d hash_match=%d flags=%lu\n",
                i, (unsigned long)idx, tag_match, hash_match, flags);
     }
-    if (ss != &t->stash) {
-        printf("--- global stash ---\n");
+    if (ss != overflow) {
+        printf("--- generation overflow ---\n");
         for (uint32_t i = 0; i < HTC_STASH_MAX; i++) {
-            uint64_t w = atomic_load_explicit(&t->stash.slots[i], HTC_MO_ACQUIRE);
-            if (!htc_slot_live(w)) { printf("  global_stash[%u]: EMPTY\n", i); continue; }
+            uint64_t w = atomic_load_explicit(&overflow->slots[i], HTC_MO_ACQUIRE);
+            if (!htc_slot_live(w)) { printf("  overflow[%u]: EMPTY\n", i); continue; }
             uint32_t idx = htc_slot_index(w);
-            printf("  global_stash[%u]: LIVE idx=%lu\n", i, (unsigned long)idx);
+            printf("  overflow[%u]: LIVE idx=%lu\n", i, (unsigned long)idx);
         }
     }
 
     /* Old generation */
-    if (g->old) {
+    htc_table_gen_t *old_gen = atomic_load_explicit(&g->old, HTC_MO_ACQUIRE);
+    if (old_gen && atomic_load_explicit(
+            &old_gen->state, HTC_MO_ACQUIRE) == HTC_GEN_FREEZING) {
         printf("--- old generation ---\n");
         uint64_t old_val;
-        bool found = htc_find_in_old_gen(g->old, g->arena, hash, tag, &old_val);
+        bool found = htc_find_in_old_gen(old_gen, g->arena, hash, tag, &old_val);
         printf("  found in old gen: %s\n", found ? "YES" : "NO");
     }
     printf("=== end miss certificate ===\n");
@@ -2256,7 +2313,9 @@ void htc_debug_explain_hash(const htc_table_t *t_, uint64_t hash)
     printf("  bucket_mask   = 0x%x\n", g->bucket_mask);
     printf("  num_buckets   = %u\n", g->num_buckets);
     printf("  gen->state    = %d\n", atomic_load_explicit(&g->state, memory_order_relaxed));
-    printf("  gen->old      = %s\n", g->old ? "present" : "NULL");
+    printf("  gen->old      = %s\n",
+           atomic_load_explicit(&g->old, HTC_MO_ACQUIRE) ?
+           "present" : "NULL");
 
     /* Primary bucket */
     printf("--- primary bucket %u ---\n", b1);
@@ -2310,7 +2369,9 @@ void htc_debug_explain_hash(const htc_table_t *t_, uint64_t hash)
 
     /* Stashes */
     printf("--- stashes ---\n");
-    htc_stash_t *ss = t->shards ? &t->shards[htc_shard_of(b1, t->shard_count)].stash : &t->stash;
+    htc_stash_t *overflow = &g->overflow;
+    htc_stash_t *ss = t->shards ?
+        &t->shards[htc_shard_of(b1, t->shard_count)].stash : overflow;
     for (uint32_t i = 0; i < HTC_STASH_MAX; i++) {
         uint64_t w = atomic_load_explicit(&ss->slots[i], HTC_MO_ACQUIRE);
         if (htc_slot_empty(w)) continue;
@@ -2326,16 +2387,16 @@ void htc_debug_explain_hash(const htc_table_t *t_, uint64_t hash)
                 printf("    *** MATCH (stash slot %u) ***\n", i);
         }
     }
-    if (ss != &t->stash) {
+    if (ss != overflow) {
         for (uint32_t i = 0; i < HTC_STASH_MAX; i++) {
-            uint64_t w = atomic_load_explicit(&t->stash.slots[i], HTC_MO_ACQUIRE);
+            uint64_t w = atomic_load_explicit(&overflow->slots[i], HTC_MO_ACQUIRE);
             if (htc_slot_empty(w)) continue;
-            printf("  global_stash[%u]: idx=%lu tag=0x%04x\n",
+            printf("  overflow[%u]: idx=%lu tag=0x%04x\n",
                    i, htc_slot_index(w), htc_slot_tag(w));
             if (htc_slot_live(w)) {
                 htc_record_t *r = htc_arena_ptr(g->arena, htc_slot_index(w));
                 if (r->identity_hash == hash)
-                    printf("    *** MATCH (global stash %u) ***\n", i);
+                    printf("    *** MATCH (generation overflow %u) ***\n", i);
             }
         }
     }
@@ -2484,7 +2545,7 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
     uint32_t s1 = 0, s2 = 0;
 
     for (int attempt = 0; attempt < 4; attempt++) {
-        htc_epoch_pin(t->epoch);
+        if (htc_epoch_pin(t->epoch) == 0) return HTC_ERR_THREAD_LIMIT;
         htc_table_gen_t *gen = atomic_load_explicit(&t->current_gen, HTC_MO_ACQUIRE);
         if (!gen) { htc_epoch_unpin(t->epoch); return HTC_ERR_OOM; }
         htc_witness_record(HTC_WIT_LOAD_GEN, hash, 0, 0, 0, 0, 0);
@@ -2549,7 +2610,9 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
                 return HTC_ERR_DUPLICATE;
             }
         }
-        htc_stash_t *stash_ptr = t->shards ? &t->shards[htc_shard_of(b1, t->shard_count)].stash : &t->stash;
+        htc_stash_t *stash_ptr = t->shards ?
+            &t->shards[htc_shard_of(b1, t->shard_count)].stash :
+            &gen->overflow;
         if (htc_stash_find(stash_ptr, t->arena, hash, tag) >= 0) {
             if (t->shards) htc_unlock_shards(t->shards, s1, s2);
             htc_epoch_unpin(t->epoch);
@@ -2801,7 +2864,7 @@ htc_error_t htc_upsert(htc_table_t *t, uint64_t hash, uint64_t value)
     if (!t) return HTC_ERR_OOM;
 
     for (int attempt = 0; attempt < 4; attempt++) {
-        htc_epoch_pin(t->epoch);
+        if (htc_epoch_pin(t->epoch) == 0) return HTC_ERR_THREAD_LIMIT;
         htc_table_gen_t *gen = atomic_load_explicit(&t->current_gen, HTC_MO_ACQUIRE);
         if (!gen) { htc_epoch_unpin(t->epoch); return HTC_ERR_OOM; }
 
@@ -2851,11 +2914,13 @@ htc_error_t htc_upsert(htc_table_t *t, uint64_t hash, uint64_t value)
                 return HTC_OK;
             }
         }
-        htc_stash_t *ss = gen->shards ? &gen->shards[htc_shard_of(b1, gen->shard_count)].stash : &t->stash;
+        htc_stash_t *overflow = &gen->overflow;
+        htc_stash_t *ss = gen->shards ?
+            &gen->shards[htc_shard_of(b1, gen->shard_count)].stash : overflow;
         htc_stash_t *hit_ss = ss;
         int sti = htc_stash_find(ss, t->arena, hash, tag);
-        if (sti < 0 && ss != &t->stash) {
-            hit_ss = &t->stash;
+        if (sti < 0 && ss != overflow) {
+            hit_ss = overflow;
             sti = htc_stash_find(hit_ss, t->arena, hash, tag);
         }
         if (sti >= 0) {
@@ -2887,7 +2952,7 @@ htc_error_t htc_update(htc_table_t *t, uint64_t hash, uint64_t value)
      * records remain valid throughout the scan.  Without pinning, a
      * concurrent grow could free the old generation's buckets via epoch
      * reclamation while this thread still dereferences them. */
-    htc_epoch_pin(t->epoch);
+    if (htc_epoch_pin(t->epoch) == 0) return HTC_ERR_THREAD_LIMIT;
 
     htc_table_gen_t *gen = atomic_load_explicit(&t->current_gen, HTC_MO_ACQUIRE);
     if (!gen) { htc_epoch_unpin(t->epoch); return HTC_ERR_OOM; }
@@ -2924,12 +2989,17 @@ htc_error_t htc_update(htc_table_t *t, uint64_t hash, uint64_t value)
         }
     }
     {
-        htc_stash_t *ss = gen->shards ? &gen->shards[htc_shard_of(b1, gen->shard_count)].stash : &t->stash;
+        htc_stash_t *overflow = &gen->overflow;
+        htc_stash_t *ss = gen->shards ?
+            &gen->shards[htc_shard_of(b1, gen->shard_count)].stash : overflow;
+        htc_stash_t *found = ss;
         int si = htc_stash_find(ss, t->arena, hash, tag);
-        if (si < 0 && ss != &t->stash)
-            si = htc_stash_find(&t->stash, t->arena, hash, tag);
+        if (si < 0 && ss != overflow) {
+            si = htc_stash_find(overflow, t->arena, hash, tag);
+            if (si >= 0) found = overflow;
+        }
         if (si >= 0) {
-            uint64_t w = atomic_load_explicit(&ss->slots[si], HTC_MO_ACQUIRE);
+            uint64_t w = atomic_load_explicit(&found->slots[si], HTC_MO_ACQUIRE);
             atomic_store_explicit(&htc_arena_ptr(t->arena, htc_slot_index(w))->user_value,
                              value, HTC_MO_RELEASE);
             htc_epoch_unpin(t->epoch);
@@ -2938,9 +3008,12 @@ htc_error_t htc_update(htc_table_t *t, uint64_t hash, uint64_t value)
     }
 
     /* Not found in current gen — check old gen */
-    if (gen->old) {
+    htc_table_gen_t *old_gen = atomic_load_explicit(
+        &gen->old, HTC_MO_ACQUIRE);
+    if (old_gen && atomic_load_explicit(
+            &old_gen->state, HTC_MO_ACQUIRE) == HTC_GEN_FREEZING) {
         uint64_t old_val = 0;
-        if (htc_find_in_old_gen(gen->old, t->arena, hash, tag, &old_val)) {
+        if (htc_find_in_old_gen(old_gen, t->arena, hash, tag, &old_val)) {
             htc_ensure_chunk_migrated(t, b1);
             if (b2 != b1) htc_ensure_chunk_migrated(t, b2);
         }
@@ -2958,7 +3031,7 @@ htc_error_t htc_find_scoped(const htc_table_t *t_, uint64_t hash, uint64_t *out_
     for (;;) {
         /* Pin epoch BEFORE loading current_gen so that epoch reclamation
          * can safely free retired generations. */
-        htc_epoch_pin(t->epoch);
+        if (htc_epoch_pin(t->epoch) == 0) return HTC_ERR_THREAD_LIMIT;
 
         htc_table_gen_t *g = atomic_load_explicit(&t->current_gen, HTC_MO_ACQUIRE);
         if (!g) { htc_epoch_unpin(t->epoch); return HTC_ERR_OOM; }
@@ -3061,12 +3134,14 @@ htc_error_t htc_find_scoped(const htc_table_t *t_, uint64_t hash, uint64_t *out_
         }
 
         {
-            htc_stash_t *ss = g->shards ? &g->shards[htc_shard_of(b1, g->shard_count)].stash : &t->stash;
+            htc_stash_t *overflow = &g->overflow;
+            htc_stash_t *ss = g->shards ?
+                &g->shards[htc_shard_of(b1, g->shard_count)].stash : overflow;
             int si = htc_stash_find(ss, g->arena, hash, tag);
             htc_stash_t *found = ss;
-            if (si < 0 && ss != &t->stash) {
-                si = htc_stash_find(&t->stash, g->arena, hash, tag);
-                if (si >= 0) found = &t->stash;
+            if (si < 0 && ss != overflow) {
+                si = htc_stash_find(overflow, g->arena, hash, tag);
+                if (si >= 0) found = overflow;
             }
             if (si >= 0) {
                 uint64_t w = atomic_load_explicit(&found->slots[si], HTC_MO_ACQUIRE);
@@ -3085,8 +3160,11 @@ htc_error_t htc_find_scoped(const htc_table_t *t_, uint64_t hash, uint64_t *out_
             }
         }
 
-        if (g->old && atomic_load_explicit(&g->old->state, HTC_MO_ACQUIRE) == HTC_GEN_FREEZING) {
-            if (htc_find_in_old_gen(g->old, g->arena, hash, tag, out_value)) {
+        htc_table_gen_t *old_gen = atomic_load_explicit(
+            &g->old, HTC_MO_ACQUIRE);
+        if (old_gen && atomic_load_explicit(
+                &old_gen->state, HTC_MO_ACQUIRE) == HTC_GEN_FREEZING) {
+            if (htc_find_in_old_gen(old_gen, g->arena, hash, tag, out_value)) {
                 HTC_STAT_INC(t->stats.find_oldgen_hit);
                 /* epoch remains pinned — caller must htc_epoch_unpin */
                 return HTC_OK;
@@ -3116,7 +3194,7 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
 {
     if (!t) return HTC_ERR_OOM;
 
-    htc_epoch_pin(t->epoch);
+    if (htc_epoch_pin(t->epoch) == 0) return HTC_ERR_THREAD_LIMIT;
     htc_table_gen_t *gen = atomic_load_explicit(&t->current_gen, HTC_MO_ACQUIRE);
     if (!gen) { htc_epoch_unpin(t->epoch); return false; }
 
@@ -3199,12 +3277,14 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
         }
     }
     {
-        htc_stash_t *ss = gen->shards ? &gen->shards[htc_shard_of(b1, gen->shard_count)].stash : &t->stash;
+        htc_stash_t *overflow = &gen->overflow;
+        htc_stash_t *ss = gen->shards ?
+            &gen->shards[htc_shard_of(b1, gen->shard_count)].stash : overflow;
         int si = htc_stash_find(ss, t->arena, hash, tag);
         htc_stash_t *found = ss;
-        if (si < 0 && ss != &t->stash) {
-            si = htc_stash_find(&t->stash, t->arena, hash, tag);
-            if (si >= 0) found = &t->stash;
+        if (si < 0 && ss != overflow) {
+            si = htc_stash_find(overflow, t->arena, hash, tag);
+            if (si >= 0) found = overflow;
         }
         if (si >= 0) {
             uint64_t w = atomic_load_explicit(&found->slots[si], HTC_MO_ACQUIRE);
@@ -3227,9 +3307,12 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash)
     }
 
     /* Not found in current gen — try old generations (post-migration) */
-    if (gen->old) {
+    htc_table_gen_t *old_gen = atomic_load_explicit(
+        &gen->old, HTC_MO_ACQUIRE);
+    if (old_gen && atomic_load_explicit(
+            &old_gen->state, HTC_MO_ACQUIRE) == HTC_GEN_FREEZING) {
         uint64_t old_val = 0;
-        if (htc_find_in_old_gen(gen->old, t->arena, hash, tag, &old_val)) {
+        if (htc_find_in_old_gen(old_gen, t->arena, hash, tag, &old_val)) {
             htc_ensure_chunk_migrated(t, b1);
             if (b2 != b1) htc_ensure_chunk_migrated(t, b2);
             int si = htc_bucket_scan(&gen->buckets[b1], &gen->meta[b1],

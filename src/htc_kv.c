@@ -250,8 +250,11 @@ bool htc_kv_remove(htc_kv_t *kv, const void *key, size_t klen) {
      * Epoch remains pinned through retire_custom so that the OOM
      * synchronous-fallback path (which frees e immediately) cannot
      * race with a concurrent epoch_collect on another thread. */
+    if (!htc_epoch_retire_custom(kv->t->epoch, kv_entry_retire_cb, e)) {
+        htc_epoch_unpin(kv->t->epoch);
+        return true;
+    }
     list_remove(kv, e);
-    htc_epoch_retire_custom(kv->t->epoch, kv_entry_retire_cb, e);
     htc_epoch_unpin(kv->t->epoch);
     return true;
 }
@@ -270,7 +273,8 @@ void htc_kv_iter_init(htc_kv_iter_t *it, const htc_kv_t *kv) {
     it->vlen = 0;
     if (kv) {
         htc_table_gen_t *g = atomic_load_explicit(&kv->t->current_gen, memory_order_acquire);
-        it->count = g && g->arena ? g->arena->count : 0;
+        it->count = g && g->arena ? atomic_load_explicit(
+            &g->arena->count, memory_order_acquire) : 0;
     } else {
         it->count = 0;
     }
@@ -284,7 +288,8 @@ bool htc_kv_iter_next(htc_kv_iter_t *it) {
     while (it->idx < it->count) {
         uint32_t i = it->idx++;
         htc_record_t *r = htc_arena_ptr(g->arena, i);
-        if (!r || r->identity_hash == 0) continue;  /* freed/deleted slot */
+        if (!r || atomic_load_explicit(&r->identity_hash,
+                                       memory_order_acquire) == 0) continue;
         if (atomic_load_explicit(&r->flags, memory_order_acquire) != 0) continue;  /* removed */
         uint64_t ptr = atomic_load_explicit(&r->user_value, memory_order_relaxed);
         if (!ptr) continue;
@@ -312,15 +317,21 @@ size_t htc_kv_memory_bytes(const htc_kv_t *kv) {
      * concurrent removes (and retired via epoch reclamation) are not
      * reclaimed mid-scan.  Without pinning, DRAUGR_USE_MALLOC mode can
      * free the htc_kv_entry_t struct, making e->klen/e->vlen a UAF. */
-    htc_epoch_pin(kv->t->epoch);
+    if (htc_epoch_pin(kv->t->epoch) == 0) return 0;
 
     htc_table_gen_t *g = atomic_load_explicit(&kv->t->current_gen, memory_order_acquire);
     if (g && g->arena) {
         /* Count blocks */
-        htc_arena_block_t *b = atomic_load_explicit(&g->arena->head, memory_order_relaxed);
-        while (b) { total += sizeof(htc_arena_block_t); b = b->next; }
+        htc_arena_block_t *b = atomic_load_explicit(
+            &g->arena->head, memory_order_acquire);
+        while (b) {
+            total += sizeof(htc_arena_block_t);
+            b = atomic_load_explicit(&b->next, memory_order_acquire);
+        }
         total += (size_t)g->arena->free_cap * sizeof(uint32_t);
-        for (uint32_t i = 0; i < g->arena->count; i++) {
+        uint32_t count = atomic_load_explicit(
+            &g->arena->count, memory_order_acquire);
+        for (uint32_t i = 0; i < count; i++) {
             htc_record_t *r = htc_arena_ptr(g->arena, i);
             if (!r) continue;
             if (atomic_load_explicit(&r->flags, memory_order_acquire) != 0) continue;

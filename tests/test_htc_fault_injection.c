@@ -2,7 +2,7 @@
  * test_fault_injection.c — Fault injection tests for htc and ht
  *
  * Battery coverage:
- *   M4: htc_epoch_retire_custom_oom  (retire node malloc fail → sync callback)
+ *   M4: htc_epoch_retire_custom_oom  (retire node malloc fail → retain owner)
  *   A1: htc_grow_bitmap_oom          (calloc fail during grow → clean recovery)
  *   A2: ht_bare_resize_oom           (calloc fail during resize → table unchanged)
  *   A3: htc_arena_alloc_block_oom    (calloc fail for arena block → ERR_OOM)
@@ -23,11 +23,11 @@ static uint64_t hash_seq(int i) {
 
 /* ─── M4: htc_epoch_retire_custom OOM ──────────────────────────────
  * Insert one entry, remove it while the retire-node malloc fails.
- * The synchronous fallback should free key/val via the callback.
- * LeakSanitizer verifies no leak.                                */
+ * The removed entry remains owned by the tracking list until destroy.
+ * LeakSanitizer verifies that the retained ownership is reclaimed. */
 
 static void test_m4_retire_custom_oom(void) {
-    printf("  M4: htc_epoch_retire_custom OOM fallback ... ");
+    printf("  M4: htc_epoch_retire_custom OOM retention ... ");
 
     for (int attempt = 0; attempt < 200; attempt++) {
         alloc_mock_reset();
@@ -58,9 +58,10 @@ static void test_m4_retire_custom_oom(void) {
             continue;
         }
 
-        /* Remove succeeded with the retire node malloc failing.
-         * The callback ran synchronously, freeing key/val copies.
-         * Destroy must complete without leak. */
+        /* Logical removal succeeds even when deferred-retirement metadata
+         * cannot be allocated.  The entry remains list-owned until destroy. */
+        size_t vlen = sizeof(vbuf);
+        assert(!htc_kv_find(kv, kbuf, strlen(kbuf)+1, vbuf, &vlen));
         htc_kv_destroy(kv);
         printf("PASS (fail_at=%d)\n", setup_count + 1 + attempt);
         return;

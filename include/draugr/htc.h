@@ -77,9 +77,11 @@ typedef enum {
  *   globally visible before being stored as the value.
  *
  * Epoch-based reclamation (EBR):
- *   Every reader must call htc_epoch_pin before accessing records and
- *   htc_epoch_unpin after.  Up to HTC_EPOCH_MAX_THREADS (64) threads.
- *   htc_thread_detach() clears front cache and releases epoch slot.
+ *   Every reader pins an epoch before accessing records and unpins after.
+ *   An outer pin leases one of HTC_EPOCH_MAX_THREADS (64) slots; nested
+ *   operations on the same table share that lease.  Slot exhaustion is
+ *   reported as HTC_ERR_THREAD_LIMIT.  htc_thread_detach() clears the
+ *   calling thread's front cache after all operations are unpinned.
  *
  * Destroy:
  *   htc_destroy is QUIESCENT-ONLY: no concurrent operations may be in
@@ -111,28 +113,23 @@ typedef enum {
  *    theoretically possible.  Not expected in practice (2^32 reuses
  *    requires billions of insert/remove cycles on a single index).
  *
- * 3. htc_epoch_retire allocates retire nodes dynamically.
- *    If allocation fails, the record is freed synchronously (safe —
- *    slot was already cleared under seq protection).  This means
- *    remove is not allocation-free in the retire-node sense.
+ * 3. Epoch retirement allocates retire nodes dynamically.
+ *    If allocation fails, an unreachable record remains quarantined until
+ *    table destruction rather than being reused while readers may retain
+ *    its arena index.
  *
  * 4. htc_epoch_retire_gen may fail (OOM).
  *    On failure, the old generation remains reachable via the gen
  *    chain and is freed during htc_destroy().  No leak, but memory
  *    pressure may accumulate until destroy.
  *
- * 5. TSAN may report false positives on custom atomics.
- *    The implementation uses __atomic builtins which TSAN generally
- *    understands, but some benign races in stats counters may be
- *    flagged.
- *
- * 6. PATHOLOGICAL vs OOM:
+ * 5. PATHOLOGICAL vs OOM:
  *    htc_insert returns HTC_ERR_PATHOLOGICAL after 4 failed
  *    grow/reseed attempts.  This means the table could not find a
  *    valid placement within configured budgets.  Prior successful
  *    inserts remain findable.  Distinguished from OOM.
  *
- * 7. Reseed changes placement for all entries.
+ * 6. Reseed changes placement for all entries.
  *    This is intentional: reseed redistributes across the key space.
  *    Front cache entries remain valid because they are keyed by
  *    identity_hash, not placement.

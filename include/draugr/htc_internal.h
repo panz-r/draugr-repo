@@ -45,9 +45,9 @@ extern "C" {
 #define HTC_SLOT_HOT_MASK    0x2000000000000000ULL
 
 typedef struct {
-    uint64_t identity_hash;
+    _Atomic uint64_t identity_hash;
     uint64_t placement_hash;
-    uint32_t generation;
+    _Atomic uint32_t generation;
     _Atomic uint32_t  flags;
     _Atomic uint64_t user_value;
 } htc_record_t;
@@ -121,20 +121,14 @@ typedef struct __attribute__((aligned(16))) {
  *   FREED (meta+buckets+migrated_bitmap freed, gen struct freed)
  *
  * Thread epoch lifecycle:
- *   UNREGISTERED (htc_epoch_tid == UINT_MAX)
+ *   UNPINNED
  *     │
- *     ▼ (htc_epoch_pin: first call — CAS into thread_epoch[])
- *   REGISTERED (slot allocated, tid valid)
- *     │
- *     ├──→ PINNED (htc_epoch_pin: store global_epoch to slot)
- *     │        │
- *     │        ▼ (htc_epoch_unpin: store 0 to slot)
- *     │    UNPINNED (slot=0, thread known to be quiescent)
- *     │        │
- *     │        └──→ PINNED (next htc_epoch_pin)
- *     │
- *     ▼ (htc_thread_detach: memset cache, tid=UINT_MAX)
- *   UNREGISTERED
+ *     ▼ (outer pin: CAS a zero thread_epoch[] slot to global_epoch)
+ *   PINNED (thread owns one slot for this controller)
+ *     │  ├── nested same-controller pin increments TLS depth
+ *     │  └── cross-controller nested pin fails
+ *     ▼ (outermost unpin: release-store zero and release the lease)
+ *   UNPINNED
  *
  * Front-cache entry lifecycle:
  *   INVALID (valid=0)
@@ -258,9 +252,9 @@ typedef struct __attribute__((aligned(16))) {
  *   ACQUIRE — ensures collector sees thread's most recent epoch,
  *   preventing premature reclamation.
  *
- * epoch.thread_epoch[] STORE (pin):
- *   RELEASE — paired with collector's ACQUIRE.  Ensures thread's
- *   epoch is visible to collector.
+ * epoch.thread_epoch[] CAS (outer pin):
+ *   ACQ_REL — exclusively leases a zero slot and publishes the reader's
+ *   epoch before any protected generation or record access.
  *
  * epoch.thread_epoch[] STORE (unpin):
  *   RELEASE — ensures unpin (0) is visible; paired with collector's
@@ -352,22 +346,23 @@ typedef struct {
 #define HTC_ARENA_BLOCK_MASK   (HTC_ARENA_BLOCK_SIZE - 1)
 
 typedef struct htc_arena_block {
-    struct htc_arena_block *next;
-    htc_record_t            recs[HTC_ARENA_BLOCK_SIZE];
+    _Atomic(struct htc_arena_block *) next;
+    htc_record_t                     recs[HTC_ARENA_BLOCK_SIZE];
 } htc_arena_block_t;
 _Static_assert(sizeof(htc_arena_block_t) == 8 + HTC_ARENA_BLOCK_SIZE * sizeof(htc_record_t),
                "htc_arena_block_t layout changed");
 
 typedef struct {
     _Atomic(htc_arena_block_t *) head;  /* first block in linked list */
-    uint32_t                        count;
+    htc_arena_block_t              *tail;  /* written under lock */
+    _Atomic uint32_t                 count;
     uint32_t                       *free_idx;
     uint32_t                        free_count;
     uint32_t                        free_cap;
     void                           *allocator;
     htc_spinlock_t                  lock;
 } htc_arena_t;
-_Static_assert(sizeof(htc_arena_t) == 48, "htc_arena_t layout changed; review packing");
+_Static_assert(sizeof(htc_arena_t) == 56, "htc_arena_t layout changed; review packing");
 
 /* Stash: per-shard overflow, fixed at HTC_STASH_MAX entries.
  * Uses an embedded array so lock-free readers never see a dangling
@@ -493,13 +488,14 @@ typedef struct htc_table_gen {
     htc_bucket_meta_t *meta;
     htc_arena_t       *arena;      /* per-shard arena access via htc_shard_arena() */
     htc_shard_t       *shards;
+    htc_stash_t        overflow;
     _Atomic uint64_t  *migrated_bitmap;
     uint64_t           seed;       /* placement seed for this generation */
     uint32_t           bucket_mask;
     uint32_t           num_buckets;
     uint32_t           shard_count;
     uint32_t           chunk_count;
-    struct htc_table_gen *old;
+    _Atomic(struct htc_table_gen *) old;
 } htc_table_gen_t;
 
 /* Returns the arena for a given bucket's shard */
@@ -598,7 +594,6 @@ struct htc_table {
     htc_bucket_t      *buckets;
     htc_bucket_meta_t *meta;
     htc_arena_t       *arena;      /* global record arena */
-    htc_stash_t        stash;
     void    *allocator;
 
     /* Phase 2: concurrency control */
@@ -815,13 +810,13 @@ static inline void htc_bucket_seq_end(htc_bucket_meta_t *m, htc_seq_guard_t g) {
  * Epoch helpers (Phase 2)
  * Readers pin epoch before accessing arena records;
  * writers retire records after clearing slots.
- * Thread-local TID auto-registers on first call; crashes/forgetful threads
- * block GC until their slot is manually cleared.
+ * Each outer pin leases a unique slot. Nested pins on the same controller
+ * share that lease; a nested pin on another controller fails.
  * ============================================================================ */
 
 uint64_t htc_epoch_pin(htc_epoch_ctl_t *ep);
 void    htc_epoch_unpin(htc_epoch_ctl_t *ep);
-void    htc_epoch_retire_custom(htc_epoch_ctl_t *ep, htc_retire_fn cb, void *ctx);
+bool    htc_epoch_retire_custom(htc_epoch_ctl_t *ep, htc_retire_fn cb, void *ctx);
 
 /* ============================================================================
  * Shard locking helpers (Phase 2)
@@ -858,16 +853,22 @@ static inline bool htc_front_cache_lookup(const htc_front_cache_t *c,
             && c->entries[i].table == table
             && c->entries[i].table_id == table_id
             && c->entries[i].hash == hash) {
-            if (c->entries[i].arena_idx >= a->count) continue;
+            if (c->entries[i].arena_idx >= atomic_load_explicit(
+                    &a->count, memory_order_acquire)) continue;
             htc_record_t *r = htc_arena_ptr(a, c->entries[i].arena_idx);
-            if (r->generation == c->entries[i].generation
-                && r->identity_hash == hash
+            uint32_t generation = atomic_load_explicit(
+                &r->generation, HTC_MO_ACQUIRE);
+            if (generation == c->entries[i].generation
+                && atomic_load_explicit(&r->identity_hash,
+                                        HTC_MO_ACQUIRE) == hash
                 && atomic_load_explicit(&r->flags, HTC_MO_ACQUIRE) == 0) {
                 *out_value = atomic_load_explicit(&r->user_value, HTC_MO_ACQUIRE);
                 /* Double-check flags after value load: a concurrent delete
                  * may have set flags between the first flags check and the
                  * value load. (Battery 12 Q5) */
-                if (atomic_load_explicit(&r->flags, HTC_MO_ACQUIRE) != 0)
+                if (atomic_load_explicit(&r->flags, HTC_MO_ACQUIRE) != 0
+                    || atomic_load_explicit(&r->generation,
+                                            HTC_MO_ACQUIRE) != generation)
                     continue;
                 return true;
             }
@@ -1012,7 +1013,7 @@ void htc_stash_remove_at(htc_stash_t *s, unsigned idx);
 void htc_stash_maintain(htc_stash_t *s);
 
 /* Epoch operations (Phase 2) */
-void htc_epoch_retire(htc_epoch_ctl_t *ep, htc_arena_t *a, uint32_t arena_idx);
+bool htc_epoch_retire(htc_epoch_ctl_t *ep, htc_arena_t *a, uint32_t arena_idx);
 bool htc_epoch_retire_gen(htc_epoch_ctl_t *ep, struct htc_table_gen *gen);
 uint64_t htc_epoch_collect(htc_epoch_ctl_t *ep, htc_arena_t *a);
 void htc_epoch_advance(htc_epoch_ctl_t *ep);
