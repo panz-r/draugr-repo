@@ -353,7 +353,7 @@ if(DRAUGR_USE_MALLOC)
     target_compile_definitions(test_arena PRIVATE DRAUGR_USE_MALLOC)
 endif()
 draugr_apply_sanitizer(test_arena)
-target_link_libraries(test_arena m)
+target_link_libraries(test_arena m Threads::Threads)
 add_test(NAME arena COMMAND test_arena)
 
 add_executable(test_arena_concurrent test_arena_concurrent.c)

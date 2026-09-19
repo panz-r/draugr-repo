@@ -9,6 +9,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake" ${CMAKE_MODULE_PATH})
 
 include(CheckCCompilerFlag)
+find_package(Threads REQUIRED)
 
 # ─── Library target ──────────────────────────────────────────────────
 option(ENABLE_ASAN "Enable Address Sanitizer" OFF)

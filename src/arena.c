@@ -388,8 +388,13 @@ static struct arena_tcache *tcache_get(struct arena *a) {
         return &available->tc;
     }
 
-    struct tcache_node *node = calloc(1, sizeof(*node));
+    /* The embedded cache bins over-align the entire node. Request that
+     * alignment explicitly; calloc only guarantees fundamental alignment.
+     * TLS owns this storage across arena clear/destroy and node reuse. */
+    struct tcache_node *node = aligned_alloc(_Alignof(struct tcache_node),
+                                             sizeof(struct tcache_node));
     if (!node) return NULL;
+    memset(node, 0, sizeof(*node));
     atomic_init(&node->owner, a);
     node->thread_next = state->nodes;
     state->nodes = node;
@@ -449,6 +454,20 @@ size_t arena_test_tcache_node_count(void) {
     pthread_mutex_unlock(&tcache_registry_lock);
 
     return count;
+}
+
+uintptr_t arena_test_tcache_address(const struct arena *a) {
+    uintptr_t address = 0;
+    pthread_mutex_lock(&tcache_registry_lock);
+    for (struct tcache_node *node = tcache_registry; node;
+         node = node->registry_next) {
+        if (node->owner == a) {
+            address = (uintptr_t)&node->tc;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&tcache_registry_lock);
+    return address;
 }
 #endif
 

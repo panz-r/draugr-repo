@@ -168,11 +168,13 @@ struct arena {
 struct arena *arena_create(size_t initial_capacity);
 void arena_destroy(struct arena *a);
 
+/* No alignment is guaranteed. Request any required alignment explicitly with
+ * arena_alloc_aligned, including alignment needed for typed object access. */
 void *arena_alloc(struct arena *a, size_t size);
 /*
  * Allocate size bytes aligned to alignment, which must be a nonzero power of
- * two. This is opt-in: arena_alloc retains its existing allocation layout and
- * alignment behavior. Free a successful allocation with arena_free_aligned.
+ * two. Alignment is opt-in; arena_alloc makes no alignment guarantee.
+ * Free a successful allocation with arena_free_aligned.
  */
 void *arena_alloc_aligned(struct arena *a, size_t size, size_t alignment);
 

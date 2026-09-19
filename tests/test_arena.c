@@ -364,6 +364,71 @@ static void test_arena_tcache_node_reuse(void) {
     }
 }
 
+typedef struct {
+    size_t previous_nodes;
+    bool aligned;
+    bool reused;
+    bool usable;
+} tcache_alignment_result_t;
+
+static void *tcache_alignment_worker(void *argument) {
+    tcache_alignment_result_t *result = argument;
+    const size_t sizes[] = {8, 16, 24, 32, 48, 64, 96, 128};
+    enum { ARENAS = 8 };
+    /* Simultaneously live arenas require distinct cache nodes. A fresh thread
+     * exercises allocation first, then reuse, and finally the TLS destructor. */
+    for (unsigned cycle = 0; cycle < 2; ++cycle) {
+        struct arena *arenas[ARENAS] = {0};
+        for (unsigned i = 0; i < ARENAS; ++i) {
+            struct arena *a = arenas[i] = arena_create(0);
+            if (!a) { result->usable = false; continue; }
+            for (unsigned clear = 0; clear < 2; ++clear) {
+                for (size_t sc = 0; sc < sizeof(sizes) / sizeof(sizes[0]); ++sc) {
+                    void *ptr = arena_alloc(a, sizes[sc]);
+                    if (!ptr) { result->usable = false; continue; }
+                    /* Payload is only used as bytes: no implicit alignment
+                     * requirement is imposed on ordinary arena_alloc. */
+                    memset(ptr, 0xA5, sizes[sc]);
+                    arena_free(a, ptr, sizes[sc]);
+                    void *cached = arena_alloc(a, sizes[sc]);
+                    if (cached != ptr) result->reused = false;
+                    if (cached) memset(cached, 0x5A, sizes[sc]);
+                    else result->usable = false;
+                    arena_free(a, cached, sizes[sc]);
+                }
+                uintptr_t address = arena_test_tcache_address(a);
+                if (!address || address % _Alignof(struct arena_tcache) != 0)
+                    result->aligned = false;
+                arena_clear(a);
+            }
+        }
+        if (arena_test_tcache_node_count() != result->previous_nodes + ARENAS)
+            result->reused = false;
+        for (unsigned i = 0; i < ARENAS; ++i) arena_destroy(arenas[i]);
+    }
+    return NULL;
+}
+
+static void test_arena_tcache_alignment(void) {
+    printf("Running: %s\n", __func__);
+    tcache_alignment_result_t result = {
+        .previous_nodes = arena_test_tcache_node_count(),
+        .aligned = true, .reused = true, .usable = true
+    };
+    pthread_t thread;
+    int status = pthread_create(&thread, NULL, tcache_alignment_worker, &result);
+    TEST_ASSERT_EQ(status, 0, "alignment test thread creation failed");
+    if (status != 0) return;
+    status = pthread_join(thread, NULL);
+    TEST_ASSERT_EQ(status, 0, "alignment test thread join failed");
+    if (status != 0) abort(); /* The worker may still reference result. */
+    TEST_ASSERT(result.aligned, "thread cache storage is not explicitly aligned");
+    TEST_ASSERT(result.reused, "thread cache entries or nodes were not reused");
+    TEST_ASSERT(result.usable, "thread cache allocation failed");
+    TEST_ASSERT_EQ(arena_test_tcache_node_count(), result.previous_nodes,
+                   "thread exit leaked cache nodes");
+}
+
 static void test_arena_cache_and_system_ownership(void) {
     printf("Running: %s\n", __func__);
 
@@ -440,6 +505,7 @@ static void test_arena_null_ops(void) {
 int main(void) {
     printf("=== Arena v4 Tests ===\n\n");
 
+    test_arena_tcache_alignment();
     test_arena_create_destroy();
     test_arena_alloc_small();
     test_arena_alloc_256();

@@ -16,6 +16,7 @@ bool   slab_set_contains(struct arena_slab_set *set, void *ptr);
 
 #ifdef DRAUGR_ARENA_TESTING
 size_t arena_test_tcache_node_count(void);
+uintptr_t arena_test_tcache_address(const struct arena *a);
 #endif
 
 #ifdef __cplusplus
