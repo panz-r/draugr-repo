@@ -658,9 +658,262 @@ static void test_bare_spill_find_all(void) {
 // Main
 // ============================================================================
 
+typedef struct {
+    const uint64_t *hashes;
+    const bool *live;
+    size_t count;
+    uint64_t hash;
+    bool *seen;
+} bare_membership_t;
+
+static bool bare_membership_cb(uint32_t value, void *context) {
+    bare_membership_t *state = context;
+    assert(value < state->count && state->live[value]);
+    assert((state->hashes[value] & HASH_MASK) == state->hash);
+    assert(!state->seen[value]);
+    state->seen[value] = true;
+    return true;
+}
+
+static void check_bare_membership(ht_bare_t *t, const uint64_t *hashes,
+                                  const bool *live, size_t count) {
+    bool seen[256] = {false};
+    assert(count <= sizeof(seen) / sizeof(seen[0]));
+    assert(ht_bare_check_invariants(t) == NULL);
+    bare_membership_t state = {hashes, live, count, 0, seen};
+    size_t expected = 0;
+    for (size_t i = 0; i < count; ++i) {
+        expected += live[i];
+        if (!live[i] || seen[i]) continue;
+        uint32_t value = VAL_NONE;
+        assert(ht_bare_find(t, hashes[i], &value));
+        assert(value < count && live[value]);
+        assert((hashes[value] & HASH_MASK) == (hashes[i] & HASH_MASK));
+        state.hash = hashes[i] & HASH_MASK;
+        ht_bare_find_all(t, hashes[i], bare_membership_cb, &state);
+    }
+    for (size_t i = 0; i < count; ++i) assert(seen[i] == live[i]);
+    assert(t->size == expected);
+    memset(seen, 0, sizeof(seen));
+    ht_iter_t iter = ht_bare_iter_begin(t);
+    uint64_t hash;
+    uint32_t value;
+    while (ht_bare_iter_next(t, &iter, &hash, &value)) {
+        state.hash = hash;
+        assert(bare_membership_cb(value, &state));
+    }
+    for (size_t i = 0; i < count; ++i) assert(seen[i] == live[i]);
+}
+
+static void test_bare_overflow_growth(void) {
+    const size_t windows[] = {0, 1, 16};
+    for (size_t capacity = 4; capacity <= 16; capacity *= 2) {
+        for (size_t w = 0; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+            for (unsigned wrap = 0; wrap < 2; ++wrap) {
+                ht_config_t cfg = {.initial_capacity = capacity,
+                    .max_load_factor = .75, .max_probe_dist = 1,
+                    .zombie_window = windows[w]};
+                ht_bare_t *t = ht_bare_create(&cfg, NULL);
+                assert(t);
+                uint64_t hashes[160];
+                bool live[160] = {false};
+                for (uint32_t i = 0; i < 160; ++i) {
+                    hashes[i] = wrap ? capacity - 1 : 2;
+                    assert(ht_bare_insert(t, hashes[i], i));
+                    live[i] = true;
+                    check_bare_membership(t, hashes, live, i + 1);
+                }
+                assert(t->capacity > capacity);
+                ht_bare_destroy(t);
+            }
+        }
+    }
+}
+
+static void test_bare_overflow_tombstone_preparation(void) {
+    ht_config_t cfg = {.initial_capacity = 8, .max_load_factor = .97,
+        .max_probe_dist = 1};
+    ht_bare_t *t = ht_bare_create(&cfg, NULL);
+    assert(t);
+    uint64_t hashes[41];
+    bool live[41] = {false};
+    /* Two main entries, 32 overflow entries, then tombstones at every other
+     * home. No load-factor growth is needed for the final insertion. */
+    for (uint32_t i = 0; i < 34; ++i) {
+        hashes[i] = 2;
+        assert(ht_bare_insert(t, hashes[i], i));
+        live[i] = true;
+    }
+    const uint64_t homes[] = {4, 5, 6, 7, 8, 9};
+    for (uint32_t i = 0; i < 6; ++i) {
+        hashes[34 + i] = homes[i];
+        assert(ht_bare_insert(t, homes[i], 34 + i));
+        assert(ht_bare_remove_val(t, homes[i], 34 + i));
+    }
+    assert(t->capacity == 8 && t->overflow_len == 32);
+    assert(t->tombstone_cnt == 6);
+    hashes[40] = 10;
+    assert(ht_bare_insert(t, hashes[40], 40));
+    live[40] = true;
+    check_bare_membership(t, hashes, live, 41);
+    ht_bare_destroy(t);
+}
+
+static void test_bare_automatic_shrink(void) {
+    for (unsigned by_value = 0; by_value < 2; ++by_value) {
+        ht_config_t cfg = {.initial_capacity = 128,
+            .max_load_factor = .75, .min_load_factor = .25,
+            .zombie_window = 1};
+        ht_bare_t *t = ht_bare_create(&cfg, NULL);
+        assert(t);
+        uint64_t hashes[40];
+        bool live[40];
+        for (uint32_t i = 0; i < 40; ++i) {
+            hashes[i] = i + 126; /* Include a wrapped run. */
+            live[i] = true;
+            assert(ht_bare_insert(t, hashes[i], i));
+        }
+        for (uint32_t i = 0; i < 39; ++i) {
+            if (by_value) assert(ht_bare_remove_val(t, hashes[i], i));
+            else assert(ht_bare_remove(t, hashes[i]) == 1);
+            live[i] = false;
+            if (i == 7) assert(t->capacity == 128); /* Exactly min load. */
+            if (i == 8) assert(t->capacity == 64);  /* Strictly below. */
+            check_bare_membership(t, hashes, live, 40);
+        }
+        assert(t->capacity == 4 && t->size == 1);
+        assert(ht_bare_resize(t, 128));
+        assert(!ht_bare_remove_val(t, hashes[39], 999));
+        assert(ht_bare_remove(t, 999) == 0);
+        assert(t->capacity == 128);
+        if (by_value) assert(ht_bare_remove_val(t, hashes[39], 39));
+        else assert(ht_bare_remove(t, hashes[39]) == 1);
+        live[39] = false;
+        assert(t->capacity == 4 && t->size == 0);
+        check_bare_membership(t, hashes, live, 40);
+        assert(ht_bare_insert(t, 2, 0));
+        assert(ht_bare_remove(t, 2) == 1 && t->capacity == 4);
+        ht_bare_destroy(t);
+    }
+    for (unsigned lane = 0; lane < 3; ++lane) {
+        for (unsigned by_value = 0; by_value < 2; ++by_value) {
+            ht_config_t cfg = {.initial_capacity = 128,
+                .max_load_factor = .75, .min_load_factor = .25,
+                .max_probe_dist = 1};
+            ht_bare_t *t = ht_bare_create(&cfg, NULL);
+            assert(t);
+            uint64_t hash = lane < 2 ? lane : 2;
+            for (uint32_t i = 0; i < 4; ++i)
+                assert(ht_bare_insert(t, hash, i));
+            if (lane == 2) assert(t->overflow_len == 2);
+            if (by_value) {
+                /* The last inserted entry is in overflow for lane 2. */
+                assert(ht_bare_remove_val(t, hash, 3));
+                assert(t->capacity == 64 && t->size == 3);
+                for (uint32_t i = 0; i < 3; ++i)
+                    assert(ht_bare_remove_val(t, hash, i));
+            } else assert(ht_bare_remove(t, hash) == 4);
+            assert(t->capacity == 4 && t->size == 0);
+            assert(ht_bare_check_invariants(t) == NULL);
+            ht_bare_destroy(t);
+        }
+    }
+    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = .75};
+    ht_bare_t *t = ht_bare_create(&cfg, NULL);
+    assert(t && ht_bare_insert(t, 2, 0));
+    assert(ht_bare_remove(t, 2) == 1 && t->capacity == 128);
+    ht_bare_destroy(t);
+
+    /* A high minimum must not override shrink headroom or maximum load. */
+    cfg.min_load_factor = .9;
+    cfg.max_load_factor = .2;
+    t = ht_bare_create(&cfg, NULL);
+    assert(t);
+    for (uint32_t i = 0; i < 20; ++i) assert(ht_bare_insert(t, i + 2, i));
+    assert(ht_bare_remove(t, 2) == 1 && t->capacity == 128);
+    t->max_load_factor = .75;
+    assert(ht_bare_resize(t, 32));
+    assert(ht_bare_remove(t, 3) == 1 && t->capacity == 32);
+    ht_bare_destroy(t);
+}
+
+static void test_embedded_bare_shrink_ownership(void) {
+    for (unsigned grow_spill = 0; grow_spill < 2; ++grow_spill) {
+        ht_config_t cfg = {.initial_capacity = 128,
+            .max_load_factor = .75, .min_load_factor = .4};
+        ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+        assert(t);
+        for (uint32_t i = 0; i < 4; ++i)
+            assert(ht_insert_with_hash(t, 2, "dup", 3, &i, sizeof(i)) == HT_INSERT_OK);
+        if (grow_spill) {
+            for (uint32_t i = 0; i < 9; ++i)
+                assert(ht_insert_with_hash(t, 0, &i, sizeof(i), &i, sizeof(i)) == HT_INSERT_OK);
+            assert(!t->bare.spill_in_block);
+        }
+        uint8_t *block = t->table_block;
+        uint32_t replacement = 99;
+        assert(ht_upsert_with_hash(t, 2, "dup", 3, &replacement,
+                                   sizeof(replacement)) == HT_INSERT_UPDATE);
+        assert(t->table_block == block && t->bare.main_block == block);
+        assert(t->bare.capacity == 128);
+        const uint32_t *found = ht_find_with_hash(t, 2, "dup", 3, NULL);
+        assert(found && *found == replacement);
+        if (grow_spill) {
+            for (uint32_t i = 0; i < 9; ++i) {
+                found = ht_find_with_hash(t, 0, &i, sizeof(i), NULL);
+                assert(found && *found == i);
+            }
+        }
+        assert(ht_check_invariants(t) == NULL);
+        ht_destroy(t);
+    }
+}
+
+static void test_bare_spill_bulk_removal(void) {
+    for (unsigned pattern = 0; pattern < 4; ++pattern) {
+        for (uint64_t removed_hash = 0; removed_hash < 2; ++removed_hash) {
+            ht_config_t cfg = {.initial_capacity = 8};
+            ht_bare_t *t = ht_bare_create(&cfg, NULL);
+            assert(t && ht_bare_remove(t, removed_hash) == 0);
+            uint64_t hashes[64];
+            bool live[64];
+            size_t removed = 0;
+            for (uint32_t i = 0; i < 64; ++i) {
+                hashes[i] = pattern == 0 ? removed_hash : pattern == 1 ? 1 - removed_hash :
+                    pattern == 2 ? i % 2 : (i / 8) % 2;
+                live[i] = hashes[i] != removed_hash;
+                removed += !live[i];
+                assert(ht_bare_insert(t, hashes[i], i));
+            }
+            assert(ht_bare_remove(t, removed_hash) == removed);
+            check_bare_membership(t, hashes, live, 64);
+            size_t slot = 0;
+            for (uint32_t i = 0; i < 64; ++i)
+                if (live[i]) assert(t->spill_vals[slot++] == i);
+            for (; slot < 64; ++slot) {
+                assert(t->spill_hash_pd[slot] == HASH_EMPTY);
+                assert(t->spill_vals[slot] == VAL_NONE);
+            }
+            assert(ht_bare_remove(t, removed_hash) == 0);
+            for (uint32_t i = 0; i < 64; ++i) {
+                if (live[i]) continue;
+                assert(ht_bare_insert(t, hashes[i], i));
+                live[i] = true;
+            }
+            check_bare_membership(t, hashes, live, 64);
+            ht_bare_destroy(t);
+        }
+    }
+}
+
 int run_ht_internal_tests(void) {
     printf("=== Internal API Tests ===\n\n");
 
+    test_bare_overflow_growth();
+    test_bare_overflow_tombstone_preparation();
+    test_bare_automatic_shrink();
+    test_embedded_bare_shrink_ownership();
+    test_bare_spill_bulk_removal();
     test_next_pow2();
     test_bare_compute_x();
     test_bare_spill_remove_val();

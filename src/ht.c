@@ -156,21 +156,22 @@ void bare_spill_find_all(const ht_bare_t *t, uint64_t h48,
 }
 
 size_t bare_spill_remove(ht_bare_t *t, uint64_t h48) {
-    size_t removed = 0;
-    for (size_t i = 0; i < t->spill_len; ) {
-        if (hpd_hash(t->spill_hash_pd[i]) == h48) {
-            memmove(&t->spill_hash_pd[i], &t->spill_hash_pd[i + 1],
-                    (t->spill_len - i - 1) * sizeof(uint64_t));
-            memmove(&t->spill_vals[i], &t->spill_vals[i + 1],
-                    (t->spill_len - i - 1) * sizeof(uint32_t));
-            t->spill_len--;
-            t->spill_hash_pd[t->spill_len] = HASH_EMPTY;
-            t->spill_vals[t->spill_len] = VAL_NONE;
-            t->size--;
-            removed++;
-        } else {
-            i++;
+    size_t write = 0;
+    size_t old_len = t->spill_len;
+    for (size_t read = 0; read < old_len; ++read) {
+        if (hpd_hash(t->spill_hash_pd[read]) == h48) continue;
+        if (write != read) {
+            t->spill_hash_pd[write] = t->spill_hash_pd[read];
+            t->spill_vals[write] = t->spill_vals[read];
         }
+        ++write;
+    }
+    size_t removed = old_len - write;
+    t->spill_len = write;
+    t->size -= removed;
+    for (; write < old_len; ++write) {
+        t->spill_hash_pd[write] = HASH_EMPTY;
+        t->spill_vals[write] = VAL_NONE;
     }
     return removed;
 }
@@ -239,17 +240,29 @@ static size_t overflow_stash_remove(ht_bare_t *t, uint64_t h48) {
 
 static bool bare_rebuild(ht_bare_t *t, size_t capacity, bool seed_tombs);
 
+/* Automatic rebuilds must allow every overflow entry to return to the main
+ * table, as well as the pending insertion and an empty-slot reserve. Explicit
+ * resize requests continue to use their caller-selected capacity. */
+static bool bare_insert_capacity(const ht_bare_t *t, size_t minimum,
+                                  size_t *capacity) {
+    size_t entries = t->size - t->spill_len;
+    if (entries > SIZE_MAX - 2) return false;
+    size_t required = entries + 2;
+    if (required < minimum) required = minimum;
+    size_t rounded = next_pow2(required);
+    if (rounded < required || bare_main_block_size(rounded) == 0) return false;
+    *capacity = rounded;
+    return true;
+}
+
 /* Reserve an actual empty slot before swapping any live entries. A tombstone
  * is not necessarily usable by this key: its logical home may precede ours. */
 static bool bare_prepare_insert(ht_bare_t *t) {
     size_t main_live = t->size - t->spill_len - t->overflow_len;
     if (main_live + t->tombstone_cnt < t->capacity) return true;
     if (t->resizing) return false;
-    size_t capacity = t->capacity;
-    if (main_live >= capacity) {
-        if (capacity > SIZE_MAX / 2) return false;
-        capacity *= 2;
-    }
+    size_t capacity;
+    if (!bare_insert_capacity(t, t->capacity, &capacity)) return false;
     return bare_rebuild(t, capacity, false);
 }
 
@@ -557,6 +570,7 @@ ht_bare_t *ht_bare_create(const ht_config_t *cfg, struct arena *arena) {
     ht_bare_t *t = calloc(1, sizeof(ht_bare_t));
     if (!t) return NULL;
     t->allocator = NULL;
+    t->standalone = true;
 
     ht_config_t c = default_cfg;
     if (cfg) c = *cfg;
@@ -643,7 +657,9 @@ bool ht_bare_insert(ht_bare_t *t, uint64_t hash, uint32_t val) {
     // Main-table load-factor resize uses main-table occupancy only
     if (!t->resizing && (double)(main_live + 1) / (double)t->capacity > t->max_load_factor) {
         if (t->capacity > SIZE_MAX / 2) return false;
-        if (!ht_bare_resize(t, t->capacity * 2))
+        size_t capacity;
+        if (!bare_insert_capacity(t, t->capacity * 2, &capacity) ||
+            !ht_bare_resize(t, capacity))
             return false;
     }
 
@@ -756,13 +772,34 @@ void ht_bare_find_all(const ht_bare_t *t, uint64_t hash,
 // Bare Public API: Remove
 // ============================================================================
 
+static void bare_maybe_shrink(ht_bare_t *t) {
+    /* Embedded directories share storage with their owner's entry array. */
+    if (!t->standalone || t->resizing || !(t->min_load_factor > 0) ||
+        t->capacity <= 4)
+        return;
+    size_t capacity = 4;
+    if (t->size != 0) {
+        if (!((double)t->size / (double)t->capacity < t->min_load_factor))
+            return;
+        capacity = t->capacity / 2;
+        if (t->size > capacity / 2 ||
+            !((double)t->size / (double)capacity <= t->max_load_factor))
+            return;
+    }
+    /* Deletion is already committed; a failed shrink only retains storage. */
+    (void)bare_rebuild(t, capacity, true);
+}
+
 size_t ht_bare_remove(ht_bare_t *t, uint64_t hash) {
     if (!t) return 0;
 
     uint64_t h48 = hash & HASH_MASK;
 
-    if (h48 < 2)
-        return bare_spill_remove(t, h48);
+    if (h48 < 2) {
+        size_t removed = bare_spill_remove(t, h48);
+        if (removed) bare_maybe_shrink(t);
+        return removed;
+    }
 
     size_t cap_mask = t->capacity - 1;
     size_t idx = h48 & cap_mask;
@@ -796,6 +833,7 @@ size_t ht_bare_remove(ht_bare_t *t, uint64_t hash) {
     }
 
     removed += overflow_stash_remove(t, h48);
+    if (removed) bare_maybe_shrink(t);
 
     return removed;
 }
@@ -805,8 +843,11 @@ bool ht_bare_remove_val(ht_bare_t *t, uint64_t hash, uint32_t val) {
 
     uint64_t h48 = hash & HASH_MASK;
 
-    if (h48 < 2)
-        return bare_spill_remove_val(t, h48, val);
+    if (h48 < 2) {
+        bool removed = bare_spill_remove_val(t, h48, val);
+        if (removed) bare_maybe_shrink(t);
+        return removed;
+    }
 
     size_t cap_mask = t->capacity - 1;
     size_t idx = h48 & cap_mask;
@@ -830,6 +871,7 @@ bool ht_bare_remove_val(ht_bare_t *t, uint64_t hash, uint32_t val) {
             bare_set_tomb(t, idx, h48 & cap_mask);
             t->tombstone_cnt++;
             bare_delete_compact(t, idx);
+            bare_maybe_shrink(t);
             return true;
         }
 
@@ -837,7 +879,9 @@ bool ht_bare_remove_val(ht_bare_t *t, uint64_t hash, uint32_t val) {
         dist++;
     }
 
-    return overflow_stash_remove_val(t, h48, val);
+    bool removed = overflow_stash_remove_val(t, h48, val);
+    if (removed) bare_maybe_shrink(t);
+    return removed;
 }
 
 // ============================================================================
@@ -1420,6 +1464,7 @@ ht_table_t *ht_create_with_arena(const ht_config_t *cfg,
 
     ht_bare_t *b = &t->bare;
     bare_main_block_init(b, table_block, cap);
+    b->standalone = false;
 
     b->spill_block = table_block + main_sz;
     b->spill_hash_pd = (uint64_t*)b->spill_block;

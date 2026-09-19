@@ -73,6 +73,14 @@ bool ht_bare_insert(ht_bare_t *t, uint64_t hash, uint32_t val);
 bool ht_bare_find(const ht_bare_t *t, uint64_t hash, uint32_t *out_val);
 void ht_bare_find_all(const ht_bare_t *t, uint64_t hash,
                       ht_bare_callback cb, void *user_ctx);
+/* Successful removal may invalidate iterators and allocate to shrink storage.
+ * With min_load_factor > 0, standalone bare tables below that load attempt one
+ * halving (minimum four slots), provided the result is at most half full and
+ * within max_load_factor. Load here counts entries in all lanes. Removing the
+ * last entry attempts to return directly to four slots. Shrink allocation
+ * failure retains capacity and never changes the removal result. A zero
+ * min_load_factor disables shrinking. Embedded high-level directories leave
+ * shrinking to their owner. */
 size_t ht_bare_remove(ht_bare_t *t, uint64_t hash);
 bool ht_bare_remove_val(ht_bare_t *t, uint64_t hash, uint32_t val);
 

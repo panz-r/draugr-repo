@@ -12,6 +12,126 @@
 #include "draugr/ht_cache.h"
 #include "draugr/ht_cache_internal.h"
 
+/* Scoped to the spill regression; all other wrapped-test calls pass through. */
+static bool count_spill_moves;
+static size_t spill_move_bytes;
+extern void *__real_memmove(void *destination, const void *source, size_t length);
+void *__wrap_memmove(void *destination, const void *source, size_t length) {
+    if (count_spill_moves) spill_move_bytes += length;
+    return __real_memmove(destination, source, length);
+}
+
+static void test_bare_spill_linear_work(void) {
+    for (unsigned mixed = 0; mixed < 2; ++mixed) {
+        alloc_mock_reset();
+        ht_config_t cfg = {.initial_capacity = 8};
+        ht_bare_t *t = ht_bare_create(&cfg, NULL);
+        assert(t);
+        const uint32_t count = 4096;
+        for (uint32_t i = 0; i < count; ++i)
+            assert(ht_bare_insert(t, mixed ? i % 2 : 0, i));
+        int allocations = alloc_mock_get_count();
+        spill_move_bytes = 0;
+        count_spill_moves = true;
+        size_t removed = ht_bare_remove(t, 0);
+        count_spill_moves = false;
+        assert(removed == (mixed ? count / 2 : count));
+        assert(spill_move_bytes <= count * (sizeof(uint64_t) + sizeof(uint32_t)));
+        assert(alloc_mock_get_count() == allocations);
+        assert(ht_bare_check_invariants(t) == NULL);
+        ht_bare_destroy(t);
+    }
+}
+
+static void test_bare_overflow_growth_oom(void) {
+    for (int failure = 1; failure <= 2; ++failure) {
+        alloc_mock_reset();
+        alloc_mock_begin_accounting();
+        ht_config_t cfg = {.initial_capacity = 4,
+            .max_load_factor = .75, .max_probe_dist = 1};
+        ht_bare_t *t = ht_bare_create(&cfg, NULL);
+        assert(t);
+        for (uint32_t i = 0; i < 35; ++i) assert(ht_bare_insert(t, 2, i));
+        assert(ht_bare_insert(t, 0, 99));
+        assert(t->overflow_len == 32 && t->capacity == 4);
+        size_t bytes = alloc_mock_get_live_bytes();
+        ht_bare_t before = *t;
+        alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + failure);
+        assert(!ht_bare_insert(t, 2, 35));
+        assert(alloc_mock_get_fail_count() == 1);
+        assert(memcmp(&before, t, sizeof(before)) == 0);
+        assert(alloc_mock_get_live_bytes() == bytes);
+        bool seen[100] = {false};
+        ht_iter_t iter = ht_bare_iter_begin(t);
+        uint64_t hash;
+        uint32_t value;
+        while (ht_bare_iter_next(t, &iter, &hash, &value)) {
+            assert(value < 100 && !seen[value]);
+            assert((value < 35 && hash == 2) || (value == 99 && hash == 0));
+            seen[value] = true;
+        }
+        for (uint32_t i = 0; i < 35; ++i) assert(seen[i]);
+        assert(seen[99] && ht_bare_check_invariants(t) == NULL);
+        alloc_mock_set_alloc_num_to_fail(-1);
+        assert(ht_bare_insert(t, 2, 35));
+        assert(t->size == 37 && t->capacity > 4);
+        ht_bare_destroy(t);
+        alloc_mock_end_accounting();
+    }
+}
+
+static void test_bare_shrink_oom(void) {
+    for (unsigned lane = 0; lane < 3; ++lane) {
+        for (unsigned empty = 0; empty < 2; ++empty) {
+            for (unsigned by_value = 0; by_value < 2; ++by_value) {
+                for (int failure = 1; failure <= 2; ++failure) {
+                    alloc_mock_reset();
+                    alloc_mock_begin_accounting();
+                    ht_config_t cfg = {.initial_capacity = 128,
+                        .max_load_factor = .75, .min_load_factor = .25,
+                        .max_probe_dist = 1};
+                    ht_bare_t *t = ht_bare_create(&cfg, NULL);
+                    assert(t);
+                    uint32_t count = empty && by_value ? 1 : 4;
+                    for (uint32_t i = 0; i < count; ++i)
+                        assert(ht_bare_insert(t, lane, i));
+                    if (!empty && !by_value) assert(ht_bare_insert(t, 7, 10));
+                    size_t before_size = t->size;
+                    size_t bytes = alloc_mock_get_live_bytes();
+                    uint8_t *block = t->main_block;
+                    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + failure);
+                    if (by_value) assert(ht_bare_remove_val(t, lane, count - 1));
+                    else assert(ht_bare_remove(t, lane) == count);
+                    assert(alloc_mock_get_fail_count() == 1);
+                    assert(t->capacity == 128 && t->main_block == block);
+                    assert(t->size == before_size - (by_value ? 1 : count));
+                    assert(alloc_mock_get_live_bytes() == bytes);
+                    assert(ht_bare_check_invariants(t) == NULL);
+                    bool seen[11] = {false};
+                    ht_iter_t iter = ht_bare_iter_begin(t);
+                    uint64_t hash;
+                    uint32_t value;
+                    while (ht_bare_iter_next(t, &iter, &hash, &value)) {
+                        assert(value < 11 && !seen[value]);
+                        assert((by_value && value < count - 1 && hash == lane) ||
+                               (!by_value && !empty && value == 10 && hash == 7));
+                        seen[value] = true;
+                    }
+                    if (by_value)
+                        for (uint32_t i = 0; i < count - 1; ++i) assert(seen[i]);
+                    else if (!empty) assert(seen[10]);
+                    alloc_mock_set_alloc_num_to_fail(-1);
+                    assert(ht_bare_insert(t, 11, 11));
+                    assert(ht_bare_remove_val(t, 11, 11));
+                    assert(t->capacity == (empty ? 4 : 64));
+                    ht_bare_destroy(t);
+                    alloc_mock_end_accounting();
+                }
+            }
+        }
+    }
+}
+
 static void test_churn_replacement_oom(void) {
     for (size_t failure = 1; failure <= 2; ++failure) {
         alloc_mock_reset();
@@ -1259,6 +1379,9 @@ static void test_100pct_remove_rate(void) {
 // ============================================================================
 
 int run_ht_oom_tests(void) {
+    test_bare_spill_linear_work();
+    test_bare_overflow_growth_oom();
+    test_bare_shrink_oom();
     test_churn_replacement_oom();
     printf("Test: OOM tests with state integrity verification\n\n");
 

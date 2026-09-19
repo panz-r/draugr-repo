@@ -108,10 +108,54 @@ static void pushing_boundary(void) {
     ht_bare_destroy(table);
 }
 
+static void shrinking_churn(void) {
+    ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .85,
+        .min_load_factor = .2, .max_probe_dist = 2, .zombie_window = 1};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table);
+    uint64_t hashes[64];
+    bool live[64] = {false};
+    uint64_t seed = 431899;
+    for (unsigned cycle = 0; cycle < 10; ++cycle) {
+        for (uint32_t i = 0; i < 64; ++i) {
+            hashes[i] = i % 5 == 0 ? i % 2 :
+                i % 3 == 0 ? 62 : random_word(&seed) & 255;
+            assert(ht_bare_insert(table, hashes[i], i));
+            live[i] = true;
+            /* Only check initialized hashes during refill. */
+            check_state(table, hashes, live, i + 1);
+        }
+        assert(table->capacity > 4);
+        for (uint32_t i = 0; i < 64; ++i) {
+            if (!live[i]) continue;
+            size_t old_capacity = table->capacity;
+            if ((cycle + i) % 2) {
+                assert(ht_bare_remove_val(table, hashes[i], i));
+                live[i] = false;
+            } else {
+                size_t expected = 0;
+                for (uint32_t j = 0; j < 64; ++j) {
+                    if (live[j] && hashes[j] == hashes[i]) {
+                        live[j] = false;
+                        ++expected;
+                    }
+                }
+                assert(ht_bare_remove(table, hashes[i]) == expected);
+            }
+            check_state(table, hashes, live, 64);
+            if (table->capacity != old_capacity) assert(table->zombie_cursor == 0);
+        }
+        assert(table->size == 0 && table->capacity == 4);
+        ht_bare_clear(table);
+    }
+    ht_bare_destroy(table);
+}
+
 int main(int argc, char **argv) {
     size_t operations = argc > 1 ? (size_t)strtoull(argv[1], NULL, 10) : 10000;
     assert(operations > 0);
     pushing_boundary();
+    shrinking_churn();
     for (size_t capacity = 4; capacity <= 512; capacity *= 2) {
         churn(capacity, 0, false, operations);
         churn(capacity, 2, true, operations);

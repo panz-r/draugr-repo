@@ -149,6 +149,7 @@ struct ht_bare {
 
     bool overflow_violated;  // Policy B was triggered; entries may have dist > max_probe_dist
     bool resizing;
+    bool standalone;  // Automatic shrinking requires standalone-owned storage
 };
 
 /* Tombstones retain their logical home, preserving ordered probing. Their
