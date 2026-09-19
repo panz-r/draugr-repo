@@ -9,7 +9,8 @@ static void check_churn_reachability(void) {
     uint64_t words[32] = {0};
     uint32_t values[32] = {0};
     ht_bare_t table = {.hash_pd = words, .vals = values, .capacity = 32,
-        .size = 1, .tombstone_cnt = 18, .resizing = true};
+        .size = 1, .tombstone_cnt = 18,
+        .flags = HT_BARE_FLAG_RESIZING};
     for (size_t i = 2; i < 20; ++i) {
         words[i] = HASH_TOMB;
         values[i] = 2; /* tombstone logical home; old code ignored it */

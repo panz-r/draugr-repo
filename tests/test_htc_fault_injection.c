@@ -4,7 +4,7 @@
  * Battery coverage:
  *   M4: htc_epoch_retire_custom_oom  (retire node malloc fail → retain owner)
  *   A1: htc_grow_bitmap_oom          (calloc fail during grow → clean recovery)
- *   A2: ht_bare_resize_oom           (calloc fail during resize → table unchanged)
+ *   A2: ht_bare_repack_oom           (calloc fail during resize → table unchanged)
  *   A3: htc_arena_alloc_block_oom    (calloc fail for arena block → ERR_OOM)
  *   R3: htc_grow_bitmap_null_regression (subsumed by A1 — no crash on grow OOM)
  *
@@ -119,12 +119,12 @@ static void test_a1_grow_bitmap_oom(void) {
     printf("PASS (%d OOM points handled)\n", handled);
 }
 
-/* ─── A2: ht_bare_resize OOM ──────────────────────────────────────
- * Force calloc failure during ht_bare_resize.
+/* ─── A2: ht_bare_repack OOM ──────────────────────────────────────
+ * Force calloc failure during ht_bare_repack.
  * Verify function returns false and table invariants hold.       */
 
-static void test_a2_bare_resize_oom(void) {
-    printf("  A2: ht_bare_resize OOM ... ");
+static void test_a2_bare_repack_oom(void) {
+    printf("  A2: ht_bare_repack OOM ... ");
 
     for (int fail_at = 1; fail_at < 200; fail_at++) {
         alloc_mock_reset();
@@ -138,16 +138,16 @@ static void test_a2_bare_resize_oom(void) {
 
         alloc_mock_set_alloc_num_to_fail(fail_at);
 
-        bool ok = ht_bare_resize(t, 64);
+        bool ok = test_ht_bare_repack_capacity(t, 64);
         alloc_mock_reset();
 
         if (ok) {
-            /* Resize succeeded — this fail_at wasn't reached */
+            /* Repack succeeded — this fail_at wasn't reached. */
             ht_bare_destroy(t);
             continue;
         }
 
-        /* Resize failed — verify table still works */
+        /* Repack failed — verify table still works. */
         /* Original entries should still be findable */
         for (int i = 0; i < 6; i++) {
             uint32_t val = 0;
@@ -162,7 +162,7 @@ static void test_a2_bare_resize_oom(void) {
         printf("PASS (fail_at=%d)\n", fail_at);
         return;
     }
-    printf("FAIL (could not trigger resize OOM)\n");
+    printf("FAIL (could not trigger repack OOM)\n");
     assert(0);
 }
 
@@ -218,7 +218,7 @@ int run_htc_fault_injection_tests(void) {
 
     test_m4_retire_custom_oom();
     test_a1_grow_bitmap_oom();
-    test_a2_bare_resize_oom();
+    test_a2_bare_repack_oom();
     test_a3_arena_block_oom();
 
     printf("fault injection PASS\n");

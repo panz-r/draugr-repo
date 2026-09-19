@@ -300,7 +300,7 @@ static void test_resize_with_iterators(void) {
     int fail_count = 0;
     
     for (int trial = 0; trial < 50; trial++) {
-        ht_resize(ht, 64 + (my_rand() % 8) * 64);
+        test_ht_repack_capacity(ht, 64 + (my_rand() % 8) * 64);
         
         ht_iter_t iter = ht_iter_begin(ht);
         const void *key, *value;
@@ -453,7 +453,6 @@ static void test_chaos_random(void) {
         .initial_capacity = 16 + (splitmix64(&sm_state) & 127),
         .max_load_factor = 0.5f + (splitmix64(&sm_state) & 7) * 0.05f,
         .min_load_factor = 0.05f + (splitmix64(&sm_state) & 7) * 0.02f,
-        .tomb_threshold = 0.2f + (splitmix64(&sm_state) & 3) * 0.1f,
     };
     ht_table_t *ht = ht_create(&cfg, simple_hash, NULL, NULL);
     if (!ht) { BUG("ht_create failed"); return; }
@@ -516,10 +515,10 @@ static void test_chaos_random(void) {
             stats[2]++;
         } else if (action < 97 && ht_size(ht) > 5) {
             size_t new_cap = 16 + (r3 & 511);
-            ht_resize(ht, new_cap);
+            test_ht_repack_capacity(ht, new_cap);
             stats[3]++;
         } else {
-            if (ht_size(ht) > 5) ht_compact(ht);
+            if (ht_size(ht) > 5) ht_repack(ht, 1.0);
         }
         
         if (op > 0 && op % 10000 == 0) {
@@ -529,7 +528,7 @@ static void test_chaos_random(void) {
             
             if ((r4 & 15) == 0) {
                 size_t new_cap = 16 + (splitmix64(&sm_state) & 255);
-                ht_resize(ht, new_cap);
+                test_ht_repack_capacity(ht, new_cap);
             }
         }
     }
@@ -589,7 +588,7 @@ static void test_iterator_during_resize(void) {
         iter_count_before = count;
         
         size_t new_cap = 32 + ((splitmix64(&sm_state) & 0x1F) * 32);
-        ht_resize(ht, new_cap);
+        test_ht_repack_capacity(ht, new_cap);
         
         iter_count_after = (int)ht_size(ht);
         
@@ -972,7 +971,7 @@ static void test_entry_migration(void) {
     size_t size_before = ht_size(ht);
     (void)count_before;
     
-    ht_resize(ht, 1024);
+    test_ht_repack_capacity(ht, 1024);
     
     MODEL_CHECK(ht_size(ht) == model_size(m));
     
@@ -1124,7 +1123,7 @@ static void test_failed_resize_recovery(void) {
         alloc_mock_set_max_alloc_calls(10 + trial);
         
         size_t new_cap = 256 + (trial * 32);
-        ht_resize(ht, new_cap);
+        test_ht_repack_capacity(ht, new_cap);
         
         size_t cap_after = ht->bare.capacity;
         size_t size_after = ht_size(ht);
@@ -1300,7 +1299,7 @@ static void test_iterator_during_compact(void) {
             }
             
             if (trial % 3 == 0) {
-                ht_compact(ht);
+                ht_repack(ht, 1.0);
             }
         }
         

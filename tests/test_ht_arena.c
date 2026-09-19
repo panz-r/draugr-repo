@@ -5,9 +5,8 @@
  * - Basic CRUD with arena-backed ht
  * - arena_contains for kv-ptrs
  * - Resize/compact with external arena
- * - Destroy does NOT free individual kv-ptrs (arena owns them)
- * - Clear calls arena_clear
- * - Upsert with arena (value size change does not free old kv_ptr)
+ * - Destroy and clear return individual kv allocations without clearing the arena
+ * - Upsert with arena returns replaced kv storage
  * - Multi-value insert/remove with arena
  * - Iterator over arena-backed ht
  * - Large number of entries to trigger slab/cold tiers
@@ -94,10 +93,7 @@ static void test_arena_resize(void) {
     ht_config_t cfg = {
         .initial_capacity = 16,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.20,
-        .tomb_threshold = 0.20,
-        .zombie_window = 16,
-    };
+        .min_load_factor = 0.20};
 
     ht_table_t *t = ht_create_with_arena(&cfg, fnv1a_hash, NULL, NULL, a);
     assert(t != NULL);
@@ -145,10 +141,7 @@ static void test_arena_compact(void) {
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .tomb_threshold = 0.20,
-        .zombie_window = 16,
-    };
+        .min_load_factor = 0.0};
 
     ht_table_t *t = ht_create_with_arena(&cfg, fnv1a_hash, NULL, NULL, a);
     assert(t != NULL);
@@ -171,7 +164,7 @@ static void test_arena_compact(void) {
     ht_stats(t, &st_before);
     assert(st_before.tombstone_cnt > 0);
 
-    bool ok = ht_compact(t);
+    bool ok = ht_repack(t, 1.0);
     assert(ok);
     INV_CHECK(t, "after compact");
 
@@ -197,7 +190,7 @@ static void test_arena_compact(void) {
     arena_destroy(a);
 }
 
-/* ─── Test 5: Destroy does not free kv-ptrs (arena owns them) ── */
+/* ─── Test 5: Destroy returns kv-ptrs to the arena ───────────── */
 
 static void test_arena_destroy_no_double_free(void) {
     printf("  %s\n", __func__);
@@ -231,7 +224,7 @@ static void test_arena_destroy_no_double_free(void) {
     arena_destroy(a);
 }
 
-/* ─── Test 6: Clear calls arena_clear ─────────────────────────── */
+/* ─── Test 6: Clear leaves unrelated arena allocations live ─── */
 
 static void test_arena_clear(void) {
     printf("  %s\n", __func__);
@@ -240,6 +233,10 @@ static void test_arena_clear(void) {
 
     ht_table_t *t = ht_create_with_arena(NULL, fnv1a_hash, NULL, NULL, a);
     assert(t != NULL);
+    uint64_t *shared = arena_alloc_aligned(a, sizeof(*shared),
+                                           _Alignof(uint64_t));
+    assert(shared);
+    *shared = UINT64_C(0x123456789abcdef0);
 
     for (int i = 0; i < 30; i++) {
         char key[32], val[32];
@@ -253,6 +250,8 @@ static void test_arena_clear(void) {
 
     assert(ht_size(t) == 0);
     assert(t->entry_count == 0);
+    assert(arena_contains(a, shared));
+    assert(*shared == UINT64_C(0x123456789abcdef0));
 
     for (int i = 0; i < 10; i++) {
         char key[32], val[32];
@@ -268,10 +267,12 @@ static void test_arena_clear(void) {
     }
 
     ht_destroy(t);
+    assert(*shared == UINT64_C(0x123456789abcdef0));
+    arena_free_aligned(a, shared);
     arena_destroy(a);
 }
 
-/* ─── Test 7: Upsert with value size change (no free of old ptr) ─*/
+/* ─── Test 7: Upsert with value size change ──────────────────── */
 
 static void test_arena_upsert_value_resize(void) {
     printf("  %s\n", __func__);
@@ -381,10 +382,7 @@ static void test_arena_many_entries(void) {
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .tomb_threshold = 0.20,
-        .zombie_window = 16,
-    };
+        .min_load_factor = 0.0};
 
     ht_table_t *t = ht_create_with_arena(&cfg, fnv1a_hash, NULL, NULL, a);
     assert(t != NULL);
@@ -487,10 +485,7 @@ static void test_arena_resize_up_and_down(void) {
     ht_config_t cfg = {
         .initial_capacity = 16,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.20,
-        .tomb_threshold = 0.20,
-        .zombie_window = 16,
-    };
+        .min_load_factor = 0.20};
 
     ht_table_t *t = ht_create_with_arena(&cfg, fnv1a_hash, NULL, NULL, a);
     assert(t != NULL);
@@ -510,7 +505,7 @@ static void test_arena_resize_up_and_down(void) {
     }
     INV_CHECK(t, "after 60 removes");
 
-    bool ok = ht_compact(t);
+    bool ok = ht_repack(t, 1.0);
     assert(ok);
     INV_CHECK(t, "after compact");
 
@@ -542,13 +537,13 @@ static void test_arena_inc(void) {
     ht_table_t *t = ht_create_with_arena(NULL, fnv1a_hash, NULL, NULL, a);
     assert(t != NULL);
 
-    int64_t val = ht_inc(t, "counter", 7, 10);
+    int64_t val = ht_inc(t, "counter", 7, 10, NULL);
     assert(val == 10);
 
-    val = ht_inc(t, "counter", 7, 5);
+    val = ht_inc(t, "counter", 7, 5, NULL);
     assert(val == 15);
 
-    val = ht_inc(t, "counter", 7, -3);
+    val = ht_inc(t, "counter", 7, -3, NULL);
     assert(val == 12);
 
     size_t vlen;
@@ -638,6 +633,47 @@ static void test_arena_null_fallback(void) {
     ht_destroy(t);
 }
 
+static void test_arena_explicit_alignment_and_bare_ownership(void) {
+    printf("  %s\n", __func__);
+    struct arena *a = arena_create(4096);
+    assert(a);
+
+    ht_bare_t *bare = ht_bare_create(NULL, a);
+    assert(bare);
+    assert(bare->allocator == a);
+    assert(arena_contains(a, bare));
+    assert(arena_contains(a, bare_main_block(bare)));
+    assert(arena_contains(a, bare->spill_block));
+    assert((uintptr_t)bare % _Alignof(ht_bare_t) == 0);
+    assert((uintptr_t)bare->hash_pd % _Alignof(uint64_t) == 0);
+    assert((uintptr_t)bare_spill_hash_pd(bare) % _Alignof(uint64_t) == 0);
+    for (uint32_t i = 0; i < 32; ++i)
+        assert(ht_bare_insert(bare, i % 2, i));
+    assert(!bare_spill_is_in_block(bare));
+    assert(arena_contains(a, bare->spill_block));
+    ht_bare_destroy(bare);
+
+    ht_table_t *t = ht_create_with_arena(NULL, fnv1a_hash, NULL, NULL, a);
+    assert(t);
+    assert(ht_insert(t, "", 0, NULL, 0) == HT_INSERT_OK);
+    for (uint32_t i = 1; i <= 64; ++i) {
+        uint8_t key[64];
+        memset(key, (int)i, i);
+        max_align_t value = {0};
+        assert(ht_insert(t, key, i, &value, sizeof(value)) == HT_INSERT_OK);
+    }
+    for (size_t i = 0; i < t->entry_count; ++i) {
+        const ht_entry_t *entry = &t->entries[i];
+        assert(entry->kv_ptr);
+        assert((uintptr_t)ht_entry_key(entry) % _Alignof(max_align_t) == 0);
+        assert((uintptr_t)ht_entry_val(entry) % _Alignof(max_align_t) == 0);
+        assert(arena_contains(a, entry->kv_ptr));
+    }
+    assert(ht_check_invariants(t) == NULL);
+    ht_destroy(t);
+    arena_destroy(a);
+}
+
 /* ─── Main ────────────────────────────────────────────────────── */
 
 int run_ht_arena_tests(void) {
@@ -660,6 +696,7 @@ int run_ht_arena_tests(void) {
     test_arena_unsert();
     test_arena_find_key_all();
     test_arena_null_fallback();
+    test_arena_explicit_alignment_and_bare_ownership();
 
     printf("\nAll ht+arena tests passed!\n");
     return 0;

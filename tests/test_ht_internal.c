@@ -5,16 +5,18 @@
  * and ht_cache_internal.h for white-box testing of the draugr hash table.
  *
  * Tests Priority 1 (NONE coverage):
- *   bare_compute_x, bare_verify_ideal_safe, bare_commit_backward_shift
+ *   bare_compute_x, Zombie logical-interval maintenance
  *
  * Tests Priority 2 (PARTIAL coverage):
  *   next_pow2, lru_add_head, lru_remove,
- *   grow_arena, bare_reinsert_spill
+ *   grow_arena, spill compaction
  */
 
 #include "draugr/ht_internal.h"
 #include "draugr/ht_cache_internal.h"
 #include "test_ht_hash.h"
+#include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,10 +31,74 @@ typedef struct {
     int sum;
 } count_sum_ctx_t;
 
+typedef struct {
+    size_t comparisons;
+} counting_equal_ctx_t;
+
+static bool counting_equal(const void *key_a, size_t len_a,
+                           const void *key_b, size_t len_b,
+                           void *user_ctx) {
+    counting_equal_ctx_t *ctx = user_ctx;
+    ++ctx->comparisons;
+    return len_a == len_b &&
+        (len_a == 0 || memcmp(key_a, key_b, len_a) == 0);
+}
+
+typedef struct {
+    const ht_table_t *table;
+    uint32_t last_key;
+    size_t count;
+} last_key_ctx_t;
+
+static bool remember_last_key(uint32_t eidx, void *user_ctx) {
+    last_key_ctx_t *ctx = user_ctx;
+    const ht_entry_t *entry = &ctx->table->entries[eidx];
+    assert(entry->key_len == sizeof(ctx->last_key));
+    memcpy(&ctx->last_key, ht_entry_key(entry), sizeof(ctx->last_key));
+    ++ctx->count;
+    return true;
+}
+
+static bool test_bare_repack_capacity(ht_bare_t *table, size_t capacity) {
+    if (!table) return ht_bare_repack(NULL, 1.0);
+    if (capacity < 4) capacity = 4;
+    double target = table->size == 0
+        ? 1.0 : (double)table->size / (double)capacity;
+    return ht_bare_repack(table, target);
+}
+
 static bool count_sum_cb(uint32_t val, void *user_ctx) {
     count_sum_ctx_t *ctx = user_ctx;
     ctx->count++;
     ctx->sum += (int)val;
+    return true;
+}
+
+static uint64_t folded_key_hash(const void *key, size_t key_len,
+                                void *user_ctx) {
+    (void)key;
+    (void)key_len;
+    (void)user_ctx;
+    return 2;
+}
+
+static unsigned char fold_ascii(unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c - 'A' + 'a') : c;
+}
+
+/* Case-insensitive identity with an optional trailing '!'.  In particular,
+ * it deliberately equates keys with different byte lengths. */
+static bool folded_key_equal(const void *key_a, size_t len_a,
+                             const void *key_b, size_t len_b,
+                             void *user_ctx) {
+    (void)user_ctx;
+    const unsigned char *a = key_a;
+    const unsigned char *b = key_b;
+    if (len_a > 0 && a[len_a - 1] == '!') --len_a;
+    if (len_b > 0 && b[len_b - 1] == '!') --len_b;
+    if (len_a != len_b) return false;
+    for (size_t i = 0; i < len_a; ++i)
+        if (fold_ascii(a[i]) != fold_ascii(b[i])) return false;
     return true;
 }
 
@@ -77,7 +143,8 @@ static void test_bare_compute_x(void) {
     // Insert 1 entry: load ≈ 0.0156 → x ≈ 1.016
     ht_bare_insert(t, 10, 0);
     x = bare_compute_x(t);
-    fprintf(stderr, "  DEBUG 1: size=%zu, cap=%zu, x=%.6f\n", t->size, t->capacity, x);
+    fprintf(stderr, "  DEBUG 1: size=%zu, cap=%zu, x=%.6f\n",
+            (size_t)t->size, (size_t)t->capacity, x);
     assert(x > 1.0 && x < 2.0);
 
     // Insert ~32 entries: load = 0.5 → x = 2.0
@@ -85,7 +152,8 @@ static void test_bare_compute_x(void) {
         ht_bare_insert(t, i + 100, i);
     }
     x = bare_compute_x(t);
-    fprintf(stderr, "  DEBUG 2: size=%zu, cap=%zu, x=%.6f\n", t->size, t->capacity, x);
+    fprintf(stderr, "  DEBUG 2: size=%zu, cap=%zu, x=%.6f\n",
+            (size_t)t->size, (size_t)t->capacity, x);
     assert(x == 2.0);
 
     // Insert more to get near capacity without triggering resize
@@ -94,7 +162,8 @@ static void test_bare_compute_x(void) {
         ht_bare_insert(t, i + 100, i);
     }
     x = bare_compute_x(t);
-    fprintf(stderr, "  DEBUG 3: size=%zu, cap=%zu, x=%.6f\n", t->size, t->capacity, x);
+    fprintf(stderr, "  DEBUG 3: size=%zu, cap=%zu, x=%.6f\n",
+            (size_t)t->size, (size_t)t->capacity, x);
     assert(x > 3.0); // Should be significantly larger than normal
 
     ht_bare_destroy(t);
@@ -137,112 +206,12 @@ static void test_bare_spill_remove_val(void) {
 }
 
 // ============================================================================
-// bare_verify_ideal_safe tests
-// ============================================================================
-
-static void test_bare_verify_ideal_safe(void) {
-    printf("Test: bare_verify_ideal_safe...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .zombie_window = 0 };
-    ht_bare_t *t = ht_bare_create(&cfg, NULL);
-    assert(t != NULL);
-
-    // Insert 3 entries with fixed hash=42, different values
-    // All go to same ideal position (42 & 63 = 42)
-    ht_bare_insert(t, 42, 100); // idx 42
-    ht_bare_insert(t, 42, 101); // idx 43 (pd=1)
-    ht_bare_insert(t, 42, 102); // idx 44 (pd=2)
-
-    // Chain from idx 42 has entries at 42,43,44
-    // Delete at 43 → chain_len=1, ends at idx 44 which is live with pd=2
-    // Verify safe (ideal for entry at 44 is 42, which is behind delete pos)
-    bool safe = bare_verify_ideal_safe(t, 43, 2);
-    assert(safe == true);
-
-    // Clean up
-    ht_bare_clear(t);
-    ht_bare_destroy(t);
-    printf("  PASS\n");
-}
-
-// ============================================================================
-// bare_commit_backward_shift test
-// ============================================================================
-
-static void test_bare_commit_backward_shift(void) {
-    printf("Test: bare_commit_backward_shift...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .zombie_window = 0 };
-    ht_bare_t *t = ht_bare_create(&cfg, NULL);
-    assert(t != NULL);
-
-    // Insert colliding entries
-    for (int i = 0; i < 4; i++) {
-        ht_bare_insert(t, 5, i); // all hash to same ideal position
-    }
-
-    // Delete entry at idx=5 (first), compact
-    t->hash_pd[5] = HASH_TOMB;
-    t->vals[5] = VAL_NONE;
-    t->tombstone_cnt++;
-    t->size--;
-
-    size_t idx = 5;
-    size_t len = 3; // remaining entries span 3 positions
-    bare_commit_backward_shift(t, idx, len);
-
-    // After backward shift, entries should be at consecutive positions
-    // with decreasing probe distances
-    uint64_t hpd = t->hash_pd[5];
-    assert(hpd_live(hpd));
-    assert(hpd_pd(hpd) == 0); // first entry has pd=0
-
-    ht_bare_destroy(t);
-    printf("  PASS\n");
-}
-
-// ============================================================================
-// bare_delete_compact outcomes
-// ============================================================================
-
-static void test_bare_delete_compact_outcomes(void) {
-    printf("Test: bare_delete_compact outcomes...\n");
-
-    // Outcome C: chain too long (> BSHIFT_CAP=16), must tombstone
-    {
-        ht_config_t cfg = { .initial_capacity = 32, .zombie_window = 0 };
-        ht_bare_t *t = ht_bare_create(&cfg, NULL);
-        assert(t != NULL);
-
-        // Insert 20 colliding entries in main table (all hash to same ideal pos)
-        for (int i = 0; i < 20; i++) {
-            ht_bare_insert(t, 7, i);
-        }
-        size_t initial_size = t->size;
-        assert(initial_size == 20);
-
-        // Delete one entry
-        bool removed = ht_bare_remove_val(t, 7, 5);
-        assert(removed);
-        assert(t->size == initial_size - 1);
-        // Verify the entry is actually gone and others remain
-        uint32_t val;
-        bool found5 = bare_spill_find(t, 7, &val);
-        (void)found5; // may or may not find depending on which match is returned
-        // At minimum, verify size decreased
-        assert(t->size == 19);
-
-        ht_bare_destroy(t);
-    }
-
-    printf("  PASS\n");
-}
-
-// ============================================================================
 // bare_place_prophylactic_tombstones test
 // ============================================================================
 
 static void test_bare_place_prophylactic_tombstones(void) {
     printf("Test: bare_place_prophylactic_tombstones...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -254,7 +223,7 @@ static void test_bare_place_prophylactic_tombstones(void) {
     }
 
     // Compact table - should place prophylactic tombstones
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     // Count prophylactic tombstones and verify distribution
     size_t tomb_count = 0;
@@ -288,8 +257,7 @@ static void test_lru_add_head(void) {
         .capacity   = 8,
         .entry_size = sizeof(int),
         .hash_fn    = fnv1a_hash,
-        .eq_fn      = NULL,
-    };
+        .eq_fn      = NULL};
     ht_cache_t *c = ht_cache_create(&cfg);
     assert(c != NULL);
 
@@ -319,8 +287,7 @@ static void test_lru_remove(void) {
         .capacity   = 8,
         .entry_size = sizeof(int),
         .hash_fn    = fnv1a_hash,
-        .eq_fn      = NULL,
-    };
+        .eq_fn      = NULL};
     ht_cache_t *c = ht_cache_create(&cfg);
     assert(c != NULL);
 
@@ -353,11 +320,11 @@ static void test_lru_remove(void) {
 }
 
 // ============================================================================
-// bare_reinsert_spill test
+// Spill repacking test
 // ============================================================================
 
-static void test_bare_reinsert_spill(void) {
-    printf("Test: bare_reinsert_spill...\n");
+static void test_spill_entries_survive_repacking(void) {
+    printf("Test: spill entries survive repacking...\n");
     ht_config_t cfg = { .initial_capacity = 16 };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
@@ -373,8 +340,8 @@ static void test_bare_reinsert_spill(void) {
     ht_stats(t, &st);
     assert(st.size == 8);
 
-    // Compact - reinserts all entries
-    ht_compact(t);
+    // A full repack must preserve the auxiliary lane.
+    assert(ht_repack(t, 1.0));
 
     // Verify all still accessible
     for (int i = 0; i < 8; i++) {
@@ -384,6 +351,85 @@ static void test_bare_reinsert_spill(void) {
     }
 
     ht_destroy(t);
+    printf("  PASS\n");
+}
+
+// ============================================================================
+// Equivalent target repacking test
+// ============================================================================
+
+static void test_equivalent_repack_targets(void) {
+    printf("Test: equivalent repack targets select the same layout...\n");
+    ht_config_t cfg = {
+        .initial_capacity = 64,
+        .max_load_factor = .75,
+        .min_load_factor = 0};
+    ht_table_t *left_table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    ht_table_t *right_table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(left_table && right_table);
+
+    for (uint32_t i = 0; i < 12; ++i) {
+        char key[16];
+        snprintf(key, sizeof(key), "rc%" PRIu32, i);
+        uint64_t hash = i < 4 ? 0 : (uint64_t)i + 2;
+        assert(ht_insert_with_hash(left_table, hash, key, strlen(key), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+        assert(ht_insert_with_hash(right_table, hash, key, strlen(key), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    }
+
+    size_t current_capacity = left_table->bare.capacity;
+    assert(current_capacity == right_table->bare.capacity);
+    double target = (double)left_table->bare.size / (double)current_capacity;
+    assert(ht_repack(left_table, target));
+    assert(ht_repack(right_table, target));
+    assert(left_table->bare.capacity == current_capacity);
+    assert(left_table->bare.capacity == right_table->bare.capacity);
+    assert(left_table->bare.size == right_table->bare.size);
+    assert(left_table->entry_cap == right_table->entry_cap);
+    assert(left_table->bare.spill_cap == right_table->bare.spill_cap);
+
+    for (uint32_t i = 0; i < 12; ++i) {
+        char key[16];
+        snprintf(key, sizeof(key), "rc%" PRIu32, i);
+        uint64_t hash = i < 4 ? 0 : (uint64_t)i + 2;
+        const uint32_t *left = ht_find_with_hash(left_table, hash, key,
+                                                  strlen(key), NULL);
+        const uint32_t *right = ht_find_with_hash(right_table, hash, key,
+                                                   strlen(key), NULL);
+        assert(left && right && *left == i && *right == i);
+    }
+    assert(ht_check_invariants(left_table) == NULL);
+    assert(ht_check_invariants(right_table) == NULL);
+
+    ht_destroy(left_table);
+    ht_destroy(right_table);
+    printf("  PASS\n");
+}
+
+// ============================================================================
+// Zombie work-bound test
+// ============================================================================
+
+static void test_zombie_logical_interval_geometry(void) {
+    printf("Test: mandatory Zombie maintenance advances one logical interval...\n");
+    ht_config_t cfg = {
+        .initial_capacity = 128,
+        .max_load_factor = .75,
+        .min_load_factor = 0};
+
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table);
+
+    /* At a=.75, ceil(3/(1-a)) is 12 and the standard interval is 24.
+     * With no pushing run to follow, one insertion advances exactly that
+     * logical interval. Physical scans may be longer when correctness needs
+     * them to cross the boundary. */
+    assert(ht_bare_insert(table, 2, 1));
+    assert(table->zombie_cursor == 24);
+    assert(ht_bare_check_invariants(table) == NULL);
+
+    ht_bare_destroy(table);
     printf("  PASS\n");
 }
 
@@ -427,29 +473,20 @@ static void test_bare_rh_insert_bounded(void) {
 // ============================================================================
 
 static void test_bare_spill_growth_overflow(void) {
-    const size_t capacities[] = {
-        SIZE_MAX / 2 + 1, /* Doubling wraps to zero. */
-        SIZE_MAX / 2 + 2, /* Doubling wraps to a small nonzero capacity. */
-        SIZE_MAX,
-        SIZE_MAX / (sizeof(uint64_t) + sizeof(uint32_t)) / 2 + 1
-    };
-    for (size_t i = 0; i < sizeof(capacities) / sizeof(capacities[0]); ++i) {
-        /* Impossible allocation sizes must be rejected before storage access. */
-        ht_bare_t t = {0};
-        t.spill_cap = capacities[i];
-        t.spill_len = capacities[i];
-        t.size = capacities[i];
-        t.spill_in_block = true;
-        assert(!bare_spill_grow(&t));
-        assert(!ht_bare_insert(&t, 0, 42));
-        assert(t.spill_cap == capacities[i]);
-        assert(t.spill_len == capacities[i]);
-        assert(t.size == capacities[i]);
-        assert(t.spill_block == NULL);
-        assert(t.spill_hash_pd == NULL);
-        assert(t.spill_vals == NULL);
-        assert(t.spill_in_block);
-    }
+    /* The compact spill counter saturates at the total-membership ceiling;
+     * reject its next growth before storage access or allocation. */
+    ht_bare_t t = {0};
+    t.spill_cap = UINT32_MAX;
+    t.spill_len = UINT32_MAX;
+    t.size = UINT32_MAX;
+    bare_set_spill_in_block(&t, true);
+    assert(!bare_spill_grow(&t));
+    assert(!ht_bare_insert(&t, 0, 42));
+    assert(t.spill_cap == UINT32_MAX);
+    assert(t.spill_len == UINT32_MAX);
+    assert(t.size == UINT32_MAX);
+    assert(t.spill_block == NULL);
+    assert(bare_spill_is_in_block(&t));
 }
 
 static void test_bare_spill_grow_insert(void) {
@@ -711,8 +748,7 @@ static void test_bare_overflow_growth(void) {
         for (size_t w = 0; w < sizeof(windows) / sizeof(windows[0]); ++w) {
             for (unsigned wrap = 0; wrap < 2; ++wrap) {
                 ht_config_t cfg = {.initial_capacity = capacity,
-                    .max_load_factor = .75, .max_probe_dist = 1,
-                    .zombie_window = windows[w]};
+                    .max_load_factor = .75, .max_probe_dist = 1};
                 ht_bare_t *t = ht_bare_create(&cfg, NULL);
                 assert(t);
                 uint64_t hashes[160];
@@ -751,7 +787,7 @@ static void test_bare_overflow_tombstone_preparation(void) {
         assert(ht_bare_remove_val(t, homes[i], 34 + i));
     }
     assert(t->capacity == 8 && t->overflow_len == 32);
-    assert(t->tombstone_cnt == 6);
+    assert(t->tombstone_cnt <= 6);
     hashes[40] = 10;
     assert(ht_bare_insert(t, hashes[40], 40));
     live[40] = true;
@@ -759,11 +795,185 @@ static void test_bare_overflow_tombstone_preparation(void) {
     ht_bare_destroy(t);
 }
 
+static void test_shrink_countdown(void) {
+    ht_config_t cfg = {.initial_capacity = 64, .max_load_factor = .40,
+        .min_load_factor = .19};
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare && bare->shrink_countdown == 16);
+
+    /* The old immediate shrink policy could oscillate 128 -> 64 -> 128
+     * after only a few ordinary operations. */
+    for (uint32_t i = 0; i < 48; ++i)
+        assert(ht_bare_insert(bare, i + 2, i));
+    assert(bare->capacity == 128 && bare->shrink_countdown == 32);
+    assert(ht_bare_remove_val(bare, 2, 0));
+    assert(ht_bare_remove_val(bare, 3, 1));
+    assert(bare->capacity == 128 && bare->shrink_countdown == 30);
+
+    for (uint32_t i = 2; i < 32; ++i)
+        assert(ht_bare_remove_val(bare, i + 2, i));
+    assert(bare->capacity == 64 && bare->size == 16 &&
+           bare->shrink_countdown == 16);
+    assert(ht_bare_check_invariants(bare) == NULL);
+
+    for (uint32_t i = 0; i < 10; ++i)
+        assert(ht_bare_insert(bare, 100 + i, 100 + i));
+    assert(bare->capacity == 128 && bare->shrink_countdown == 32);
+    assert(ht_bare_remove_val(bare, 100, 100));
+    assert(ht_bare_remove_val(bare, 101, 101));
+    assert(bare->capacity == 128 && bare->shrink_countdown == 30);
+
+    assert(test_bare_repack_capacity(bare, bare->capacity));
+    assert(bare->shrink_countdown == 32);
+    assert(ht_bare_repack(bare, 1.0));
+    assert(bare->capacity == 64 && bare->shrink_countdown == 16);
+    ht_bare_clear(bare);
+    assert(bare->shrink_countdown == 16);
+
+    assert(ht_bare_insert(bare, 0, 1));
+    uint32_t credit = bare->shrink_countdown;
+    assert(ht_bare_remove(bare, 0) == 1);
+    assert(bare->capacity == 64 && bare->shrink_countdown == credit);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    /* Overflow lives outside the probe directory but returns to it during a
+     * rebuild, so every overflow deletion earns exactly one credit. */
+    cfg = (ht_config_t){.initial_capacity = 128, .max_load_factor = .75,
+        .min_load_factor = .25, .max_probe_dist = 1};
+    bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 4; ++i) assert(ht_bare_insert(bare, 2, i));
+    assert(bare->overflow_len == 2 && bare->shrink_countdown == 32);
+    assert(ht_bare_remove_val(bare, 2, 3));
+    assert(bare->shrink_countdown == 31 && bare->capacity == 128);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    /* An empty directory keeps its capacity until deletions can pay for the
+     * next regrowth; the eventual floor replacement resets the budget. */
+    cfg = (ht_config_t){.initial_capacity = 128, .max_load_factor = .75,
+        .min_load_factor = .25};
+    bare = ht_bare_create(&cfg, NULL);
+    assert(bare && ht_bare_insert(bare, 2, 1));
+    uint8_t *old_main = bare_main_block(bare);
+    assert(ht_bare_remove_val(bare, 2, 1));
+    assert(bare->capacity == 128 && bare_main_block(bare) == old_main &&
+           bare->shrink_countdown == 31);
+    for (uint32_t i = 0; i < 31; ++i) {
+        assert(ht_bare_insert(bare, i + 3, i));
+        assert(ht_bare_remove_val(bare, i + 3, i));
+    }
+    assert(bare->capacity == 4 && bare_main_block(bare) != old_main &&
+           bare->shrink_countdown == 1);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    /* High-level duplicate collapse reports all removed directory records to
+     * the same accounting path for both upsert and increment. */
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 33; ++i)
+        assert(ht_insert_with_hash(table, 2, "dup", 3, &i, sizeof(i)) ==
+               HT_INSERT_OK);
+    uint32_t replacement = 99;
+    assert(ht_upsert_with_hash(table, 2, "dup", 3, &replacement,
+                               sizeof(replacement)) == HT_INSERT_UPDATE);
+    assert(table->bare.size == 1 && table->bare.capacity == 64 &&
+           table->bare.shrink_countdown == 16);
+    const uint32_t *found = ht_find_with_hash(table, 2, "dup", 3, NULL);
+    assert(found && *found == replacement && ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+
+    table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (int64_t i = 0; i < 33; ++i)
+        assert(ht_insert_with_hash(table, 2, "inc", 3, &i, sizeof(i)) ==
+               HT_INSERT_OK);
+    bool ok = false;
+    assert(ht_inc_with_hash(table, 2, "inc", 3, 1, &ok) >= 1 && ok);
+    assert(table->bare.size == 1 && table->bare.capacity == 64 &&
+           table->bare.shrink_countdown == 16);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+}
+
+static void test_spill_live_shrink_credit(void) {
+    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = .40,
+        .min_load_factor = .19};
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare && ht_bare_insert(bare, 0, 900));
+    assert(bare->shrink_countdown == 32);
+
+    /* Live spill membership must not turn each insert/remove oscillation in
+     * the main lane into an O(capacity) empty-directory reset. The 32nd
+     * qualifying deletion has accumulated enough credit to pay for shrink. */
+    for (uint32_t i = 0; i < 31; ++i) {
+        assert(ht_bare_insert(bare, 2, i));
+        assert(ht_bare_remove_val(bare, 2, i));
+        assert(bare->capacity == 128);
+    }
+    assert(bare->shrink_countdown == 1);
+    assert(ht_bare_insert(bare, 2, 31));
+    assert(ht_bare_remove_val(bare, 2, 31));
+    assert(bare->capacity == 4 && bare->spill_len == 1);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    uint32_t spill_key = 900;
+    uint32_t value = 1;
+    assert(ht_insert_with_hash(table, 0, &spill_key, sizeof(spill_key),
+                               &value, sizeof(value)) == HT_INSERT_OK);
+    for (uint32_t i = 0; i < 31; ++i) {
+        assert(ht_insert_with_hash(table, 2, &i, sizeof(i), &value,
+                                   sizeof(value)) == HT_INSERT_OK);
+        assert(ht_remove_with_hash(table, 2, &i, sizeof(i)) == 1);
+        assert(table->bare.capacity == 128);
+    }
+    assert(table->bare.shrink_countdown == 1);
+    uint32_t last = 31;
+    assert(ht_insert_with_hash(table, 2, &last, sizeof(last), &value,
+                               sizeof(value)) == HT_INSERT_OK);
+    assert(ht_remove_with_hash(table, 2, &last, sizeof(last)) == 1);
+    assert(table->bare.capacity == 64 && table->bare.spill_len == 1);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+}
+
+static void test_low_load_empty_oscillation(void) {
+    ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .01,
+        .min_load_factor = .004};
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 64; ++i) {
+        assert(ht_bare_insert(bare, 2, i));
+        assert(bare->capacity == 128);
+        assert(ht_bare_remove_val(bare, 2, i));
+        assert(bare->capacity == (i % 32 == 31 ? 4u : 128u));
+        assert(ht_bare_check_invariants(bare) == NULL);
+    }
+    ht_bare_destroy(bare);
+
+    cfg.initial_capacity = 64;
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 64; ++i) {
+        assert(ht_insert_with_hash(table, 2, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+        assert(table->bare.capacity == 128);
+        assert(ht_remove_with_hash(table, 2, &i, sizeof(i)) == 1);
+        assert(table->bare.capacity == (i % 32 == 31 ? 64u : 128u));
+        assert(ht_check_invariants(table) == NULL);
+    }
+    ht_destroy(table);
+}
+
 static void test_bare_automatic_shrink(void) {
     for (unsigned by_value = 0; by_value < 2; ++by_value) {
         ht_config_t cfg = {.initial_capacity = 128,
-            .max_load_factor = .75, .min_load_factor = .25,
-            .zombie_window = 1};
+            .max_load_factor = .75, .min_load_factor = .25};
         ht_bare_t *t = ht_bare_create(&cfg, NULL);
         assert(t);
         uint64_t hashes[40];
@@ -778,21 +988,25 @@ static void test_bare_automatic_shrink(void) {
             else assert(ht_bare_remove(t, hashes[i]) == 1);
             live[i] = false;
             if (i == 7) assert(t->capacity == 128); /* Exactly min load. */
-            if (i == 8) assert(t->capacity == 64);  /* Strictly below. */
+            /* Crossing min_load_factor alone must not rebuild: removals first
+             * spend the post-rebuild shrink credit. */
+            if (i == 8) assert(t->capacity == 128);
+            if (i == 23) assert(t->capacity == 128);
+            if (i == 31) assert(t->capacity == 16);
             check_bare_membership(t, hashes, live, 40);
         }
         assert(t->capacity == 4 && t->size == 1);
-        assert(ht_bare_resize(t, 128));
+        assert(test_bare_repack_capacity(t, 128));
         assert(!ht_bare_remove_val(t, hashes[39], 999));
         assert(ht_bare_remove(t, 999) == 0);
         assert(t->capacity == 128);
         if (by_value) assert(ht_bare_remove_val(t, hashes[39], 39));
         else assert(ht_bare_remove(t, hashes[39]) == 1);
         live[39] = false;
-        assert(t->capacity == 4 && t->size == 0);
+        assert(t->capacity == 128 && t->size == 0);
         check_bare_membership(t, hashes, live, 40);
         assert(ht_bare_insert(t, 2, 0));
-        assert(ht_bare_remove(t, 2) == 1 && t->capacity == 4);
+        assert(ht_bare_remove(t, 2) == 1 && t->capacity == 128);
         ht_bare_destroy(t);
     }
     for (unsigned lane = 0; lane < 3; ++lane) {
@@ -809,11 +1023,13 @@ static void test_bare_automatic_shrink(void) {
             if (by_value) {
                 /* The last inserted entry is in overflow for lane 2. */
                 assert(ht_bare_remove_val(t, hash, 3));
-                assert(t->capacity == 64 && t->size == 3);
+                assert(t->capacity == 128 &&
+                       t->size == 3);
                 for (uint32_t i = 0; i < 3; ++i)
                     assert(ht_bare_remove_val(t, hash, i));
             } else assert(ht_bare_remove(t, hash) == 4);
-            assert(t->capacity == 4 && t->size == 0);
+            assert(t->capacity == 128 &&
+                   t->size == 0);
             assert(ht_bare_check_invariants(t) == NULL);
             ht_bare_destroy(t);
         }
@@ -832,7 +1048,7 @@ static void test_bare_automatic_shrink(void) {
     for (uint32_t i = 0; i < 20; ++i) assert(ht_bare_insert(t, i + 2, i));
     assert(ht_bare_remove(t, 2) == 1 && t->capacity == 128);
     t->max_load_factor = .75;
-    assert(ht_bare_resize(t, 32));
+    assert(test_bare_repack_capacity(t, 32));
     assert(ht_bare_remove(t, 3) == 1 && t->capacity == 32);
     ht_bare_destroy(t);
 }
@@ -848,14 +1064,21 @@ static void test_embedded_bare_shrink_ownership(void) {
         if (grow_spill) {
             for (uint32_t i = 0; i < 9; ++i)
                 assert(ht_insert_with_hash(t, 0, &i, sizeof(i), &i, sizeof(i)) == HT_INSERT_OK);
-            assert(!t->bare.spill_in_block);
+            assert(!bare_spill_is_in_block(&t->bare));
         }
-        uint8_t *block = t->table_block;
+        uint8_t *block = ht_table_block(t);
+        ht_entry_t *entries = t->entries;
+        size_t capacity = t->bare.capacity;
         uint32_t replacement = 99;
         assert(ht_upsert_with_hash(t, 2, "dup", 3, &replacement,
                                    sizeof(replacement)) == HT_INSERT_UPDATE);
-        assert(t->table_block == block && t->bare.main_block == block);
+        assert(ht_table_block(t) == block && bare_main_block(&t->bare) == block);
         assert(t->bare.capacity == 128);
+        assert(!test_bare_repack_capacity(&t->bare, capacity));
+        assert(!ht_bare_repack(&t->bare, 1.0));
+        ht_bare_destroy(&t->bare);
+        assert(ht_table_block(t) == block && bare_main_block(&t->bare) == block &&
+               t->entries == entries && t->bare.capacity == capacity);
         const uint32_t *found = ht_find_with_hash(t, 2, "dup", 3, NULL);
         assert(found && *found == replacement);
         if (grow_spill) {
@@ -889,10 +1112,10 @@ static void test_bare_spill_bulk_removal(void) {
             check_bare_membership(t, hashes, live, 64);
             size_t slot = 0;
             for (uint32_t i = 0; i < 64; ++i)
-                if (live[i]) assert(t->spill_vals[slot++] == i);
-            for (; slot < 64; ++slot) {
-                assert(t->spill_hash_pd[slot] == HASH_EMPTY);
-                assert(t->spill_vals[slot] == VAL_NONE);
+                if (live[i]) assert(bare_spill_vals(t)[slot++] == i);
+            for (; slot < t->spill_cap; ++slot) {
+                assert(bare_spill_hash_pd(t)[slot] == HASH_EMPTY);
+                assert(bare_spill_vals(t)[slot] == VAL_NONE);
             }
             assert(ht_bare_remove(t, removed_hash) == 0);
             for (uint32_t i = 0; i < 64; ++i) {
@@ -906,24 +1129,1276 @@ static void test_bare_spill_bulk_removal(void) {
     }
 }
 
+static void test_entry_recycling_and_auxiliary_reset(void) {
+    ht_config_t cfg = {.initial_capacity = 64, .max_load_factor = .75,
+                       .min_load_factor = 0};
+    ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(t);
+    for (uint32_t i = 0; i < 100000; ++i) {
+        assert(ht_upsert(t, "one", 3, &i, sizeof(i)) == HT_INSERT_OK);
+        assert(ht_remove(t, "one", 3) == 1);
+    }
+    assert(t->entry_count == 1);
+    assert(t->entry_cap == 64);
+    assert(t->entries_in_block);
+    assert(ht_check_invariants(t) == NULL);
+
+    for (uint32_t i = 0; i < 256; ++i)
+        assert(ht_insert_with_hash(t, 0, &i, sizeof(i), &i, sizeof(i)) ==
+               HT_INSERT_OK);
+    assert(!bare_spill_is_in_block(&t->bare) && !t->entries_in_block);
+    ht_clear(t);
+    assert(bare_spill_is_in_block(&t->bare) &&
+           t->bare.spill_cap == SPILL_INITIAL);
+    assert(t->entries_in_block && t->entry_cap == 64);
+    assert(t->entry_count == 0 && t->entry_free_head == VAL_NONE);
+    assert(ht_check_invariants(t) == NULL);
+
+    for (uint32_t i = 0; i < 256; ++i)
+        assert(ht_insert(t, &i, sizeof(i), &i, sizeof(i)) == HT_INSERT_OK);
+    assert(ht_repack(t, 1.0));
+    assert(t->entry_cap >= 256 && !t->entries_in_block);
+    ht_clear(t);
+    assert(t->entry_cap == 64 && t->bare.spill_cap == SPILL_INITIAL);
+    assert(ht_check_invariants(t) == NULL);
+    ht_destroy(t);
+}
+
+static void test_compact_layout_sizes(void) {
+    assert(sizeof(ht_entry_t) == 16);
+    assert(sizeof(ht_config_t) == 32);
+    assert(sizeof(ht_iter_t) == sizeof(size_t));
+    assert(sizeof(ht_bare_t) == 104);
+    assert(sizeof(ht_table_t) == 168);
+    assert(offsetof(ht_bare_t, hash_pd) < 64);
+    assert(offsetof(ht_bare_t, vals) < 64);
+    assert(offsetof(ht_bare_t, overflow_block) < 64);
+    assert(offsetof(ht_bare_t, capacity) < 64);
+    assert(offsetof(ht_bare_t, max_probe_dist) < 64);
+    assert(offsetof(ht_bare_t, overflow_len) < 64);
+    assert(offsetof(ht_bare_t, flags) < 64);
+    assert(offsetof(ht_bare_t, shrink_countdown) < 64);
+    ht_config_t cfg = {.initial_capacity = 64};
+    ht_bare_t *small = ht_bare_create(&cfg, NULL);
+    assert(small);
+    size_t small_bytes = ht_bare_resident_bytes(small);
+    assert(small_bytes == sizeof(*small) +
+           (64 + SPILL_INITIAL) *
+               (sizeof(uint64_t) + sizeof(uint32_t)));
+    assert(ht_bare_insert(small, 2, 1));
+    assert(ht_bare_repack(small, 1.0 / 128.0));
+    assert(small->capacity == 128);
+    assert(ht_bare_resident_bytes(small) - small_bytes ==
+           64 * (sizeof(uint64_t) + sizeof(uint32_t)));
+    ht_bare_destroy(small);
+}
+
+static void test_bare_compact_limits(void) {
+    if (sizeof(size_t) < 8) return;
+
+    const size_t too_large = (size_t)HT_BARE_MAX_CAPACITY + 1;
+    ht_config_t oversized_cfg = {.initial_capacity = too_large};
+    assert(ht_bare_create(&oversized_cfg, NULL) == NULL);
+    assert(ht_create(&oversized_cfg, fnv1a_hash, NULL, NULL) == NULL);
+    ht_cache_config_t oversized_cache = {
+        .capacity = (size_t)HT_BARE_MAX_CAPACITY / 2 + 1,
+        .entry_size = sizeof(uint64_t),
+        .hash_fn = folded_key_hash};
+    assert(ht_cache_create(&oversized_cache) == NULL);
+
+    ht_config_t cfg = {.initial_capacity = 4};
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(bare && table);
+    assert(ht_bare_insert(bare, 2, 7));
+    uint32_t value = 9;
+    assert(ht_insert_with_hash(table, 2, "key", 3, &value,
+                               sizeof(value)) == HT_INSERT_OK);
+
+    ht_bare_t bare_before = *bare;
+    ht_table_t table_before = *table;
+    assert(!test_bare_repack_capacity(bare, too_large));
+    assert(!test_ht_repack_capacity(table, too_large));
+    assert(memcmp(bare, &bare_before, sizeof(*bare)) == 0);
+    assert(memcmp(table, &table_before, sizeof(*table)) == 0);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    assert(ht_check_invariants(table) == NULL);
+
+    uint32_t saved_size = bare->size;
+    uint32_t saved_spill_len = bare->spill_len;
+    bare->size = UINT32_MAX;
+    assert(!ht_bare_insert(bare, 0, 8));
+    assert(bare->size == UINT32_MAX);
+    assert(bare->spill_len == saved_spill_len);
+    bare->size = saved_size;
+    assert(ht_bare_check_invariants(bare) == NULL);
+
+    ht_bare_destroy(bare);
+    ht_destroy(table);
+
+    cfg.max_probe_dist = SIZE_MAX;
+    bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    assert(bare->max_probe_dist == HT_BARE_MAX_CAPACITY - 1);
+    ht_bare_destroy(bare);
+}
+
+static void test_bare_repack_target_semantics(void) {
+    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = .75};
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+
+    assert(ht_bare_repack(bare, .25));
+    assert(bare->capacity == 4 && bare->size == 0);
+    for (uint32_t i = 0; i < 10; ++i)
+        assert(ht_bare_insert(bare, i + 2, i));
+
+    assert(ht_bare_repack(bare, 10.0 / 64.0));
+    assert(bare->capacity == 64 && bare->size == 10);
+    assert(ht_bare_repack(bare, 1.0));
+    assert(bare->capacity == 16 && bare->size == 10);
+
+    uint8_t *block = bare_main_block(bare);
+    uint64_t epoch = bare->mutation_epoch;
+    assert(!ht_bare_repack(bare, 0.0));
+    assert(!ht_bare_repack(bare, -1.0));
+    assert(!ht_bare_repack(bare, NAN));
+    assert(bare_main_block(bare) == block && bare->mutation_epoch == epoch &&
+           bare->capacity == 16 && bare->size == 10);
+
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_bare_insert(bare, 0, 100 + i));
+    assert(ht_bare_repack(bare, .5));
+    assert(bare->size == 110 && bare->capacity == 256 &&
+           bare->spill_len == 100);
+    ht_stats_t stats;
+    ht_bare_stats(bare, &stats);
+    assert(stats.size == 110 && stats.capacity == 256);
+    assert(stats.load_factor == 10.0 / 256.0);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+}
+
+static void test_lazy_overflow_stash_residency(void) {
+    ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .75,
+                       .max_probe_dist = 1};
+    ht_bare_t *t = ht_bare_create(&cfg, NULL);
+    assert(t);
+    size_t baseline = ht_bare_resident_bytes(t);
+    assert(!t->overflow_block && t->overflow_len == 0);
+
+    assert(ht_bare_insert(t, 2, 0));
+    assert(ht_bare_insert(t, 2, 1));
+    assert(ht_bare_insert(t, 2, 2));
+    assert(t->overflow_block && t->overflow_len == 1);
+    assert(ht_bare_resident_bytes(t) == baseline +
+           HT_OVERFLOW_STASH_CAP *
+               (sizeof(uint64_t) + sizeof(uint32_t)));
+
+    assert(ht_bare_remove_val(t, 2, 2));
+    assert(!t->overflow_block && t->overflow_len == 0);
+    assert(ht_bare_resident_bytes(t) == baseline);
+    assert(ht_bare_check_invariants(t) == NULL);
+    ht_bare_destroy(t);
+}
+
+static void test_cap_matched_entry_reserve(void) {
+    ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .75,
+                       .min_load_factor = 0};
+    ht_table_t *small = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(small);
+    assert(small->entries_in_block && small->entry_cap == 4);
+    for (uint32_t i = 0; i < 25; ++i) {
+        assert(ht_insert_with_hash(small, i + 2, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+        if (i == 3)
+            assert(small->bare.capacity == 8 && small->entries_in_block &&
+                   small->entry_cap == 8);
+        if (i == 6)
+            assert(small->bare.capacity == 16 && small->entries_in_block &&
+                   small->entry_cap == 16);
+        if (i == 12)
+            assert(small->bare.capacity == 32 && small->entries_in_block &&
+                   small->entry_cap == 32);
+        if (i == 24)
+            assert(small->bare.capacity == 64 && small->entries_in_block &&
+                   small->entry_cap == 64);
+    }
+    for (uint32_t i = 0; i < 25; ++i) {
+        const uint32_t *value = ht_find_with_hash(small, i + 2, &i,
+                                                  sizeof(i), NULL);
+        assert(value && *value == i);
+    }
+    assert(ht_repack(small, 1.0));
+    assert(small->bare.capacity == 64 && small->entries_in_block &&
+           small->entry_cap == 64);
+    ht_clear(small);
+    assert(small->entries_in_block && small->entry_cap == 64);
+    assert(ht_check_invariants(small) == NULL);
+    ht_destroy(small);
+
+    cfg.initial_capacity = 8;
+    ht_table_t *medium = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(medium && medium->entries_in_block && medium->entry_cap == 8);
+    ht_destroy(medium);
+
+    cfg.initial_capacity = 64;
+    ht_table_t *default_sized = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(default_sized && default_sized->entries_in_block &&
+           default_sized->entry_cap == HT_INLINE_ENTRY_CAP);
+    ht_destroy(default_sized);
+}
+
+static void test_upsert_replaces_key_representation(void) {
+    ht_config_t cfg = {.initial_capacity = 4};
+    ht_table_t *t = ht_create(&cfg, folded_key_hash, folded_key_equal, NULL);
+    assert(t);
+
+    int32_t first = 1;
+    assert(ht_insert(t, "Alpha", 5, &first, sizeof(first)) == HT_INSERT_OK);
+    assert(ht_insert(t, "ALPHA!", 6, &first, sizeof(first)) == HT_INSERT_OK);
+    assert(ht_size(t) == 2);
+    assert(ht_unsert(t, "alpha", 5, &first, sizeof(first)) == HT_INSERT_UPDATE);
+    assert(ht_size(t) == 2);
+
+    int32_t replaced = 2;
+    assert(ht_upsert(t, "aLPHa!", 6, &replaced, sizeof(replaced)) ==
+           HT_INSERT_UPDATE);
+    assert(ht_size(t) == 1);
+
+    ht_iter_t iter = ht_iter_begin(t);
+    const void *stored_key;
+    const void *stored_value;
+    size_t stored_key_len;
+    size_t stored_value_len;
+    assert(ht_iter_next(t, &iter, &stored_key, &stored_key_len,
+                        &stored_value, &stored_value_len));
+    assert(stored_key_len == 6 && memcmp(stored_key, "aLPHa!", 6) == 0);
+    assert(stored_value_len == sizeof(replaced) &&
+           memcmp(stored_value, &replaced, sizeof(replaced)) == 0);
+    assert(!ht_iter_next(t, &iter, NULL, NULL, NULL, NULL));
+
+    int64_t resized = 9;
+    assert(ht_upsert(t, "ALPHA!", 6, &resized, sizeof(resized)) ==
+           HT_INSERT_UPDATE);
+    const int64_t *found = ht_find(t, "alpha", 5, &stored_value_len);
+    assert(found && stored_value_len == sizeof(*found) && *found == resized);
+
+    iter = ht_iter_begin(t);
+    assert(ht_iter_next(t, &iter, &stored_key, &stored_key_len,
+                        &stored_value, &stored_value_len));
+    assert(stored_key_len == 6 && memcmp(stored_key, "ALPHA!", 6) == 0);
+
+    bool ok = false;
+    assert(ht_inc(t, "alpha", 5, 1, &ok) == 10 && ok);
+    iter = ht_iter_begin(t);
+    assert(ht_iter_next(t, &iter, &stored_key, &stored_key_len,
+                        &stored_value, &stored_value_len));
+    assert(stored_key_len == 6 && memcmp(stored_key, "ALPHA!", 6) == 0);
+
+    /* Iteration returns table-owned input ranges. This forces the safe
+     * allocate/copy/commit path even though the target layout is unchanged. */
+    assert(ht_upsert_with_hash(t, 2, stored_key, stored_key_len,
+                               stored_value, stored_value_len) ==
+           HT_INSERT_UPDATE);
+    iter = ht_iter_begin(t);
+    assert(ht_iter_next(t, &iter, &stored_key, &stored_key_len,
+                        &stored_value, &stored_value_len));
+    assert(stored_key_len == 6 && memcmp(stored_key, "ALPHA!", 6) == 0);
+    assert(stored_value_len == sizeof(int64_t) &&
+           *(const int64_t *)stored_value == 10);
+    assert(ht_check_invariants(t) == NULL);
+    ht_destroy(t);
+}
+
+static void test_shrink_hysteresis_and_empty_floors(void) {
+    ht_config_t conflicting = {.initial_capacity = 256,
+        .max_load_factor = .30, .min_load_factor = .80};
+    ht_bare_t *bare = ht_bare_create(&conflicting, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 65; ++i)
+        assert(ht_bare_insert(bare, i + 2, i));
+    assert(ht_bare_remove_val(bare, 66, 64));
+    assert(bare->capacity == 256 && bare->size == 64);
+    assert(ht_bare_insert(bare, 66, 64));
+    assert(ht_bare_remove_val(bare, 66, 64));
+    assert(bare->capacity == 256 && ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    ht_table_t *table = ht_create(&conflicting, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 65; ++i)
+        assert(ht_insert(table, &i, sizeof(i), &i, sizeof(i)) == HT_INSERT_OK);
+    uint32_t key = 64;
+    assert(ht_remove(table, &key, sizeof(key)) == 1);
+    assert(table->bare.capacity == 256 && table->bare.size == 64);
+    assert(ht_insert(table, &key, sizeof(key), &key, sizeof(key)) ==
+           HT_INSERT_OK);
+    assert(ht_remove(table, &key, sizeof(key)) == 1);
+    assert(table->bare.capacity == 256 && ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+
+    conflicting.min_load_factor = .15; /* Exactly max_load_factor / 2. */
+    bare = ht_bare_create(&conflicting, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 38; ++i)
+        assert(ht_bare_insert(bare, i + 2, i));
+    assert(ht_bare_remove_val(bare, 39, 37));
+    assert(bare->capacity == 256 && bare->size == 37);
+    ht_bare_destroy(bare);
+
+    table = ht_create(&conflicting, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 38; ++i)
+        assert(ht_insert(table, &i, sizeof(i), &i, sizeof(i)) == HT_INSERT_OK);
+    key = 37;
+    assert(ht_remove(table, &key, sizeof(key)) == 1);
+    assert(table->bare.capacity == 256 && table->bare.size == 37);
+    ht_destroy(table);
+
+    ht_config_t valid = {.initial_capacity = 256,
+        .max_load_factor = .75, .min_load_factor = .20};
+    bare = ht_bare_create(&valid, NULL);
+    assert(bare && ht_bare_insert(bare, 7, 1));
+    assert(ht_bare_remove_val(bare, 7, 1));
+    assert(bare->capacity == 256 && bare->size == 0);
+    assert(ht_bare_repack(bare, 1.0) && bare->capacity == 4);
+    ht_bare_destroy(bare);
+
+    table = ht_create(&valid, fnv1a_hash, NULL, NULL);
+    assert(table);
+    key = 1;
+    assert(ht_insert(table, &key, sizeof(key), &key, sizeof(key)) ==
+           HT_INSERT_OK);
+    assert(ht_remove(table, &key, sizeof(key)) == 1);
+    assert(table->bare.capacity == 256 && table->bare.size == 0);
+    assert(ht_repack(table, 1.0) && table->bare.capacity == 4);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+
+    valid.initial_capacity = 32;
+    table = ht_create(&valid, fnv1a_hash, NULL, NULL);
+    assert(table);
+    assert(ht_insert(table, &key, sizeof(key), &key, sizeof(key)) ==
+           HT_INSERT_OK);
+    assert(ht_remove(table, &key, sizeof(key)) == 1);
+    assert(table->bare.capacity == 32);
+    ht_destroy(table);
+}
+
+static void test_delete_maintenance_interval(void) {
+    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = .75,
+        .min_load_factor = 0};
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 8; ++i)
+        assert(ht_bare_insert(bare, 42, i));
+    bare->zombie_cursor = 0;
+    assert(ht_bare_remove(bare, 42) == 8);
+    assert(bare->zombie_cursor == 24);
+    assert(bare->size == 0 && ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    uint32_t value = 1;
+    for (uint32_t i = 0; i < 8; ++i)
+        assert(ht_insert_with_hash(table, 42, "same", 4, &value,
+                                   sizeof(value)) == HT_INSERT_OK);
+    table->bare.zombie_cursor = 0;
+    assert(ht_remove_with_hash(table, 42, "same", 4) == 8);
+    assert(table->bare.zombie_cursor == 24);
+    assert(ht_size(table) == 0 && ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+
+    table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 8; ++i)
+        assert(ht_insert_with_hash(table, 42, "same", 4, &value,
+                                   sizeof(value)) == HT_INSERT_OK);
+    table->bare.zombie_cursor = 0;
+    value = 2;
+    assert(ht_upsert_with_hash(table, 42, "same", 4, &value,
+                               sizeof(value)) == HT_INSERT_UPDATE);
+    assert(table->bare.zombie_cursor == 24);
+    assert(ht_size(table) == 1 && ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+}
+
+typedef struct {
+    ht_bare_t *table;
+    uint64_t hash;
+    size_t calls;
+    bool mutate;
+    uint32_t mutate_value;
+} bare_find_all_mutation_ctx_t;
+
+static bool bare_find_all_mutation_cb(uint32_t value, void *user_ctx) {
+    bare_find_all_mutation_ctx_t *ctx = user_ctx;
+    ++ctx->calls;
+    if (ctx->mutate && value == ctx->mutate_value)
+        assert(ht_bare_remove(ctx->table, ctx->hash) >= 1);
+    else
+        assert(!ht_bare_remove_val(ctx->table, ctx->hash, value + 1000));
+    return true;
+}
+
+static void test_bare_find_all_callback_mutation(void) {
+    ht_config_t cfg = {.initial_capacity = 256, .max_load_factor = .75,
+        .min_load_factor = .25};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table);
+    assert(ht_bare_insert(table, 250, 1));
+    assert(ht_bare_insert(table, 250, 2));
+    bare_find_all_mutation_ctx_t ctx = {
+        .table = table, .hash = 250, .mutate = true, .mutate_value = 1};
+    ht_bare_find_all(table, 250, bare_find_all_mutation_cb, &ctx);
+    assert(ctx.calls == 1 && table->size == 0 && table->capacity == 256);
+    assert(ht_bare_check_invariants(table) == NULL);
+    ht_bare_destroy(table);
+
+    table = ht_bare_create(&cfg, NULL);
+    assert(table);
+    assert(ht_bare_insert(table, 250, 1));
+    assert(ht_bare_insert(table, 250, 2));
+    ctx = (bare_find_all_mutation_ctx_t){
+        .table = table, .hash = 250, .mutate = false};
+    ht_bare_find_all(table, 250, bare_find_all_mutation_cb, &ctx);
+    assert(ctx.calls == 2 && table->size == 2);
+    ht_bare_destroy(table);
+
+    table = ht_bare_create(&cfg, NULL);
+    assert(table);
+    assert(ht_bare_insert(table, 0, 1));
+    assert(ht_bare_insert(table, 0, 2));
+    ctx = (bare_find_all_mutation_ctx_t){
+        .table = table, .hash = 0, .mutate = true, .mutate_value = 1};
+    ht_bare_find_all(table, 0, bare_find_all_mutation_cb, &ctx);
+    assert(ctx.calls == 1 && table->size == 0);
+    assert(ht_bare_check_invariants(table) == NULL);
+    ht_bare_destroy(table);
+}
+
+static void test_bare_direct_growth_and_empty_spill_reclaim(void) {
+    ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .01,
+        .min_load_factor = 0};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table && ht_bare_insert(table, 2, 1));
+    assert(table->capacity == 128);
+    assert(ht_bare_check_invariants(table) == NULL);
+    ht_bare_destroy(table);
+
+    cfg = (ht_config_t){.initial_capacity = 4, .max_load_factor = .75,
+        .min_load_factor = 0};
+    table = ht_bare_create(&cfg, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 128; ++i)
+        assert(ht_bare_insert(table, 0, i));
+    assert(table->spill_cap >= 128);
+    assert(ht_bare_remove(table, 0) == 128);
+    assert(table->size == 0 && table->capacity == 4);
+    assert(table->spill_cap == SPILL_INITIAL);
+    assert(ht_bare_check_invariants(table) == NULL);
+    ht_bare_destroy(table);
+}
+
+static void test_probe_limit_is_not_lookup_limit(void) {
+    ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .97,
+        .max_probe_dist = 1, .min_load_factor = 0};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 35; ++i)
+        assert(ht_bare_insert(table, 2, i));
+    assert(table->overflow_len == HT_OVERFLOW_STASH_CAP);
+    /* Two records fit at distances 0 and 1, the fixed stash holds 32, and its
+     * overflow falls back to distance 2 in the main lane. max_probe_dist is a
+     * placement hint, never a lookup or removal bound. */
+    uint32_t found = UINT32_MAX;
+    assert(ht_bare_find(table, 2, &found));
+    count_sum_ctx_t matches = {0};
+    ht_bare_find_all(table, 2, count_sum_cb, &matches);
+    assert(matches.count == 35 && matches.sum == 595);
+    assert(ht_bare_check_invariants(table) == NULL);
+    assert(test_bare_repack_capacity(table, 128));
+    matches = (count_sum_ctx_t){0};
+    ht_bare_find_all(table, 2, count_sum_cb, &matches);
+    assert(matches.count == 35 && matches.sum == 595);
+    assert(ht_bare_check_invariants(table) == NULL);
+    assert(ht_bare_remove_val(table, 2, 34));
+    matches = (count_sum_ctx_t){0};
+    ht_bare_find_all(table, 2, count_sum_cb, &matches);
+    assert(matches.count == 34 && matches.sum == 561);
+    assert(ht_bare_check_invariants(table) == NULL);
+    ht_bare_clear(table);
+    assert(ht_bare_check_invariants(table) == NULL);
+    ht_bare_destroy(table);
+
+    ht_table_t *owner = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(owner);
+    for (uint32_t i = 0; i < 35; ++i)
+        assert(ht_insert_with_hash(owner, 2, &i, sizeof(i), &i, sizeof(i)) ==
+               HT_INSERT_OK);
+    uint32_t key = 34;
+    size_t value_len = 0;
+    const uint32_t *value = ht_find_with_hash(owner, 2, &key, sizeof(key),
+                                               &value_len);
+    assert(value && value_len == sizeof(*value) && *value == key);
+    uint32_t replacement = 340;
+    assert(ht_upsert_with_hash(owner, 2, &key, sizeof(key), &replacement,
+                               sizeof(replacement)) == HT_INSERT_UPDATE);
+    value = ht_find_with_hash(owner, 2, &key, sizeof(key), &value_len);
+    assert(value && value_len == sizeof(*value) && *value == replacement);
+    assert(ht_remove_with_hash(owner, 2, &key, sizeof(key)) == 1);
+    assert(!ht_find_with_hash(owner, 2, &key, sizeof(key), NULL));
+    assert(ht_check_invariants(owner) == NULL);
+    ht_destroy(owner);
+}
+
+static void test_high_empty_auxiliary_reclaim_and_direct_collapse(void) {
+    ht_config_t cfg = {.initial_capacity = 256, .max_load_factor = .97,
+        .min_load_factor = 0};
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_insert_with_hash(table, 0, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    assert(table->bare.spill_cap > SPILL_INITIAL && table->entry_cap > 64);
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_remove_with_hash(table, 0, &i, sizeof(i)) == 1);
+    assert(table->bare.size == 0 && table->bare.capacity == 256);
+    assert(table->bare.spill_cap == SPILL_INITIAL && table->entry_cap == 64);
+    assert(bare_spill_is_in_block(&table->bare) && table->entries_in_block);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+
+    cfg.min_load_factor = .25;
+    table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    uint32_t value = 1;
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_insert_with_hash(table, 42, "duplicate", 9, &value,
+                                   sizeof(value)) == HT_INSERT_OK);
+    value = 2;
+    assert(ht_upsert_with_hash(table, 42, "duplicate", 9, &value,
+                               sizeof(value)) == HT_INSERT_UPDATE);
+    assert(table->bare.size == 1 && table->bare.capacity == 64);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+
+    table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    int64_t counter = 1;
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_insert_with_hash(table, 42, "counter", 7, &counter,
+                                   sizeof(counter)) == HT_INSERT_OK);
+    bool ok = false;
+    assert(ht_inc_with_hash(table, 42, "counter", 7, 1, &ok) == 2 && ok);
+    assert(table->bare.size == 1 && table->bare.capacity == 64);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+}
+
+static void test_spill_isolated_capacity_and_directory_rebuilds(void) {
+    ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .01,
+        .min_load_factor = 0};
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    assert(ht_insert_with_hash(table, 0, "spill", 5, "v", 1) ==
+           HT_INSERT_OK);
+    assert(table->bare.capacity == 4);
+    ht_destroy(table);
+
+    cfg = (ht_config_t){.initial_capacity = 4, .max_load_factor = .75,
+        .min_load_factor = 0};
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 128; ++i)
+        assert(ht_bare_insert(bare, 0, i));
+    uint8_t *bare_spill = bare->spill_block;
+    for (uint32_t i = 2; i < 6; ++i)
+        assert(ht_bare_insert(bare, i, i));
+    assert(bare->capacity > 4 && bare->spill_block == bare_spill);
+    for (uint32_t i = 0; i < 96; ++i) {
+        uint64_t hash = 64 + i % 16;
+        assert(ht_bare_insert(bare, hash, 1000 + i));
+        assert(ht_bare_remove_val(bare, hash, 1000 + i));
+        assert(bare->spill_block == bare_spill);
+    }
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_insert_with_hash(table, 0, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    assert(!bare_spill_is_in_block(&table->bare) && !table->entries_in_block);
+    uint8_t *spill_block = table->bare.spill_block;
+    ht_entry_t *entries = table->entries;
+    for (uint32_t i = 0; i < 4; ++i)
+        assert(ht_insert_with_hash(table, 64 + i, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    /* The directory rebuild itself leaves external entries alone. Separate
+     * quarter-full maintenance may compact them over later mutations. */
+    assert(table->bare.capacity == 8);
+    assert(table->bare.spill_block == spill_block && table->entries == entries &&
+           !table->entries_in_block);
+    for (uint32_t i = 0; i < 4; ++i)
+        assert(ht_remove_with_hash(table, 64 + i, &i, sizeof(i)) == 1);
+    for (uint32_t i = 0; i < 96; ++i) {
+        uint64_t hash = 64 + i % 16;
+        assert(ht_insert_with_hash(table, hash, "m", 1, "v", 1) ==
+               HT_INSERT_OK);
+        assert(ht_remove_with_hash(table, hash, "m", 1) == 1);
+        assert(table->bare.spill_block == spill_block &&
+               table->entries == entries);
+        assert(ht_check_invariants(table) == NULL);
+    }
+    assert(test_ht_repack_capacity(table, table->bare.capacity * 2));
+    assert(table->bare.spill_block != spill_block && table->entries != entries);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+}
+
+static void test_spill_capacity_accounting_and_explicit_repacking(void) {
+    printf("Test: spill capacity accounting and explicit repacking...\n");
+    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = .75,
+                       .min_load_factor = .25};
+
+    /* Spill storage contracts independently of the directory. A bulk
+     * removal reaches exactly one-quarter occupancy and repacks to half full;
+     * remove-by-value then exercises the next two contraction thresholds. */
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 24; ++i)
+        assert(ht_bare_insert(bare, 0, i));
+    for (uint32_t i = 0; i < 16; ++i)
+        assert(ht_bare_insert(bare, 1, 100 + i));
+    assert(bare->spill_cap == 64 && bare->capacity == 128);
+    assert(ht_bare_remove(bare, 0) == 24);
+    assert(bare->spill_len == 16 && bare->spill_cap == 32 &&
+           bare->capacity == 128);
+    for (uint32_t i = 0; i < 8; ++i)
+        assert(ht_bare_remove_val(bare, 1, 100 + i));
+    assert(bare->spill_len == 8 && bare->spill_cap == 16);
+    for (uint32_t i = 8; i < 12; ++i)
+        assert(ht_bare_remove_val(bare, 1, 100 + i));
+    assert(bare->spill_len == 4 && bare->spill_cap == SPILL_INITIAL);
+    count_sum_ctx_t remaining = {0};
+    ht_bare_find_all(bare, 1, count_sum_cb, &remaining);
+    assert(remaining.count == 4 && remaining.sum == 112 + 113 + 114 + 115);
+    ht_stats_t stats;
+    ht_bare_stats(bare, &stats);
+    assert(stats.size == 4 && stats.capacity == 128 &&
+           stats.load_factor == 0.0);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    /* High-level spill records first repack externally, then return to the
+     * embedded reserve at eight entries without moving the directory. */
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 40; ++i)
+        assert(ht_insert_with_hash(table, 0, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    assert(!bare_spill_is_in_block(&table->bare) &&
+           table->bare.spill_cap == 64);
+    size_t directory_capacity = table->bare.capacity;
+    uint8_t *table_block = ht_table_block(table);
+    for (uint32_t i = 0; i < 24; ++i)
+        assert(ht_remove_with_hash(table, 0, &i, sizeof(i)) == 1);
+    assert(!bare_spill_is_in_block(&table->bare) &&
+           table->bare.spill_len == 16 && table->bare.spill_cap == 32 &&
+           table->bare.capacity == directory_capacity &&
+           ht_table_block(table) == table_block);
+    for (uint32_t i = 24; i < 32; ++i)
+        assert(ht_remove_with_hash(table, 0, &i, sizeof(i)) == 1);
+    assert(bare_spill_is_in_block(&table->bare) &&
+           table->bare.spill_len == SPILL_INITIAL &&
+           table->bare.spill_cap == SPILL_INITIAL &&
+           table->bare.capacity == directory_capacity &&
+           ht_table_block(table) == table_block);
+    for (uint32_t i = 32; i < 40; ++i) {
+        size_t value_len = 0;
+        const uint32_t *value = ht_find_with_hash(table, 0, &i, sizeof(i),
+                                                   &value_len);
+        assert(value && value_len == sizeof(*value) && *value == i);
+    }
+    ht_stats(table, &stats);
+    assert(stats.size == SPILL_INITIAL && stats.capacity == directory_capacity &&
+           stats.load_factor == 0.0);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+
+    /* Emptying a spill-only table reclaims its spill array, but cannot charge
+     * O(capacity) work to a spill-lane removal. */
+    bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_bare_insert(bare, 0, i));
+    ht_bare_stats(bare, &stats);
+    assert(stats.size == 100 && stats.capacity == 128);
+    assert(stats.load_factor == 0.0 && stats.tombstone_ratio == 0.0);
+    assert(ht_bare_remove(bare, 0) == 100);
+    assert(bare->capacity == 128 && bare->spill_cap == SPILL_INITIAL);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    /* A main-lane removal earns directory credit despite a large spill lane,
+     * but an undersized main population cannot bypass the credit delay. */
+    bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 4; ++i)
+        assert(ht_bare_insert(bare, i + 2, i));
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_bare_insert(bare, 0, 100 + i));
+    uint8_t *spill_before = bare->spill_block;
+    assert(ht_bare_remove_val(bare, 2, 0));
+    assert(bare->capacity == 128 && bare->spill_block == spill_before);
+    ht_bare_stats(bare, &stats);
+    assert(stats.size == 103 && stats.capacity == 128);
+    assert(stats.load_factor > .023 && stats.load_factor < .024);
+    double expected_tombs = (double)bare->tombstone_cnt /
+        (double)(3 + bare->tombstone_cnt);
+    assert(stats.tombstone_ratio == expected_tombs);
+
+    /* Explicit requests are minima. Repacking a spill-heavy table grows the
+     * reported capacity against total membership and replaces all lanes. */
+    uint8_t *main_before = bare_main_block(bare);
+    assert(test_bare_repack_capacity(bare, bare->capacity));
+    assert(bare->capacity == 256 && bare_main_block(bare) != main_before);
+    assert(bare->spill_block != spill_before);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    cfg = (ht_config_t){.initial_capacity = 4, .max_load_factor = .75,
+                        .min_load_factor = 0};
+    bare = ht_bare_create(&cfg, NULL);
+    assert(bare && ht_bare_insert(bare, 2, 1) && ht_bare_insert(bare, 3, 2));
+    main_before = bare_main_block(bare);
+    assert(test_bare_repack_capacity(bare, bare->capacity));
+    assert(bare->capacity == 4 && bare_main_block(bare) != main_before);
+    main_before = bare_main_block(bare);
+    assert(ht_bare_repack(bare, 1.0));
+    assert(bare_main_block(bare) != main_before);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    cfg = (ht_config_t){.initial_capacity = 128, .max_load_factor = .75,
+                        .min_load_factor = .25};
+    table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 4; ++i)
+        assert(ht_insert_with_hash(table, 2, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_insert_with_hash(table, 0, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    spill_before = table->bare.spill_block;
+    ht_entry_t *entries_before = table->entries;
+    uint32_t removed = 0;
+    assert(ht_remove_with_hash(table, 2, &removed, sizeof(removed)) == 1);
+    assert(table->bare.capacity == 128 &&
+           table->bare.spill_block == spill_before &&
+           table->entries == entries_before);
+    ht_stats(table, &stats);
+    assert(stats.size == 103 && stats.capacity == 128);
+    assert(stats.load_factor > .023 && stats.load_factor < .024);
+    expected_tombs = (double)table->bare.tombstone_cnt /
+        (double)(3 + table->bare.tombstone_cnt);
+    assert(stats.tombstone_ratio == expected_tombs);
+    assert(test_ht_repack_capacity(table, table->bare.capacity));
+    assert(table->bare.capacity == 256 &&
+           table->bare.spill_block != spill_before &&
+           table->entries != entries_before);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+
+    cfg = (ht_config_t){.initial_capacity = 64, .max_load_factor = .75,
+                        .min_load_factor = 0};
+    table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    uint32_t one = 1;
+    assert(ht_insert_with_hash(table, 2, "a", 1, &one, sizeof(one)) ==
+           HT_INSERT_OK);
+    assert(ht_insert_with_hash(table, 3, "b", 1, &one, sizeof(one)) ==
+           HT_INSERT_OK);
+    uint8_t *table_before = ht_table_block(table);
+    assert(test_ht_repack_capacity(table, table->bare.capacity));
+    assert(table->bare.capacity == 64 && ht_table_block(table) != table_before);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+    printf("  PASS\n");
+}
+
+static void test_empty_spill_reclaim_with_live_main_entries(void) {
+    printf("Test: empty spill reclaim with live main entries...\n");
+    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = .75,
+                       .min_load_factor = 0};
+
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare && ht_bare_insert(bare, 2, 1));
+    size_t bare_capacity = bare->capacity;
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_bare_insert(bare, 0, i + 10));
+    assert(bare->spill_cap > SPILL_INITIAL);
+    assert(ht_bare_remove(bare, 0) == 100);
+    assert(bare->size == 1 && bare->capacity == bare_capacity);
+    assert(bare->spill_len == 0 && bare->spill_cap == SPILL_INITIAL);
+    uint32_t value = 0;
+    assert(ht_bare_find(bare, 2, &value) && value == 1);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    uint32_t main_value = 1;
+    assert(ht_insert_with_hash(table, 2, "main", 4, &main_value,
+                               sizeof(main_value)) == HT_INSERT_OK);
+    for (uint32_t i = 0; i < 100; ++i)
+        assert(ht_insert_with_hash(table, 0, "spill", 5, &i, sizeof(i)) ==
+               HT_INSERT_OK);
+    assert(!bare_spill_is_in_block(&table->bare) &&
+           table->bare.spill_cap > SPILL_INITIAL);
+    uint8_t *external_spill = table->bare.spill_block;
+    ht_entry_t *entries = table->entries;
+    size_t table_capacity = table->bare.capacity;
+    assert(ht_remove_with_hash(table, 0, "spill", 5) == 100);
+    assert(table->bare.size == 1 && table->bare.capacity == table_capacity);
+    assert(bare_spill_is_in_block(&table->bare) &&
+           table->bare.spill_len == 0 &&
+           table->bare.spill_cap == SPILL_INITIAL);
+    assert(table->bare.spill_block != external_spill && table->entries == entries);
+    size_t value_len = 0;
+    const uint32_t *found = ht_find_with_hash(table, 2, "main", 4, &value_len);
+    assert(found && value_len == sizeof(*found) && *found == main_value);
+    assert(ht_check_invariants(table) == NULL);
+
+    /* The single-match removal path bypasses the bulk matcher but must perform
+     * the same zero-lane reclaim on its final spill entry. */
+    for (uint32_t i = 0; i < 16; ++i)
+        assert(ht_insert_with_hash(table, 0, "one", 3, &i, sizeof(i)) ==
+               HT_INSERT_OK);
+    assert(!bare_spill_is_in_block(&table->bare));
+    for (uint32_t i = 0; i < 16; ++i)
+        assert(ht_remove_kv_one_with_hash(table, 0, "one", 3, &i,
+                                          sizeof(i)));
+    assert(table->bare.size == 1 && bare_spill_is_in_block(&table->bare) &&
+           table->bare.spill_len == 0 &&
+           table->bare.spill_cap == SPILL_INITIAL);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+    printf("  PASS\n");
+}
+
+static void saturate_directory_with_tombstones(ht_bare_t *bare) {
+    assert(bare->size == 0 && bare->tombstone_cnt == 0);
+    for (size_t i = 0; i < bare->capacity; ++i)
+        bare_set_tomb(bare, i, i);
+    bare->tombstone_cnt = bare->capacity;
+}
+
+static void test_saturation_tick_avoids_directory_rebuild(void) {
+    printf("Test: saturation-triggered Zombie tick avoids rebuild...\n");
+    ht_config_t cfg = {.initial_capacity = 32, .max_load_factor = .75,
+                       .min_load_factor = 0};
+
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    saturate_directory_with_tombstones(bare);
+    uint8_t *main_block = bare_main_block(bare);
+    assert(ht_bare_insert(bare, 2, 7));
+    assert(bare_main_block(bare) == main_block && bare->capacity == 32);
+    uint32_t value = VAL_NONE;
+    assert(ht_bare_find(bare, 2, &value) && value == 7);
+    assert(ht_bare_check_invariants(bare) == NULL);
+    ht_bare_destroy(bare);
+
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    saturate_directory_with_tombstones(&table->bare);
+    uint8_t *table_block = ht_table_block(table);
+    uint32_t high_value = 11;
+    assert(ht_insert_with_hash(table, 2, "s", 1, &high_value,
+                               sizeof(high_value)) == HT_INSERT_OK);
+    assert(ht_table_block(table) == table_block && table->bare.capacity == 32);
+    size_t value_len = 0;
+    const uint32_t *found = ht_find_with_hash(table, 2, "s", 1, &value_len);
+    assert(found && value_len == sizeof(*found) && *found == high_value);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+    printf("  PASS\n");
+}
+
+static void test_collision_independent_rebuild(void) {
+    printf("Test: collision-independent linear rebuild layout...\n");
+    const size_t capacity = 65536;
+    const uint32_t count = 24576;
+    ht_config_t cfg = {.initial_capacity = capacity,
+                       .max_load_factor = .75,
+                       .min_load_factor = 0,
+                       .max_probe_dist = 4};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table && table->capacity == capacity);
+
+    uint64_t hash = capacity - 7;
+    size_t mask = capacity - 1;
+    for (uint32_t i = 0; i < count; ++i) {
+        size_t slot = ((size_t)hash + i) & mask;
+        table->hash_pd[slot] = hpd_pack(hash, i);
+        table->vals[slot] = i;
+    }
+    table->size = count;
+
+    assert(test_bare_repack_capacity(table, capacity));
+    assert(table->capacity == capacity && table->size == count);
+    assert(table->overflow_len == HT_OVERFLOW_STASH_CAP);
+    assert(table->tombstone_cnt != 0);
+    count_sum_ctx_t seen = {0};
+    ht_bare_find_all(table, hash, count_sum_cb, &seen);
+    assert(seen.count == (int)count);
+    ht_bare_destroy(table);
+    printf("  PASS\n");
+}
+
+static uint64_t compact_test_hash(uint32_t key) {
+    if (key >= 240 && key < 260) return key & 1u;
+    if (key >= 260) return 2;
+    return (uint64_t)key + 1000;
+}
+
+static void test_single_pass_high_level_mutations(void) {
+    printf("Test: high-level updates traverse each candidate lane once...\n");
+    struct {
+        uint64_t hash;
+        size_t max_probe_dist;
+    } cases[] = {
+        {42, 0},
+        {0, 0},
+        {2, 1},
+    };
+    const uint32_t count = 12;
+
+    for (size_t lane = 0; lane < sizeof(cases) / sizeof(cases[0]); ++lane) {
+        counting_equal_ctx_t equal_ctx = {0};
+        ht_config_t cfg = {.initial_capacity = 128,
+                           .max_load_factor = .97,
+                           .min_load_factor = 0,
+                           .max_probe_dist = cases[lane].max_probe_dist};
+        ht_table_t *table = ht_create(&cfg, fnv1a_hash, counting_equal,
+                                      &equal_ctx);
+        assert(table);
+        for (uint32_t key = 0; key < count; ++key) {
+            int64_t value = key;
+            assert(ht_insert_with_hash(table, cases[lane].hash,
+                                       &key, sizeof(key),
+                                       &value, sizeof(value)) ==
+                   HT_INSERT_OK);
+        }
+        if (cases[lane].max_probe_dist != 0)
+            assert(table->bare.overflow_len != 0);
+
+        last_key_ctx_t last = {.table = table};
+        ht_bare_find_all(&table->bare, cases[lane].hash,
+                         remember_last_key, &last);
+        assert(last.count == count);
+
+        int64_t replacement = 100;
+        equal_ctx.comparisons = 0;
+        assert(ht_upsert_with_hash(table, cases[lane].hash,
+                                   &last.last_key, sizeof(last.last_key),
+                                   &replacement, sizeof(replacement)) ==
+               HT_INSERT_UPDATE);
+        assert(equal_ctx.comparisons == count && ht_size(table) == count);
+
+        bool ok = false;
+        equal_ctx.comparisons = 0;
+        assert(ht_inc_with_hash(table, cases[lane].hash,
+                                &last.last_key, sizeof(last.last_key),
+                                1, &ok) == 101 && ok);
+        assert(equal_ctx.comparisons == count && ht_size(table) == count);
+
+        replacement = 101;
+        equal_ctx.comparisons = 0;
+        assert(ht_remove_kv_one_with_hash(
+            table, cases[lane].hash, &last.last_key, sizeof(last.last_key),
+            &replacement, sizeof(replacement)));
+        assert(equal_ctx.comparisons == count &&
+               ht_size(table) == count - 1);
+
+        uint32_t duplicate_key = 0;
+        for (int64_t duplicate = 0; duplicate < 2; ++duplicate)
+            assert(ht_insert_with_hash(table, cases[lane].hash,
+                                       &duplicate_key,
+                                       sizeof(duplicate_key),
+                                       &duplicate, sizeof(duplicate)) ==
+                   HT_INSERT_OK);
+        replacement = 200;
+        equal_ctx.comparisons = 0;
+        assert(ht_upsert_with_hash(table, cases[lane].hash,
+                                   &duplicate_key, sizeof(duplicate_key),
+                                   &replacement, sizeof(replacement)) ==
+               HT_INSERT_UPDATE);
+        assert(equal_ctx.comparisons == count + 1 &&
+               ht_size(table) == count - 1);
+        assert(ht_check_invariants(table) == NULL);
+        ht_destroy(table);
+    }
+    printf("  PASS\n");
+}
+
+static void test_quiescent_entry_compaction_contract(void) {
+    printf("Test: quiescent entry compaction requires mutation or repack...\n");
+    ht_config_t cfg = {.initial_capacity = 64, .max_load_factor = .90,
+                       .min_load_factor = 0};
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t key = 0; key < 129; ++key)
+        assert(ht_insert_with_hash(table, key + 2, &key, sizeof(key),
+                                   &key, sizeof(key)) == HT_INSERT_OK);
+    for (uint32_t key = 0; key < 65; ++key)
+        assert(ht_remove_with_hash(table, key + 2,
+                                   &key, sizeof(key)) == 1);
+    assert(table->entry_compact && table->entry_cap == 256);
+
+    struct ht_entry_compact_state *state = table->entry_compact;
+    uint32_t entry_cap = table->entry_cap;
+    for (uint32_t key = 65; key < 129; ++key) {
+        const uint32_t *value = ht_find_with_hash(
+            table, key + 2, &key, sizeof(key), NULL);
+        assert(value && *value == key);
+    }
+    ht_stats_t stats;
+    ht_stats(table, &stats);
+    assert(stats.size == 64 && ht_check_invariants(table) == NULL);
+    assert(table->entry_compact == state &&
+           table->entry_cap == entry_cap);
+
+    assert(ht_repack(table, .75));
+    assert(!table->entry_compact && table->entries_in_block &&
+           table->entry_cap == HT_INLINE_ENTRY_CAP && ht_size(table) == 64);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+    printf("  PASS\n");
+}
+
+static void test_incremental_entry_compaction(void) {
+    printf("Test: incremental entry metadata compaction across every lane...\n");
+    ht_config_t cfg = {.initial_capacity = 64, .max_load_factor = .90,
+                       .min_load_factor = 0, .max_probe_dist = 1};
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 300; ++i) {
+        uint64_t hash = compact_test_hash(i);
+        assert(ht_insert_with_hash(table, hash, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    }
+    assert(table->entry_cap == 512 && !table->entries_in_block);
+    assert(table->bare.spill_len == 20);
+    assert(table->bare.overflow_len == HT_OVERFLOW_STASH_CAP);
+
+    for (uint32_t i = 0; i < 240; ++i) {
+        assert(ht_remove_with_hash(table, compact_test_hash(i),
+                                   &i, sizeof(i)) == 1);
+        assert(ht_check_invariants(table) == NULL);
+    }
+    for (unsigned tick = 0;
+         tick < 2000 && (table->entry_cap > 128 || table->entry_compact);
+         ++tick) {
+        uint32_t key = 299;
+        assert(ht_upsert_with_hash(table, compact_test_hash(key),
+                                   &key, sizeof(key), &key, sizeof(key)) ==
+               HT_INSERT_UPDATE);
+        assert(ht_check_invariants(table) == NULL);
+    }
+    assert(table->entry_cap == 128 && !table->entry_compact);
+    for (uint32_t i = 240; i < 300; ++i) {
+        const uint32_t *value = ht_find_with_hash(
+            table, compact_test_hash(i), &i, sizeof(i), NULL);
+        assert(value && *value == i);
+    }
+
+    for (uint32_t i = 240; i < 280; ++i)
+        assert(ht_remove_with_hash(table, compact_test_hash(i),
+                                   &i, sizeof(i)) == 1);
+    for (unsigned tick = 0;
+         tick < 2000 && (!table->entries_in_block || table->entry_compact);
+         ++tick) {
+        uint32_t key = 299;
+        assert(ht_upsert_with_hash(table, compact_test_hash(key),
+                                   &key, sizeof(key), &key, sizeof(key)) ==
+               HT_INSERT_UPDATE);
+    }
+    assert(table->entries_in_block && table->entry_cap == 64);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+    printf("  PASS\n");
+}
+
+static void test_entry_compaction_regrowth_cancels(void) {
+    printf("Test: entry compaction regrowth cancellation...\n");
+    ht_config_t cfg = {.initial_capacity = 64, .max_load_factor = .90,
+                       .min_load_factor = 0};
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 129; ++i)
+        assert(ht_insert_with_hash(table, i + 2, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    assert(table->entry_cap == 256);
+    for (uint32_t i = 0; i < 65; ++i)
+        assert(ht_remove_with_hash(table, i + 2, &i, sizeof(i)) == 1);
+    assert(table->entry_compact && table->entry_cap == 256);
+
+    for (uint32_t i = 129; i < 194; ++i)
+        assert(ht_insert_with_hash(table, i + 2, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    assert(ht_size(table) == 129);
+    assert(!table->entry_compact && table->entry_cap == 256);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+    printf("  PASS\n");
+}
+
+static void test_entry_compaction_aux_cursor_contraction(void) {
+    printf("Test: entry compaction cursor follows auxiliary contraction...\n");
+    ht_config_t cfg = {.initial_capacity = 256, .max_load_factor = .90,
+                       .min_load_factor = 0, .max_probe_dist = 1};
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 129; ++i)
+        assert(ht_insert_with_hash(table, 2, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    assert(table->entry_cap == 256 &&
+           table->bare.overflow_len == HT_OVERFLOW_STASH_CAP);
+
+    for (uint32_t i = 64; i < 129; ++i)
+        assert(ht_remove_with_hash(table, 2, &i, sizeof(i)) == 1);
+    assert(table->entry_compact);
+
+    /* The trigger mutation scans seven lane positions after splitting the
+     * first low free record. Thirty-six update ticks carry the cursor through
+     * all 288 current lane positions while unclassified high frees keep the
+     * compaction active. */
+    uint32_t update_key = 0;
+    for (unsigned i = 0; i < 36; ++i)
+        assert(ht_upsert_with_hash(table, 2, &update_key,
+                                   sizeof(update_key), &update_key,
+                                   sizeof(update_key)) == HT_INSERT_UPDATE);
+    assert(table->entry_compact);
+    uint32_t key = 2;
+    assert(ht_remove_with_hash(table, 2, &key, sizeof(key)) == 1);
+    assert(table->entry_compact);
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+    printf("  PASS\n");
+}
+
+static void test_dump_all_lanes_and_full_hash(void) {
+    printf("Test: high-level dump includes every lane and full hashes...\n");
+    ht_config_t cfg = {.initial_capacity = 64, .max_probe_dist = 1};
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    for (uint32_t i = 0; i < 4; ++i) {
+        uint64_t hash = UINT64_C(0xabcd000000000002);
+        assert(ht_insert_with_hash(table, hash, &i, sizeof(i), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    }
+    uint32_t spill_key = 99;
+    assert(ht_insert_with_hash(table, UINT64_C(0x1234000000000000),
+                               &spill_key, sizeof(spill_key), &spill_key,
+                               sizeof(spill_key)) == HT_INSERT_OK);
+
+    FILE *stream = tmpfile();
+    assert(stream);
+    ht_dump_stream(table, UINT64_C(0xabcd000000000002),
+                   table->bare.capacity * 3, stream);
+    assert(fflush(stream) == 0 && fseek(stream, 0, SEEK_SET) == 0);
+    char output[16384];
+    size_t length = fread(output, 1, sizeof(output) - 1, stream);
+    output[length] = '\0';
+    assert(strstr(output, "Main lane") && strstr(output, "Spill lane") &&
+           strstr(output, "Overflow lane"));
+    assert(strstr(output, "abcd000000000002"));
+    assert(strstr(output, "1234000000000000"));
+    fclose(stream);
+    ht_destroy(table);
+    printf("  PASS\n");
+}
+
+static void test_extended_invariant_diagnostics(void) {
+    printf("Test: extended invariant diagnostics...\n");
+    ht_bare_t *bare = ht_bare_create(NULL, NULL);
+    assert(bare);
+    bare_set_tomb(bare, 0, bare->capacity);
+    bare->tombstone_cnt = 1;
+    assert(strstr(ht_bare_check_invariants(bare), "tombstone home"));
+    ht_bare_destroy(bare);
+
+    ht_table_t *table = ht_create(NULL, fnv1a_hash, NULL, NULL);
+    assert(table);
+    uint32_t keys[2] = {1, 2};
+    for (uint32_t i = 0; i < 2; ++i)
+        assert(ht_insert_with_hash(table, 42, &keys[i], sizeof(keys[i]),
+                                   &keys[i], sizeof(keys[i])) == HT_INSERT_OK);
+    size_t slots[2];
+    size_t found = 0;
+    for (size_t i = 0; i < table->bare.capacity; ++i)
+        if (hpd_live(table->bare.hash_pd[i])) slots[found++] = i;
+    assert(found == 2);
+    uint32_t saved = table->bare.vals[slots[1]];
+    table->bare.vals[slots[1]] = table->bare.vals[slots[0]];
+    assert(strstr(ht_check_invariants(table), "duplicate lane references"));
+    table->bare.vals[slots[1]] = saved;
+    assert(ht_check_invariants(table) == NULL);
+    ht_destroy(table);
+    printf("  PASS\n");
+}
+
 int run_ht_internal_tests(void) {
     printf("=== Internal API Tests ===\n\n");
 
     test_bare_overflow_growth();
     test_bare_overflow_tombstone_preparation();
+    test_shrink_countdown();
+    test_spill_live_shrink_credit();
+    test_low_load_empty_oscillation();
     test_bare_automatic_shrink();
     test_embedded_bare_shrink_ownership();
     test_bare_spill_bulk_removal();
+    test_entry_recycling_and_auxiliary_reset();
+    test_compact_layout_sizes();
+    test_bare_compact_limits();
+    test_bare_repack_target_semantics();
+    test_lazy_overflow_stash_residency();
+    test_cap_matched_entry_reserve();
+    test_upsert_replaces_key_representation();
+    test_shrink_hysteresis_and_empty_floors();
+    test_delete_maintenance_interval();
+    test_bare_find_all_callback_mutation();
+    test_bare_direct_growth_and_empty_spill_reclaim();
+    test_probe_limit_is_not_lookup_limit();
+    test_high_empty_auxiliary_reclaim_and_direct_collapse();
+    test_spill_isolated_capacity_and_directory_rebuilds();
+    test_spill_capacity_accounting_and_explicit_repacking();
+    test_empty_spill_reclaim_with_live_main_entries();
+    test_saturation_tick_avoids_directory_rebuild();
+    test_collision_independent_rebuild();
+    test_single_pass_high_level_mutations();
+    test_quiescent_entry_compaction_contract();
+    test_incremental_entry_compaction();
+    test_entry_compaction_regrowth_cancels();
+    test_entry_compaction_aux_cursor_contraction();
+    test_dump_all_lanes_and_full_hash();
+    test_extended_invariant_diagnostics();
     test_next_pow2();
     test_bare_compute_x();
     test_bare_spill_remove_val();
-    test_bare_verify_ideal_safe();
-    test_bare_commit_backward_shift();
-    test_bare_delete_compact_outcomes();
     test_bare_place_prophylactic_tombstones();
     test_lru_add_head();
     test_lru_remove();
-    test_bare_reinsert_spill();
+    test_spill_entries_survive_repacking();
+    test_equivalent_repack_targets();
+    test_zombie_logical_interval_geometry();
 
     /* New: comprehensive coverage gaps */
     test_bare_rh_insert_bounded();

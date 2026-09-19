@@ -31,6 +31,7 @@
 #define ECRD_VICTIM_BYTE_DIVISOR 8U
 #define ECRD_RESCUE_QUEUE_CAPACITY 8U
 #define ECRD_COMMON_DECAY_HALF_LIFE_WINDOWS 16U
+#define ECRD_DIRECTORY_MAINTENANCE_FRACTION 0.30
 #define ECRD_PLAN_DEMOTION 1U
 #define ECRD_PLAN_DROP 2U
 #define ECRD_BUCKET_UNMAPPED UINT64_C(0x8000000000000000)
@@ -542,24 +543,27 @@ static bool index_capacity_for(size_t entries, size_t *capacity) {
     if (!ceil_divide_by_load_high_watermark(entries, &requested)) return false;
     if (requested < 4) requested = 4;
     *capacity = next_pow2(requested);
-    return *capacity >= requested;
+    return *capacity >= requested &&
+        *capacity <= (size_t)HT_BARE_MAX_CAPACITY;
 }
 
-static bool bare_reserved_bytes_for(size_t capacity, size_t maximum_entries,
-                                    size_t *bytes) {
-    size_t main_bytes, spill_bytes, total;
-    size_t spill_capacity = SPILL_INITIAL;
-    while (spill_capacity < maximum_entries) {
-        if (spill_capacity > SIZE_MAX / 2) return false;
-        spill_capacity *= 2;
-    }
+/* E-CRD directory_hash() never emits the two bare-table sentinel hashes, so
+ * each index retains only its always-present spill lane. Its bounded-probe
+ * stash remains reachable under an extreme cluster and must be charged to
+ * preserve the hard max_bytes limit. */
+static bool bare_reserved_bytes_for(size_t capacity, size_t *bytes) {
+    size_t main_bytes, spill_bytes, overflow_bytes, total;
     if (!checked_mul(capacity, sizeof(uint64_t) + sizeof(uint32_t),
                      &main_bytes) ||
-        !checked_mul(spill_capacity,
+        !checked_mul(SPILL_INITIAL,
                      sizeof(uint64_t) + sizeof(uint32_t),
                      &spill_bytes) ||
+        !checked_mul(HT_OVERFLOW_STASH_CAP,
+                     sizeof(uint64_t) + sizeof(uint32_t),
+                     &overflow_bytes) ||
         !checked_add(sizeof(ht_bare_t), main_bytes, &total) ||
-        !checked_add(total, spill_bytes, &total))
+        !checked_add(total, spill_bytes, &total) ||
+        !checked_add(total, overflow_bytes, &total))
         return false;
     *bytes = total;
     return true;
@@ -634,10 +638,9 @@ static bool layout_for(size_t main_capacity, size_t victim_capacity,
     if (!index_capacity_for(bucket_capacity, &resident_index_capacity) ||
         !index_capacity_for(history_bucket_capacity,
                             &history_index_capacity) ||
-        !bare_reserved_bytes_for(resident_index_capacity, bucket_capacity,
+        !bare_reserved_bytes_for(resident_index_capacity,
                                  &resident_index_bytes) ||
         !bare_reserved_bytes_for(history_index_capacity,
-                                 history_bucket_capacity,
                                  &history_index_bytes) ||
         !checked_add(policy_struct_bytes(), allocation_bytes, &fixed) ||
         !checked_add(fixed, resident_index_bytes, &fixed) ||
@@ -938,7 +941,8 @@ static bool rebuild_history_directory(ht_ecrd_t *cache) {
 }
 
 static size_t directory_maintenance_threshold(const ht_bare_t *index) {
-    double scaled = (double)index->capacity * index->tomb_threshold;
+    double scaled = (double)index->capacity *
+        ECRD_DIRECTORY_MAINTENANCE_FRACTION;
     size_t threshold = (size_t)scaled;
     if ((double)threshold < scaled) threshold++;
     return threshold == 0 ? 1 : threshold;
@@ -969,16 +973,29 @@ static void note_history_directory_removal(ht_ecrd_t *cache) {
     cache->history_maintenance_pending = true;
 }
 
+static bool repack_directory_at_current_scale(ht_bare_t *index) {
+    if (index->size == 0) {
+        /* E-CRD directories are fixed-scale indexes. Avoid the public empty
+         * repack floor and discard tombstones without an allocation. */
+        ht_bare_clear(index);
+        return true;
+    }
+    /* Match the present capacity when the configured maximum permits it.
+     * As with every explicit repack, auxiliary membership may require growth. */
+    return ht_bare_repack(index,
+        (double)index->size / (double)index->capacity);
+}
+
 static void service_directory_maintenance(ht_ecrd_t *cache) {
     if (cache->resident_maintenance_pending) {
         cache->resident_maintenance_pending = false;
-        ECRD_TELEMETRY_ADD(cache, resident_directory_maintenance_runs, 1);
-        ht_bare_compact(cache->index);
+        if (repack_directory_at_current_scale(cache->index))
+            ECRD_TELEMETRY_ADD(cache, resident_directory_maintenance_runs, 1);
     }
     if (cache->history_maintenance_pending) {
         cache->history_maintenance_pending = false;
-        ECRD_TELEMETRY_ADD(cache, history_directory_maintenance_runs, 1);
-        ht_bare_compact(cache->history_index);
+        if (repack_directory_at_current_scale(cache->history_index))
+            ECRD_TELEMETRY_ADD(cache, history_directory_maintenance_runs, 1);
     }
 }
 
@@ -3796,7 +3813,6 @@ static ht_ecrd_t *ecrd_create_internal(
     ht_config_t resident_config = {
         .initial_capacity = chosen_layout.resident_index_capacity,
         .max_load_factor = 0.85, .min_load_factor = 0,
-        .tomb_threshold = 0.30, .zombie_window = 16,
         .max_probe_dist = UINT16_MAX,
     };
     ht_config_t history_config = resident_config;

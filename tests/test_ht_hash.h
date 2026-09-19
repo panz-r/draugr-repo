@@ -3,6 +3,20 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "draugr/ht.h"
+
+/* Translate legacy capacity-oriented test setup into the public occupancy
+ * API. Production callers should choose an occupancy directly. */
+static inline bool test_ht_repack_capacity(ht_table_t *table,
+                                           size_t capacity) {
+    if (!table) return ht_repack(NULL, 1.0);
+    if (capacity < 4) capacity = 4;
+    ht_stats_t stats;
+    ht_stats(table, &stats);
+    double target = stats.size == 0
+        ? 1.0 : (double)stats.size / (double)capacity;
+    return ht_repack(table, target);
+}
 
 static inline uint64_t fnv1a_hash(const void *key, size_t len, void *ctx) {
     (void)ctx;

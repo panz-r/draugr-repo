@@ -15,10 +15,9 @@
  *   33:    ht_inc with non-int64 value sizes
  *   34:    Deterministic interleaved inc/remove
  *   35:    Colliding alternating insert/delete
- *   36:    zombie_window=1 (rebuild every insert)
- *   37:    tomb_threshold triggered burst
- *   38:    find_all with 100+ colliding keys
- *   39:    Tiny table (capacity=4) stress
+ *   36:    mandatory Zombie maintenance on every main insertion
+ *   37:    find_all with 100+ colliding keys
+ *   38:    Tiny table (capacity=4) stress
  */
 
 #include "draugr/ht.h"
@@ -75,7 +74,7 @@ static int test_resize_spill_collisions(void) {
     }
 
     // Resize up
-    ht_resize(t, 256);
+    test_ht_repack_capacity(t, 256);
 
     INV_CHECK(t, "test_resize_spill_collisions: after resize up");
 
@@ -96,7 +95,7 @@ static int test_resize_spill_collisions(void) {
     ht_remove(t, "z3", 2);
 
     // Resize down
-    ht_resize(t, 32);
+    test_ht_repack_capacity(t, 32);
 
     INV_CHECK(t, "test_resize_spill_collisions: after resize down");
 
@@ -124,8 +123,7 @@ static int test_resize_spill_collisions(void) {
 
 static int test_iter_count_matches_stats(void) {
     printf("Test: iterator count matches stats after complex ops...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     srand(4004);
@@ -142,7 +140,7 @@ static int test_iter_count_matches_stats(void) {
         }
     }
 
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_iter_count_matches_stats: after compact");
 
@@ -193,10 +191,10 @@ static int test_inc_spill(void) {
     printf("Test: ht_inc with spill-lane keys (hash=0)...\n");
     ht_table_t *t = ht_create(NULL, zero_hash, NULL, NULL);
 
-    int64_t v = ht_inc(t, "counter", 7, 10);
+    int64_t v = ht_inc(t, "counter", 7, 10, NULL);
     assert(v == 10);
 
-    v = ht_inc(t, "counter", 7, 5);
+    v = ht_inc(t, "counter", 7, 5, NULL);
     assert(v == 15);
 
     // Verify via ht_find
@@ -321,8 +319,7 @@ static int test_same_prefix_keys(void) {
 
 static int test_insert_remove_reinsert(void) {
     printf("Test: insert-remove-reinsert same key...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int cycle = 0; cycle < 20; cycle++) {
@@ -349,8 +346,7 @@ static int test_insert_remove_reinsert(void) {
 
 static int test_tombstone_churn_zombie(void) {
     printf("Test: heavy tombstone churn with zombie (16000 ops)...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .tomb_threshold = 0.3, .zombie_window = 16 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     #define ZN_N 1000
@@ -379,7 +375,7 @@ static int test_tombstone_churn_zombie(void) {
             present[k] = 0;
         } else {
             // Periodic compact
-            ht_compact(t);
+            ht_repack(t, 1.0);
         }
     }
 
@@ -496,7 +492,7 @@ static int test_mixed_spill_main_stress(void) {
             else assert(!result);
             present[k] = 0;
         } else {
-            ht_compact(t);
+            ht_repack(t, 1.0);
         }
     }
 
@@ -525,8 +521,7 @@ static int test_mixed_spill_main_stress(void) {
 
 static int test_collision_churn_compact(void) {
     printf("Test: collision churn with compact (16000 ops)...\n");
-    ht_config_t cfg = { .initial_capacity = 256, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 256, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
 
     #define CC_N 1000
@@ -552,11 +547,11 @@ static int test_collision_churn_compact(void) {
             ht_remove(t, key, strlen(key));
             present[k] = 0;
         } else {
-            ht_compact(t);
+            ht_repack(t, 1.0);
         }
     }
 
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "test_collision_churn_compact: after final compact");
 
     for (int i = 0; i < CC_N; i++) {
@@ -655,7 +650,7 @@ static int test_ht_inc_stress(void) {
             expected[k] = 0;
         } else {
             int64_t delta = (rand() % 201) - 100; // -100 to +100
-            int64_t result = ht_inc(t, key, strlen(key), delta);
+            int64_t result = ht_inc(t, key, strlen(key), delta, NULL);
             expected[k] += delta;
             active[k] = true;
             assert(result == expected[k]);
@@ -794,11 +789,11 @@ static int test_delete_all_verify_clean(void) {
     ht_stats_t st;
     ht_stats(t, &st);
     assert(st.size == 0);
-    // Tombstones may or may not remain (backward-shift compacts short chains)
+    // Incremental zombie maintenance may or may not leave tombstones.
     // The key invariant is size == 0
 
     // Compact should clean up
-    ht_compact(t);
+    ht_repack(t, 1.0);
     ht_stats(t, &st);
     assert(st.size == 0);
 
@@ -989,8 +984,7 @@ static int test_high_load_stress(void) {
 
 static int test_resize_with_many_tombstones(void) {
     printf("Test: resize with many tombstones...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     // Insert 200 keys
@@ -1009,11 +1003,11 @@ static int test_resize_with_many_tombstones(void) {
     ht_stats_t st;
     ht_stats(t, &st);
     assert(st.size == 50);
-    // Some chains may be backward-shifted (0 tombs), others tombstoned
+    // Incremental zombie maintenance may eliminate some tombstones.
     assert(st.tombstone_cnt <= st.capacity);
 
     // Resize down — should handle tombstones correctly
-    ht_resize(t, 128);
+    test_ht_repack_capacity(t, 128);
 
     INV_CHECK(t, "test_resize_with_many_tombstones: after resize");
 
@@ -1146,8 +1140,7 @@ static int test_find_all_after_churn(void) {
 
 static int test_tombstone_count_accuracy(void) {
     printf("Test: tombstone count accuracy after backshift...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.85,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.85};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     // Insert 40 keys
@@ -1192,17 +1185,17 @@ static int test_tombstone_count_accuracy(void) {
 }
 
 // ============================================================================
-// 57. Backshift absorbs delete-tombstones (same-hash chain)
+// 57. Mandatory maintenance preserves a same-hash deletion chain
 // ============================================================================
 
-static int test_backshift_absorbs_delete_tombs(void) {
-    printf("Test: backshift absorbs delete-tombstones...\n");
+static int test_zombie_maintains_delete_chain(void) {
+    printf("Test: Zombie maintenance preserves delete chain...\n");
 
     // Use fixed_hash (all keys hash to 42) so entries form a single probe
-    // chain.  With a short chain (6 entries), deleting from the middle creates
-    // a short tail that backshift can compact, eliminating the tombstone.
+    // chain. Deleting from the middle must retain reachability while bounded
+    // maintenance owns later tombstone retirement.
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.85,
-                        .zombie_window = 0, .min_load_factor = 0 };
+.min_load_factor = 0 };
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
 
     // Insert 6 colliding keys (chain length 6, well within any cap)
@@ -1216,21 +1209,17 @@ static int test_backshift_absorbs_delete_tombs(void) {
     ht_stats(t, &st);
     assert(st.size == 6);
 
-    // Delete key3 (middle of chain).  Entries key4, key5 follow, then EMPTY.
-    // Backshift should fire: shift key4 and key5 backward, eliminating the tombstone.
+    // Delete key3 (middle of chain). Entries key4 and key5 must remain found.
     ht_remove(t, "key3", 4);
     ht_stats(t, &st);
     assert(st.size == 5);
-    // Backshift should have eliminated the tombstone (short chain ending at EMPTY).
-    assert(st.tombstone_cnt == 0);
+    assert(st.tombstone_cnt <= st.capacity - st.size);
 
-    // Delete key1 (another middle delete).  Entries key2, key4, key5 follow.
-    // Chain length after key1 = 3 live entries.  cap = max(4, compute_x*2).
-    // At 5/64 = 7.8% load, cap = 4.  3 < 4, scan sees EMPTY → shift.
+    // Delete key1 (another middle delete). Entries key2, key4, key5 follow.
     ht_remove(t, "key1", 4);
     ht_stats(t, &st);
     assert(st.size == 4);
-    assert(st.tombstone_cnt == 0);
+    assert(st.tombstone_cnt <= st.capacity - st.size);
 
     // All remaining keys must be findable
     const char *remaining[] = {"key0", "key2", "key4", "key5"};
@@ -1265,7 +1254,7 @@ static int test_backshift_ideal_position_abort(void) {
     // complex sequence of inserts and deletes, all entries remain findable
     // and tombstone_cnt stays consistent.
     ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.9,
-                        .zombie_window = 0, .min_load_factor = 0 };
+.min_load_factor = 0 };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     // Insert 20 keys with diverse hashes
@@ -1312,7 +1301,7 @@ static int test_backshift_ideal_position_abort(void) {
 static int test_dynamic_cap_high_load(void) {
     printf("Test: dynamic cap at high load factor...\n");
     ht_config_t cfg = { .initial_capacity = 256, .max_load_factor = 0.92,
-                        .zombie_window = 0, .min_load_factor = 0 };
+.min_load_factor = 0 };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     // Fill to ~90% load
@@ -1371,7 +1360,7 @@ static int test_push_forward_long_chain(void) {
     // Outcome B (chain extends past scan_limit, primitive position found) or
     // Outcome C (fallback).  Either way, all entries must remain findable.
     ht_config_t cfg = { .initial_capacity = 128, .max_load_factor = 0.85,
-                        .zombie_window = 0, .min_load_factor = 0 };
+.min_load_factor = 0 };
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
 
     const int N = 50;
@@ -1422,7 +1411,7 @@ static int test_push_forward_with_prophylactic(void) {
     // near them.  The push-forward scan should stop at prophylactic tombstones
     // and not shift past them.
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.85,
-                        .zombie_window = 0, .min_load_factor = 0 };
+.min_load_factor = 0 };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     // Insert 40 keys
@@ -1433,7 +1422,7 @@ static int test_push_forward_with_prophylactic(void) {
     }
 
     // Compact to place prophylactic tombstones
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_push_forward_with_prophylactic: after compact");
 
@@ -1452,7 +1441,7 @@ static int test_push_forward_with_prophylactic(void) {
 
     ht_stats(t, &st);
     assert(st.size == 30);
-    // New tombstones added, some possibly absorbed by backshift
+    // New tombstones added; incremental maintenance may remove older ones.
     assert(st.tombstone_cnt >= tombs_after_compact);
     assert(st.size + st.tombstone_cnt <= st.capacity);
 
@@ -1470,14 +1459,14 @@ static int test_push_forward_with_prophylactic(void) {
 }
 
 // ============================================================================
-// 62. Push-forward: heavy delete churn with zombie disabled
+// 62. Push-forward: heavy delete churn with automatic directory shrink disabled
 // ============================================================================
 
 static int test_push_forward_churn(void) {
     printf("Test: push-forward delete churn (16000 ops)...\n");
-    // Exercise push-forward heavily by doing many deletes without zombie rebuild
+    // Exercise push-forward while Zombie interval maintenance remains active.
     ht_config_t cfg = { .initial_capacity = 128, .max_load_factor = 0.85,
-                        .zombie_window = 0, .min_load_factor = 0 };
+.min_load_factor = 0 };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     #define PF_N 500
@@ -1535,7 +1524,7 @@ static int test_push_forward_collision_consistency(void) {
     // Use fixed_hash to create collisions.  Interleave inserts and deletes
     // in a pattern that exercises all three outcomes of delete_compact.
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.85,
-                        .zombie_window = 0, .min_load_factor = 0 };
+.min_load_factor = 0 };
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
 
     // Insert 30 colliding keys
@@ -1607,11 +1596,11 @@ static int test_inc_non_int64(void) {
     assert(t != NULL);
 
     /* ht_inc on key that doesn't exist yet — should create with delta as value */
-    int64_t r = ht_inc(t, "counter", 7, 5);
+    int64_t r = ht_inc(t, "counter", 7, 5, NULL);
     assert(r == 5);
 
     /* Now the value is sizeof(int64_t). Increment again. */
-    r = ht_inc(t, "counter", 7, 10);
+    r = ht_inc(t, "counter", 7, 10, NULL);
     assert(r == 15);
 
     /* Verify via find */
@@ -1631,8 +1620,7 @@ static int test_inc_non_int64(void) {
 
 static int test_deterministic_inc_remove(void) {
     printf("Test: deterministic interleaved inc/remove...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 4 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -1640,7 +1628,7 @@ static int test_deterministic_inc_remove(void) {
     for (int round = 0; round < 50; round++) {
         for (int k = 0; k < 3; k++) {
             char key[32]; snprintf(key, sizeof(key), "r%dk%d", round, k);
-            ht_inc(t, key, strlen(key), 1);
+            ht_inc(t, key, strlen(key), 1, NULL);
         }
         if (round > 0) {
             char key[32]; snprintf(key, sizeof(key), "r%dk0", round - 1);
@@ -1723,13 +1711,12 @@ static int test_colliding_alternating_delete(void) {
 }
 
 // ============================================================================
-// 36. zombie_window=1 (rebuild every insert)
+// 36. Mandatory Zombie maintenance on every main insertion
 // ============================================================================
 
-static int test_zombie_window_one(void) {
-    printf("Test: zombie_window=1 (rebuild every insert)...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 1 };
+static int test_mandatory_zombie_each_insert(void) {
+    printf("Test: mandatory Zombie maintenance on each insert...\n");
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -1753,49 +1740,7 @@ static int test_zombie_window_one(void) {
 }
 
 // ============================================================================
-// 37. tomb_threshold triggered burst
-// ============================================================================
-
-static int test_tomb_threshold_burst(void) {
-    printf("Test: tomb_threshold triggered burst...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .tomb_threshold = 0.10, .zombie_window = 0 };
-    ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
-    assert(t != NULL);
-
-    /* Insert 30, delete 25 — should exceed tomb_threshold */
-    int vals[30];
-    for (int i = 0; i < 30; i++) {
-        char k[32]; snprintf(k, sizeof(k), "tb%d", i);
-        vals[i] = i;
-        assert(ht_upsert(t, k, strlen(k), &vals[i], sizeof(int)));
-    }
-
-    for (int i = 0; i < 25; i++) {
-        char k[32]; snprintf(k, sizeof(k), "tb%d", i);
-        assert(ht_remove(t, k, strlen(k)));
-    }
-
-    /* Insert one more — should trigger rebuild since tombstone ratio > 0.10 */
-    int extra = 999;
-    assert(ht_upsert(t, "extra", 5, &extra, sizeof(int)));
-
-    /* Verify remaining 5 + extra */
-    for (int i = 25; i < 30; i++) {
-        char k[32]; snprintf(k, sizeof(k), "tb%d", i);
-        const int *v = ht_find(t, k, strlen(k), NULL);
-        assert(v != NULL && *v == i);
-    }
-    const int *v = ht_find(t, "extra", 5, NULL);
-    assert(v != NULL && *v == 999);
-
-    ht_destroy(t);
-    printf("  PASS\n");
-    return 0;
-}
-
-// ============================================================================
-// 38. find_all with 100+ colliding keys
+// 37. find_all with 100+ colliding keys
 // ============================================================================
 
 static int test_find_all_100plus(void) {
@@ -1892,7 +1837,7 @@ static int test_find_all_null_cb(void) {
 static int test_conflicting_load_factors(void) {
     printf("Test: min_load_factor > max_load_factor...\n");
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.3,
-                        .min_load_factor = 0.8, .zombie_window = 0 };
+                        .min_load_factor = 0.8};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -1925,13 +1870,13 @@ static int test_conflicting_load_factors(void) {
 }
 
 // ============================================================================
-// 42. ht_resize rounds to same capacity (no-op)
+// 42. ht_repack rounds to same capacity (full repack)
 // ============================================================================
 
 static int test_resize_rounds_to_same(void) {
-    printf("Test: ht_resize rounds to same capacity (no-op)...\n");
+    printf("Test: ht_repack rounds to same capacity (full repack)...\n");
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .min_load_factor = 0.0, .zombie_window = 0 };
+                        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -1947,8 +1892,8 @@ static int test_resize_rounds_to_same(void) {
     ht_stats(t, &st);
     assert(st.capacity == 64);
 
-    /* Resize to 33 → next_pow2(33) = 64 → no-op */
-    bool ok = ht_resize(t, 33);
+    /* Resize to 33 → next_pow2(33) = 64, then fully repack. */
+    bool ok = test_ht_repack_capacity(t, 33);
     assert(ok);
 
     ht_stats(t, &st);
@@ -1973,8 +1918,7 @@ static int test_resize_rounds_to_same(void) {
 
 static int test_find_all_after_compact(void) {
     printf("Test: ht_find_all after compact...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -1993,7 +1937,7 @@ static int test_find_all_after_compact(void) {
     }
 
     /* Compact to clean tombstones and re-place entries */
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     /* find_all should return exactly the 5 odd-numbered entries */
     g_collect_count = 0;
@@ -2027,7 +1971,7 @@ static int test_inc_zero_delta_new_key(void) {
     assert(t != NULL);
 
     /* delta=0 on non-existent key should insert with value 0 */
-    int64_t r = ht_inc(t, "newkey", 6, 0);
+    int64_t r = ht_inc(t, "newkey", 6, 0, NULL);
     assert(r == 0);
 
     size_t vlen = 0;
@@ -2057,14 +2001,14 @@ static int test_inc_colliding(void) {
     /* All keys hash to 42 — exercises long probe chains in inc */
     for (int i = 0; i < 20; i++) {
         char k[32]; snprintf(k, sizeof(k), "ic%d", i);
-        int64_t r = ht_inc(t, k, strlen(k), (int64_t)i);
+        int64_t r = ht_inc(t, k, strlen(k), (int64_t)i, NULL);
         assert(r == (int64_t)i);
     }
 
     /* Increment each by 100 */
     for (int i = 0; i < 20; i++) {
         char k[32]; snprintf(k, sizeof(k), "ic%d", i);
-        int64_t r = ht_inc(t, k, strlen(k), 100);
+        int64_t r = ht_inc(t, k, strlen(k), 100, NULL);
         assert(r == (int64_t)i + 100);
     }
 
@@ -2086,8 +2030,7 @@ static int test_inc_colliding(void) {
 
 static int test_delete_prophylactic_barrier(void) {
     printf("Test: delete with prophylactic barrier in forward scan...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -2098,7 +2041,7 @@ static int test_delete_prophylactic_barrier(void) {
         vals[i] = i;
         ht_upsert(t, k, strlen(k), &vals[i], sizeof(int));
     }
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_delete_prophylactic_barrier: after compact");
 
@@ -2228,7 +2171,7 @@ static int test_inc_spill_via_with_hash(void) {
 
     /* ht_inc re-hashes "x" via zero_hash → hash=0 → finds it in spill,
      * but val_len=4 != sizeof(int64_t), so sets new_val = delta = 50 */
-    int64_t r = ht_inc(t, "x", 1, 50);
+    int64_t r = ht_inc(t, "x", 1, 50, NULL);
     assert(r == 50);
 
     size_t vl = 0;
@@ -2246,13 +2189,13 @@ static int test_inc_spill_via_with_hash(void) {
 }
 
 // ============================================================================
-// 50. Manual ht_resize shrink with prophylactic tombstones
+// 50. Manual ht_repack shrink with prophylactic tombstones
 // ============================================================================
 
 static int test_resize_shrink_with_prophylactic(void) {
     printf("Test: manual resize shrink with prophylactic tombstones...\n");
     ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .min_load_factor = 0.0, .zombie_window = 0 };
+                        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -2267,7 +2210,7 @@ static int test_resize_shrink_with_prophylactic(void) {
         char k[32]; snprintf(k, sizeof(k), "sp%d", i);
         ht_remove(t, k, strlen(k));
     }
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_resize_shrink_with_prophylactic: after compact");
 
@@ -2276,7 +2219,7 @@ static int test_resize_shrink_with_prophylactic(void) {
     assert(st.size == 5);
 
     /* Manually shrink to smaller capacity */
-    bool ok = ht_resize(t, 16);
+    bool ok = test_ht_repack_capacity(t, 16);
     assert(ok);
 
     INV_CHECK(t, "test_resize_shrink_with_prophylactic: after shrink");
@@ -2305,7 +2248,7 @@ static int test_remove_with_hash_auto_shrink(void) {
     printf("Test: ht_remove_with_hash triggering auto-shrink...\n");
     /* Need capacity > 64 for auto-shrink to trigger (see ht.c line 889) */
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .min_load_factor = 0.25, .zombie_window = 0 };
+                        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -2354,8 +2297,7 @@ static int test_remove_with_hash_auto_shrink(void) {
 
 static int test_compact_clear_reinsert(void) {
     printf("Test: compact then clear then reinsert...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -2366,7 +2308,7 @@ static int test_compact_clear_reinsert(void) {
         vals[i] = i;
         ht_upsert(t, k, strlen(k), &vals[i], sizeof(int));
     }
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     /* Clear zeros all slots including prophylactic tombstones */
     ht_clear(t);
@@ -2401,13 +2343,13 @@ static int test_compact_clear_reinsert(void) {
 }
 
 // ============================================================================
-// 53. ht_resize to sub-4 capacity
+// 53. ht_repack to sub-4 capacity
 // ============================================================================
 
 static int test_resize_sub_4(void) {
-    printf("Test: ht_resize to sub-4 capacity...\n");
+    printf("Test: ht_repack to sub-4 capacity...\n");
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .min_load_factor = 0.0, .zombie_window = 0 };
+                        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -2416,14 +2358,14 @@ static int test_resize_sub_4(void) {
     assert(ht_upsert(t, "a", 1, &v1, sizeof(v1)));
     assert(ht_upsert(t, "b", 1, &v2, sizeof(v2)));
 
-    /* Resize to 2 — next_pow2(2) = 2, which is >= size=2 */
-    bool ok = ht_resize(t, 2);
+    /* Resize to 2 clamps to the supported minimum capacity. */
+    bool ok = test_ht_repack_capacity(t, 2);
     assert(ok);
 
     ht_stats_t st;
     ht_stats(t, &st);
     assert(st.size == 2);
-    assert(st.capacity == 2);  /* next_pow2(2) = 2 */
+    assert(st.capacity == 4);
 
     /* Both entries still findable */
     const int *r1 = ht_find(t, "a", 1, NULL);
@@ -2442,8 +2384,7 @@ static int test_resize_sub_4(void) {
 
 static int test_delete_before_prophylactic(void) {
     printf("Test: delete immediately before prophylactic barrier...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -2454,7 +2395,7 @@ static int test_delete_before_prophylactic(void) {
         vals[i] = i;
         ht_upsert(t, k, strlen(k), &vals[i], sizeof(int));
     }
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     /* Delete entries near prophylactic barriers —
      * forward scan should hit barrier and stop */
@@ -2483,7 +2424,7 @@ static int test_delete_before_prophylactic(void) {
 static int test_large_spill_resize(void) {
     printf("Test: large spill lane surviving resize...\n");
     ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .min_load_factor = 0.0, .zombie_window = 0 };
+                        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, zero_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -2496,7 +2437,7 @@ static int test_large_spill_resize(void) {
     }
 
     /* Force resize */
-    ht_resize(t, 256);
+    test_ht_repack_capacity(t, 256);
 
     INV_CHECK(t, "test_large_spill_resize: after resize");
 
@@ -2528,18 +2469,18 @@ static int test_inc_negative_results(void) {
     assert(t != NULL);
 
     /* Start at 10, decrement to -5 */
-    int64_t r = ht_inc(t, "neg", 3, 10);
+    int64_t r = ht_inc(t, "neg", 3, 10, NULL);
     assert(r == 10);
-    r = ht_inc(t, "neg", 3, -8);
+    r = ht_inc(t, "neg", 3, -8, NULL);
     assert(r == 2);
-    r = ht_inc(t, "neg", 3, -7);
+    r = ht_inc(t, "neg", 3, -7, NULL);
     assert(r == -5);
 
     const int64_t *v = ht_find(t, "neg", 3, NULL);
     assert(v != NULL && *v == -5);
 
     /* Increment back up */
-    r = ht_inc(t, "neg", 3, 100);
+    r = ht_inc(t, "neg", 3, 100, NULL);
     assert(r == 95);
 
     ht_destroy(t);
@@ -2583,8 +2524,7 @@ static int test_remove_nonexistent_spill(void) {
 
 static int test_clear_heterogeneous_arena(void) {
     printf("Test: multiple clear + reinsert with heterogeneous sizes...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -2710,7 +2650,7 @@ static int test_backshift_abort_scenario(void) {
     printf("Test: backshift ideal-position abort scenario...\n");
 
     ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.9,
-                        .zombie_window = 0, .min_load_factor = 0 };
+.min_load_factor = 0 };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -2771,7 +2711,7 @@ static int test_overflow_tomb_before_resize(void) {
     }
 
     // Resize — should reinsert main entries + remaining overflow entries
-    ht_resize(t, 64);
+    test_ht_repack_capacity(t, 64);
     INV_CHECK(t, "overflow_tomb_resize: after resize");
 
     for (int i = 4; i < 32; i++) {
@@ -2848,7 +2788,7 @@ static int test_overflow_churn_compact(void) {
             ht_remove(t, key, strlen(key));
         }
 
-        ht_compact(t);
+        ht_repack(t, 1.0);
         INV_CHECK(t, "overflow_churn_compact: after compact");
 
         for (int i = 10; i < 20; i++) {
@@ -2871,7 +2811,7 @@ static int test_overflow_churn_compact(void) {
 // ============================================================================
 
 static int test_overflow_resize_between_main_and_total(void) {
-    printf("Test: ht_resize with capacity between main_live and total...\n");
+    printf("Test: ht_repack with capacity between main_live and total...\n");
     ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.9, .max_probe_dist = 3 };
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
 
@@ -2882,10 +2822,10 @@ static int test_overflow_resize_between_main_and_total(void) {
     }
 
     // main_live is about D_MAX+1=4 for colliding hashes, total=30.
-    // Resize to 8 (between main_live and total) — would have failed
-    // before the bugfix since ht_resize checked against total size.
-    assert(ht_resize(t, 8));
-    INV_CHECK(t, "overflow_resize_between: after ht_resize");
+    /* Resize to 8 (between main_live and total). The request is a minimum;
+     * the full repack chooses a larger capacity for total membership. */
+    assert(test_ht_repack_capacity(t, 8));
+    INV_CHECK(t, "overflow_resize_between: after ht_repack");
 
     for (int i = 0; i < 30; i++) {
         char key[32]; snprintf(key, sizeof(key), "k%d", i);
@@ -2992,7 +2932,7 @@ int run_ht_edge_cases_b_tests(void) {
 
     // Backshift improvements (original 56-59)
     fails += test_tombstone_count_accuracy();
-    fails += test_backshift_absorbs_delete_tombs();
+    fails += test_zombie_maintains_delete_chain();
     fails += test_backshift_ideal_position_abort();
     fails += test_dynamic_cap_high_load();
 
@@ -3006,8 +2946,7 @@ int run_ht_edge_cases_b_tests(void) {
     fails += test_inc_non_int64();
     fails += test_deterministic_inc_remove();
     fails += test_colliding_alternating_delete();
-    fails += test_zombie_window_one();
-    fails += test_tomb_threshold_burst();
+    fails += test_mandatory_zombie_each_insert();
     fails += test_find_all_100plus();
     fails += test_tiny_table_stress();
 

@@ -42,12 +42,16 @@ set(HT_COMBINED_SRCS
     test_ht_arena.c
 )
 dr_add_test(ht_combined SRCS ${HT_COMBINED_SRCS})
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_definitions(test_ht_combined
+        PRIVATE DRAUGR_HT_CALLBACK_GUARD_TESTS)
+endif()
 dr_add_test(ht_distance SRCS test_ht_distance.c)
 dr_add_test(ht_churn SRCS test_ht_churn.c)
 dr_add_test(ht_zombie SRCS test_ht_zombie.c)
 set_tests_properties(ht_zombie PROPERTIES LABELS "ht;property-fast")
 set_tests_properties(ht_churn PROPERTIES LABELS "ht;unit-fast")
-set_tests_properties(ht_distance PROPERTIES LABELS "ht;unit-fast")
+set_tests_properties(ht_distance PROPERTIES LABELS "ht;unit-fast" TIMEOUT 30)
 if(CBMC_EXECUTABLE)
     add_test(NAME cbmc_ht_zombie
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/cbmc_test_runner.sh

@@ -1,6 +1,7 @@
 #ifndef DRAUGR_HT_ECRD_H
 #define DRAUGR_HT_ECRD_H
 
+#include "draugr/ht.h"
 #include "draugr/ht_cache.h"
 
 #include <stdbool.h>
@@ -13,9 +14,12 @@
  * collision traversal, or generation transitions. */
 #define HT_ECRD_MAX_SELECTION_CANDIDATES 64U
 #define HT_ECRD_MAX_AFFECTED_ENTRIES_PER_ADMISSION 64U
-/* Reserve a staging slot and directory sentinel; allocation can impose a
- * lower practical capacity. */
-#define HT_ECRD_MAX_CAPACITY (UINT32_MAX - 2U)
+/* Reserve a staging slot and directory sentinel. The resulting bucket
+ * directories must also fit HT_BARE_MAX_CAPACITY at their 0.85 high-water
+ * mark; allocation can impose a lower practical capacity. */
+#define HT_ECRD_MAX_CAPACITY \
+    ((((size_t)HT_BARE_MAX_CAPACITY / 20U) * 17U) + \
+     (((size_t)HT_BARE_MAX_CAPACITY % 20U) * 17U / 20U) - 1U)
 
 #ifdef __cplusplus
 extern "C" {
@@ -115,8 +119,9 @@ extern "C" {
  * O(directory capacity) work. Full directory reconstruction remains
  * exceptional recovery from a reported insertion or removal failure.
  *
- * Fixed-byte accounting reserves the maximum standalone ht_bare spill storage
- * reachable from the configured resident and history bucket counts. The
+ * Fixed-byte accounting reserves each internal ht_bare directory's
+ * always-present spill lane and bounded-probe overflow stash. Directory hashes
+ * avoid bare-table sentinel values, so spill growth is unreachable. The
  * max_bytes limit includes fixed generation-ranking scratch, retained cache
  * allocations, and charged external payload bytes. Generation transitions do
  * not allocate. Temporary overlap internal to ht_bare rebuild/compaction is

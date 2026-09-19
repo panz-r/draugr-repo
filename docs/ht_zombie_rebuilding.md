@@ -1,8 +1,9 @@
 # Incremental ordered Zombie rebuilding
 
 The two preceding bug fixes stand alone: safe probing and cache replacement
-do not rely on incremental maintenance. Set `zombie_window = 0` to disable
-incremental rebuilding. Explicit compaction still seeds primitive tombstones.
+do not rely on incremental maintenance. Zombie maintenance is nevertheless
+mandatory so deletion churn cannot leave a physically saturated directory.
+Explicit repacking still seeds primitive tombstones.
 
 The implementation follows the ordered, in-place interval design in Section 4
 of [Zombie Hashing](https://www2.cs.utah.edu/~jeffp/papers/zombieht.pdf).
@@ -14,44 +15,60 @@ runs are traversed using unwrapped offsets so their displaced prefixes remain
 reachable throughout subsequent operations.
 
 For configured maximum load `a`, primitive spacing is `ceil(3/(1-a))`,
-capped by table capacity. The normal interval span is twice that spacing,
-or `zombie_window` if larger, capped at the remaining homes before wraparound.
-Each successful main-table insertion advances one interval. Reinsertion while
-rebuilding does not recursively schedule maintenance. Clear and compaction
-reset the cursor. Immediate backward-shift deletion is disabled in Zombie
-mode so it does not prematurely destroy primitive tombstones.
+capped by table capacity. The interval span is twice that spacing, capped at
+the remaining homes before wraparound. These are the paper's `c_p = 3` and
+`c_b = 6` geometry, satisfying `c_b >= 2*c_p`. The interval is a range of
+logical homes, not a hard limit on physical slots examined: locating an ordered
+run boundary or its pushing tombstones can rarely scan much farther, including
+the full directory. Capping that scan could make a displaced live record
+unreachable. Under the paper's hashing assumptions, interval work plus the
+expected pushing-tombstone population is `O(x)`.
+Each successful main-table insertion advances at least one interval; a
+physically saturated directory may first advance one extra interval to recover
+an empty slot. A public removal that creates main-table tombstones advances at
+most one interval when it does not instead rebuild while shrinking.
+Reinsertion while rebuilding does not recursively schedule maintenance. Clear
+and repacking reset the cursor. Immediate backward-shift deletion is absent so
+it cannot prematurely destroy primitive tombstones.
 
 No allocation is needed for a maintenance step. Each bare table gains one
 cursor; slots remain a 64-bit packed word and a 32-bit value. Tombstones use
 the otherwise-unused word/value bits to retain their 48-bit logical home.
 An empty-slot reserve takes precedence over inserting another primitive.
 The fixed overflow stash remains an optional acceleration path, never an
-insertion limit. Moving an entry beyond its soft probe threshold disables
-threshold-based early termination as needed.
+insertion limit. Its soft probe threshold is never a lookup bound: ordered
+Robin Hood termination and the directory's empty/full guard remain the only
+main-lane stopping conditions.
 
 The paper's expected bounds depend on its hashing and workload assumptions.
-This implementation does not claim unconditional constant-time operations or
-a mechanically established transfer of the paper's performance theorem.
-Identical placement hashes can still require linear scans, and resizing still
-requires allocation. Safety must hold even for these inputs.
+This independent implementation uses the paper's invariants and analysis, not
+a reference implementation, and does not claim unconditional constant-time
+operations or a mechanically established transfer of the theorem. Identical
+placement hashes can still require linear scans, and resizing still requires
+allocation. Safety must hold even for these inputs.
 
 ## Validation
 
 `ht_zombie` checks every mutation and intermediate maintenance state against
 an exact multimap, including wraparound, pushing tombstones, duplicate hashes,
-overflow fallback, disabled maintenance, and compaction. Existing HT/HT-cache
-tests cover the high-level owner and allocation-failure paths. The two bug
-regression proofs retain their twenty-second CTest limits.
+overflow fallback, mandatory maintenance, and repacking. Existing HT/HT-cache
+tests cover the high-level owner and allocation-failure paths. The focused
+CBMC harness covers both wrapped prefixes and pushing-boundary reachability;
+its twenty-second CTest limit also guards against accidental multi-lap scans.
 
 The reusable `bench_ht_churn` benchmark runs the reported hot/scan workload:
 
 ```sh
-./build-benchmark/benchmarks/bench_ht_churn 1000000 64 0
-./build-benchmark/benchmarks/bench_ht_churn 1000000 64 16
+./build-benchmark/benchmarks/bench_ht_churn 1000000 64
+./build-benchmark/benchmarks/bench_ht_churn 1000000 64 collision
 ```
 
-Output columns are operations, capacity, window, CPU nanoseconds, wall
-nanoseconds, misses, decision digest, and retained directory bytes. Compare
+The optional `collision` mode maps every key to one non-reserved hash so the
+same deterministic trace also measures the correctness-required linear-scan
+path. The default mode retains the distributed-hash workload.
+
+Output columns are operations, capacity, CPU nanoseconds, wall nanoseconds,
+misses, decision digest, and retained directory bytes. Compare
 interleaved runs on one pinned core; misses and decision digests must agree.
 Timing is cache-processing cost for this trace, not application benefit.
 
@@ -79,10 +96,6 @@ allocation-failure tests, and bounded CBMC regressions passed. Extended Zombie
 runs use `test_ht_zombie 100000`: sixteen configurations, totaling 1.6 million
 mutations with exact membership checks and intermediate maintenance checks.
 
-The unchanged E-CRD integration suite has observed maintenance-fixture failures:
-`test_resident_directory_recycling_preserves_live_mappings` and
-`test_retained_memory_accounting_under_churn` require the outer E-CRD directory
-maintenance counter to become nonzero. Incremental maintenance can prevent
-their incidental churn from reaching that threshold. Those assertions need
-explicit fixture pressure; they are not counted as passing qualification.
-E-CRD policy parity, closeout, and release-symbol checks passed separately.
+E-CRD maintenance fixtures now apply explicit tombstone pressure before
+asserting an outer-directory maintenance run. The integration, policy-parity,
+closeout, and release-symbol checks passed with that deterministic coverage.

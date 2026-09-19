@@ -67,7 +67,7 @@ static void test_update() {
 static void test_remove() {
     printf("Testing remove...\n");
     /* Isolate deletion's tombstone count from incremental primitive creation. */
-    ht_config_t cfg = {.initial_capacity = 64, .zombie_window = 0};
+    ht_config_t cfg = {.initial_capacity = 64};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     ht_upsert(t, "abc", 3, "123", 3);
@@ -82,7 +82,7 @@ static void test_remove() {
 
     ht_stats(t, &stats);
     assert(stats.size == 1);
-    assert(stats.tombstone_cnt == 1); // always tombstoned (backward-shift is optional cleanup)
+    assert(stats.tombstone_cnt <= stats.capacity - stats.size);
     INV_CHECK(t, "test_remove: after remove");
 
     assert(ht_find(t, "abc", 3, NULL) == NULL);
@@ -144,13 +144,13 @@ static void test_increment() {
     printf("Testing ht_inc...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
-    int64_t val = ht_inc(t, "counter", 7, 1);
+    int64_t val = ht_inc(t, "counter", 7, 1, NULL);
     assert(val == 1);
 
-    val = ht_inc(t, "counter", 7, 5);
+    val = ht_inc(t, "counter", 7, 5, NULL);
     assert(val == 6);
 
-    val = ht_inc(t, "counter", 7, -3);
+    val = ht_inc(t, "counter", 7, -3, NULL);
     assert(val == 3);
 
     INV_CHECK(t, "test_increment: after incs");
@@ -213,7 +213,7 @@ static void test_iterator() {
 
 static void test_graveyard() {
     printf("Testing graveyard compaction...\n");
-    ht_config_t cfg = { .initial_capacity = 8, .tomb_threshold = 0.3 };
+    ht_config_t cfg = { .initial_capacity = 8 };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     // Insert some entries
@@ -228,10 +228,10 @@ static void test_graveyard() {
 
     ht_stats_t stats;
     ht_stats(t, &stats);
-    assert(stats.tombstone_cnt <= 2); // backward-shift may reduce count
+    assert(stats.tombstone_cnt <= 2); // zombie maintenance may reduce count
 
     // Compact should rebuild table
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "test_graveyard: after compact");
     ht_stats(t, &stats);
     // After compact, prophylactic tombstones may be placed (graveyard hashing)
@@ -306,7 +306,7 @@ static void test_ht_dump(void) {
     ht_upsert(t, "a", 1, "va", 2);
     ht_upsert(t, "b", 1, "vb", 2);
     /* Dump a few slots — should not crash */
-    ht_dump(t, (uint32_t)fnv1a_hash("a", 1, NULL), 4);
+    ht_dump(t, fnv1a_hash("a", 1, NULL), 4);
     ht_dump(t, 0, 0);       /* zero count */
     ht_dump(NULL, 0, 4);    /* NULL table */
 
@@ -320,10 +320,10 @@ static void test_ht_dump(void) {
 
 static void test_ht_inc_null(void) {
     printf("Testing ht_inc with NULL args...\n");
-    assert(ht_inc(NULL, "k", 1, 1) == 0);
+    assert(ht_inc(NULL, "k", 1, 1, NULL) == 0);
 
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
-    assert(ht_inc(t, NULL, 0, 1) == 0);
+    assert(ht_inc(t, NULL, 0, 1, NULL) == 0);
     ht_destroy(t);
     printf("ht_inc NULL args passed!\n");
 }
@@ -416,7 +416,7 @@ static void test_update_size_stability(void) {
 
 static void test_remove_all_stats(void) {
     printf("Testing remove-all stats consistency...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     const int N = 50;
@@ -457,8 +457,7 @@ static void test_remove_all_stats(void) {
 
 static void test_resize_byte_exact(void) {
     printf("Testing resize preserves byte-exact data...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert with string values of varying lengths */
@@ -504,7 +503,7 @@ static void test_inc_accumulation(void) {
 
     /* Accumulate +1 one thousand times */
     for (int i = 0; i < 1000; i++) {
-        int64_t r = ht_inc(t, "ctr", 3, 1);
+        int64_t r = ht_inc(t, "ctr", 3, 1, NULL);
         assert(r == i + 1);
     }
 
@@ -513,7 +512,7 @@ static void test_inc_accumulation(void) {
 
     /* Now decrement back to 0 */
     for (int i = 0; i < 1000; i++) {
-        int64_t r = ht_inc(t, "ctr", 3, -1);
+        int64_t r = ht_inc(t, "ctr", 3, -1, NULL);
         assert(r == 999 - i);
     }
 
@@ -744,7 +743,7 @@ static void test_inc_zero_delta(void) {
     printf("Testing ht_inc with zero delta...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
-    int64_t val = ht_inc(t, "zero", 4, 0);
+    int64_t val = ht_inc(t, "zero", 4, 0, NULL);
     assert(val == 0);
 
     INV_CHECK(t, "test_inc_zero: after inc");
@@ -765,7 +764,7 @@ static void test_inc_negative_from_zero(void) {
     printf("Testing ht_inc with negative delta from zero...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
-    int64_t val = ht_inc(t, "neg", 3, -5);
+    int64_t val = ht_inc(t, "neg", 3, -5, NULL);
     assert(val == -5);
 
     INV_CHECK(t, "test_inc_neg: after inc");
@@ -1056,8 +1055,7 @@ static void test_stats_empty_table(void) {
 
 static void test_delete_chain_head_collision(void) {
     printf("Testing delete chain head under collision...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, NULL, NULL);
 
     /* Insert 30 colliding keys (all hash to 42) forming a chain */
@@ -1094,8 +1092,7 @@ static void test_delete_chain_head_collision(void) {
 
 static void test_delete_middle_collision_verify_ends(void) {
     printf("Testing delete middle of collision chain, verify both ends...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, NULL, NULL);
 
     /* Insert 10 colliding keys */
@@ -1133,8 +1130,7 @@ static void test_delete_middle_collision_verify_ends(void) {
 
 static void test_tombstone_early_termination(void) {
     printf("Testing tombstone doesn't break early termination...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 12 keys to fill up the table */
@@ -1175,8 +1171,7 @@ static void test_tombstone_early_termination(void) {
 
 static void test_resize_with_many_tombstones(void) {
     printf("Testing resize with many tombstones...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 20 keys */
@@ -1194,7 +1189,7 @@ static void test_resize_with_many_tombstones(void) {
     }
 
     /* Resize to 128 — should clean up tombstones */
-    assert(ht_resize(t, 128));
+    assert(test_ht_repack_capacity(t, 128));
 
     INV_CHECK(t, "test_resize_tombstones: after resize");
 
@@ -1223,8 +1218,7 @@ static void test_resize_with_many_tombstones(void) {
 
 static void test_delete_then_insert_stranding(void) {
     printf("Testing delete-then-insert stranding prevention...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.85,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.85};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 10 keys */
@@ -1263,15 +1257,14 @@ static void test_delete_then_insert_stranding(void) {
 
 static void test_inc_under_collision(void) {
     printf("Testing ht_inc under collision...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, NULL, NULL);
 
     /* Inc 10 colliding keys 100 times each */
     for (int round = 0; round < 100; round++) {
         for (int i = 0; i < 10; i++) {
             char k[32]; snprintf(k, sizeof(k), "ic%d", i);
-            int64_t r = ht_inc(t, k, strlen(k), 1);
+            int64_t r = ht_inc(t, k, strlen(k), 1, NULL);
             assert(r == round + 1);
         }
     }
@@ -1299,9 +1292,9 @@ static void test_inc_under_collision(void) {
 
 static void test_capacity_2_full_load(void) {
     printf("Testing minimum capacity table...\n");
-    /* initial_capacity < 4 gets clamped to 4, so use ht_resize to get to 4 */
+    /* initial_capacity < 4 gets clamped to 4, so use ht_repack to get to 4 */
     ht_config_t cfg = { .initial_capacity = 4, .max_load_factor = 0.97,
-                        .min_load_factor = 0.0, .zombie_window = 0 };
+                        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     ht_stats_t st;
@@ -1340,8 +1333,7 @@ static void test_capacity_2_full_load(void) {
 
 static void test_remove_all_verify_clean(void) {
     printf("Testing remove all entries leaves clean state...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     int vals[12];
@@ -1487,11 +1479,11 @@ static void test_inc_on_spill_key(void) {
 
     /* ht_inc finds the entry in spill lane but val_len=4 != sizeof(int64_t),
      * so it discards the old value and sets new_val = delta */
-    int64_t r = ht_inc(t, "counter", 7, 10);
+    int64_t r = ht_inc(t, "counter", 7, 10, NULL);
     assert(r == 10);
 
     /* Second inc: now val_len == sizeof(int64_t), so it adds delta */
-    r = ht_inc(t, "counter", 7, -3);
+    r = ht_inc(t, "counter", 7, -3, NULL);
     assert(r == 7);
 
     /* Verify final value */
@@ -1562,8 +1554,7 @@ static void test_bulk_1000_roundtrip(void) {
 
 static void test_iter_after_compact(void) {
     printf("Testing iterator after compact matches size...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 40; i++) {
@@ -1576,7 +1567,7 @@ static void test_iter_after_compact(void) {
         ht_remove(t, k, strlen(k));
     }
 
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_iter_compact: after compact");
 
@@ -1628,8 +1619,7 @@ static void test_update_value_shrink(void) {
 
 static void test_stats_after_each_op(void) {
     printf("Testing stats after each operation type...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     ht_stats_t st;
 
@@ -1656,14 +1646,14 @@ static void test_stats_after_each_op(void) {
 
     /* Inc existing — val was int (4 bytes), ht_inc sees val_len != int64_t,
      * discards old value, sets new_val = delta */
-    int64_t r = ht_inc(t, "a", 1, 5);
+    int64_t r = ht_inc(t, "a", 1, 5, NULL);
     assert(r == 5);
     ht_stats(t, &st);
     assert(st.size == 1);
     INV_CHECK(t, "stats_ops: after inc existing");
 
     /* Inc new key */
-    r = ht_inc(t, "b", 1, 100);
+    r = ht_inc(t, "b", 1, 100, NULL);
     assert(r == 100);
     ht_stats(t, &st);
     assert(st.size == 2);
@@ -1694,12 +1684,12 @@ static void test_inc_lifecycle(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     /* Create via inc */
-    int64_t r = ht_inc(t, "ctr", 3, 10);
+    int64_t r = ht_inc(t, "ctr", 3, 10, NULL);
     assert(r == 10);
     INV_CHECK(t, "inc_life: after create");
 
     /* Inc again */
-    r = ht_inc(t, "ctr", 3, 5);
+    r = ht_inc(t, "ctr", 3, 5, NULL);
     assert(r == 15);
 
     /* Remove */
@@ -1707,7 +1697,7 @@ static void test_inc_lifecycle(void) {
     assert(ht_find(t, "ctr", 3, NULL) == NULL);
 
     /* Re-create via inc */
-    r = ht_inc(t, "ctr", 3, 7);
+    r = ht_inc(t, "ctr", 3, 7, NULL);
     assert(r == 7);
     INV_CHECK(t, "inc_life: after re-create");
 
@@ -1792,10 +1782,49 @@ static void test_find_all_early_stop(void) {
     printf("Find all early stop passed!\n");
 }
 
+typedef struct {
+    ht_table_t *table;
+    uint64_t hash;
+    size_t calls;
+} find_all_mutation_ctx_t;
+
+static bool find_all_mutation_cb(const void *key, size_t key_len,
+                                 const void *value, size_t value_len,
+                                 void *user_ctx) {
+    (void)value;
+    (void)value_len;
+    find_all_mutation_ctx_t *ctx = user_ctx;
+    ++ctx->calls;
+    assert(ht_remove_with_hash(ctx->table, ctx->hash, key, key_len) == 1);
+    return true;
+}
+
+static void test_find_all_callback_mutation(void) {
+    printf("Testing find_all callback mutation stops safely...\n");
+    ht_config_t cfg = {.initial_capacity = 256, .max_load_factor = .75,
+        .min_load_factor = .25};
+    ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(t);
+    int value = 1;
+    assert(ht_insert_with_hash(t, 250, "a", 1, &value, sizeof(value)) ==
+           HT_INSERT_OK);
+    assert(ht_insert_with_hash(t, 250, "b", 1, &value, sizeof(value)) ==
+           HT_INSERT_OK);
+    find_all_mutation_ctx_t ctx = {.table = t, .hash = 250};
+    ht_find_all(t, 250, find_all_mutation_cb, &ctx);
+    ht_stats_t stats;
+    ht_stats(t, &stats);
+    /* One callback removal crosses the configured low-water mark but has not
+     * earned enough deletion credit to rebuild the 256-slot directory. */
+    assert(ctx.calls == 1 && stats.size == 1 && stats.capacity == 256);
+    assert(ht_check_invariants(t) == NULL);
+    ht_destroy(t);
+    printf("Find all callback mutation passed!\n");
+}
+
 static void test_collision_find_after_interleaved_delete(void) {
     printf("Testing collision chain find after interleaved deletes...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, NULL, NULL);
 
     int vals[20];
@@ -1893,7 +1922,7 @@ static void test_insert_with_hash1(void) {
 
 static void test_compact_idempotent(void) {
     printf("Testing compact is idempotent...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 20; i++) {
@@ -1906,13 +1935,13 @@ static void test_compact_idempotent(void) {
         ht_remove(t, k, strlen(k));
     }
 
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "compact_idem: first");
 
     ht_stats_t st1;
     ht_stats(t, &st1);
 
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "compact_idem: second");
 
     ht_stats_t st2;
@@ -1960,9 +1989,9 @@ static void test_inc_multiple_keys(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     for (int round = 0; round < 50; round++) {
-        ht_inc(t, "a", 1, 1);
-        ht_inc(t, "b", 1, 2);
-        ht_inc(t, "c", 1, -1);
+        ht_inc(t, "a", 1, 1, NULL);
+        ht_inc(t, "b", 1, 2, NULL);
+        ht_inc(t, "c", 1, -1, NULL);
     }
 
     INV_CHECK(t, "inc_multi: after 150 incs");
@@ -1981,8 +2010,7 @@ static void test_inc_multiple_keys(void) {
 
 static void test_remove_half_reinsert(void) {
     printf("Testing remove half then reinsert...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 20; i++) {
@@ -2050,7 +2078,7 @@ static void test_binary_key_collision(void) {
 
 static void test_resize_same_capacity(void) {
     printf("Testing resize to same capacity...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 10; i++) {
@@ -2063,7 +2091,7 @@ static void test_resize_same_capacity(void) {
     ht_stats(t, &st);
     assert(st.capacity == 16);
 
-    assert(ht_resize(t, 16));
+    assert(test_ht_repack_capacity(t, 16));
     INV_CHECK(t, "resize_same: after resize");
 
     ht_stats(t, &st);
@@ -2082,8 +2110,7 @@ static void test_resize_same_capacity(void) {
 
 static void test_tombstone_tracking(void) {
     printf("Testing tombstone count tracking...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     int vals[30];
@@ -2109,7 +2136,7 @@ static void test_tombstone_tracking(void) {
     INV_CHECK(t, "tomb_track: after deletes");
 
     /* Compact should clear delete-tombstones */
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "tomb_track: after compact");
 
     ht_stats(t, &st);
@@ -2179,7 +2206,7 @@ static void test_spill_resize_lifecycle(void) {
 
 static void test_clear_stats_accuracy(void) {
     printf("Testing clear stats accuracy...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 12; i++) {
@@ -2208,8 +2235,7 @@ static void test_clear_stats_accuracy(void) {
 
 static void test_collision_chain_tail_delete(void) {
     printf("Testing collision chain tail delete...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, NULL, NULL);
 
     int vals[10];
@@ -2251,14 +2277,14 @@ static void test_inc_with_hash_existing(void) {
     ht_upsert_with_hash(t, h, "x", 1, "v", 1);
 
     /* ht_inc recomputes hash via fnv1a → finds same bucket */
-    int64_t r = ht_inc(t, "x", 1, 10);
+    int64_t r = ht_inc(t, "x", 1, 10, NULL);
     assert(r == 10);
 
     /* Old value was "v" (1 byte, not int64_t), so inc discards it */
     const int64_t *v = ht_find(t, "x", 1, NULL);
     assert(v != NULL && *v == 10);
 
-    r = ht_inc(t, "x", 1, 5);
+    r = ht_inc(t, "x", 1, 5, NULL);
     assert(r == 15);
 
     INV_CHECK(t, "inc_with_hash: after incs");
@@ -2276,8 +2302,7 @@ static void test_inc_with_hash_existing(void) {
 
 static void test_iter_count_matches_size(void) {
     printf("Testing iter count matches size under various conditions...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Phase 1: After inserts */
@@ -2309,7 +2334,7 @@ static void test_iter_count_matches_size(void) {
     assert((size_t)count == st.size);
 
     /* Phase 3: After compact */
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "iter_count: after compact");
     ht_stats(t, &st);
     count = 0;
@@ -2323,8 +2348,7 @@ static void test_iter_count_matches_size(void) {
 
 static void test_resize_down_verify(void) {
     printf("Testing resize down preserves all entries...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 10 entries, causing resize to 32 or 64 */
@@ -2339,7 +2363,7 @@ static void test_resize_down_verify(void) {
     assert(st.capacity >= 16);
 
     /* Resize down to 16 (minimum for 10 entries at 0.75 load) */
-    assert(ht_resize(t, 16));
+    assert(test_ht_repack_capacity(t, 16));
     INV_CHECK(t, "resize_down: after resize");
 
     ht_stats(t, &st);
@@ -2403,8 +2427,7 @@ static void test_update_value_same_size(void) {
 
 static void test_single_key_churn(void) {
     printf("Testing single key insert/remove churn (50 cycles)...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 50; i++) {
@@ -2427,8 +2450,7 @@ static void test_single_key_churn(void) {
 
 static void test_multiple_resizes(void) {
     printf("Testing multiple resizes (4 -> 8 -> 16 -> 32 -> 64)...\n");
-    ht_config_t cfg = { .initial_capacity = 4, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 4, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 50 entries — triggers several resizes */
@@ -2526,7 +2548,7 @@ static void test_inc_after_update(void) {
     ht_upsert(t, "k", 1, &v2, sizeof(int64_t));
 
     /* Now inc — val_len matches int64_t, should add */
-    int64_t r = ht_inc(t, "k", 1, 7);
+    int64_t r = ht_inc(t, "k", 1, 7, NULL);
     assert(r == 107);
 
     INV_CHECK(t, "inc_after_update: after inc");
@@ -2540,8 +2562,7 @@ static void test_inc_after_update(void) {
 
 static void test_delete_all_reverse_order(void) {
     printf("Testing delete all entries in reverse order...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     const int N = 25;
@@ -2598,8 +2619,7 @@ static void test_iter_after_clear(void) {
 
 static void test_capacity_power_of_two_invariant(void) {
     printf("Testing capacity remains power of 2 across operations...\n");
-    ht_config_t cfg = { .initial_capacity = 8, .max_load_factor = 0.5,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 8, .max_load_factor = 0.5};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 100; i++) {
@@ -2629,7 +2649,7 @@ static void test_capacity_power_of_two_invariant(void) {
 
 static void test_insert_after_compact(void) {
     printf("Testing insert after compact works correctly...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 20; i++) {
@@ -2642,7 +2662,7 @@ static void test_insert_after_compact(void) {
         ht_remove(t, k, strlen(k));
     }
 
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "insert_after_compact: after compact");
 
     /* Insert new entries */
@@ -2687,7 +2707,7 @@ static void test_inc_val_len_int64_after_inc(void) {
     assert(vl == sizeof(int));
 
     /* Inc — converts to int64_t */
-    int64_t r = ht_inc(t, "k", 1, 10);
+    int64_t r = ht_inc(t, "k", 1, 10, NULL);
     assert(r == 10);
 
     vl = 99;
@@ -2761,8 +2781,7 @@ static void test_spill_remove_all_reinsert(void) {
 
 static void test_with_hash_survives_resize(void) {
     printf("Testing with_hash entries survive resize...\n");
-    ht_config_t cfg = { .initial_capacity = 4, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 4, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert into spill lane */
@@ -2825,10 +2844,10 @@ static void test_inc_large_delta(void) {
     printf("Testing ht_inc with large delta (near int64_t bounds)...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
-    int64_t r = ht_inc(t, "big", 3, INT64_C(1000000000000));
+    int64_t r = ht_inc(t, "big", 3, INT64_C(1000000000000), NULL);
     assert(r == INT64_C(1000000000000));
 
-    r = ht_inc(t, "big", 3, INT64_C(2000000000000));
+    r = ht_inc(t, "big", 3, INT64_C(2000000000000), NULL);
     assert(r == INT64_C(3000000000000));
 
     const int64_t *v = ht_find(t, "big", 3, NULL);
@@ -2842,8 +2861,7 @@ static void test_inc_large_delta(void) {
 
 static void test_collision_delete_all_from_middle(void) {
     printf("Testing collision chain delete all from middle outward...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, NULL, NULL);
 
     int vals[15];
@@ -2878,7 +2896,7 @@ static void test_collision_delete_all_from_middle(void) {
 
 static void test_clear_then_compact(void) {
     printf("Testing clear then compact (no-op)...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 10; i++) {
@@ -2888,7 +2906,7 @@ static void test_clear_then_compact(void) {
     }
 
     ht_clear(t);
-    ht_compact(t);  /* compact on empty table */
+    ht_repack(t, 1.0);  /* compact on empty table */
 
     INV_CHECK(t, "clear_compact: after");
 
@@ -2914,8 +2932,7 @@ static void test_find_val_len_accuracy(void) {
         {"k2", "ab",   2},
         {"k3", "abc",  3},
         {"k4", "abcd", 4},
-        {"k5", "abcdefghij", 10},
-    };
+        {"k5", "abcdefghij", 10}};
     int nc = sizeof(cases) / sizeof(cases[0]);
 
     for (int i = 0; i < nc; i++)
@@ -2949,14 +2966,14 @@ static void test_null_value_guard(void) {
     printf("Testing NULL value with positive val_len...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
-    /* NULL value with val_len > 0 — should clamp val_len to 0 */
-    assert(ht_upsert(t, "k1", 2, NULL, 5));
-    INV_CHECK(t, "null_val: after insert NULL+5");
+    /* NULL value with val_len > 0 is rejected atomically. */
+    assert(ht_upsert(t, "k1", 2, NULL, 5) == HT_INSERT_FAILED);
+    INV_CHECK(t, "null_val: after rejecting NULL+5");
 
     size_t vl = 99;
     const void *v = ht_find(t, "k1", 2, &vl);
-    assert(v != NULL);
-    assert(vl == 0);
+    assert(v == NULL);
+    assert(ht_size(t) == 0);
 
     /* NULL value with val_len == 0 — existing behavior */
     assert(ht_upsert(t, "k2", 2, NULL, 0));
@@ -2969,7 +2986,7 @@ static void test_null_value_guard(void) {
 
     ht_stats_t st;
     ht_stats(t, &st);
-    assert(st.size == 2);
+    assert(st.size == 1);
 
     ht_destroy(t);
     printf("NULL value guard passed!\n");
@@ -3026,8 +3043,7 @@ static void test_all_zero_config(void) {
 
 static void test_max_load_factor_capped(void) {
     printf("Testing max_load_factor capped at 0.97...\n");
-    ht_config_t cfg = { .initial_capacity = 4, .max_load_factor = 1.0,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 4, .max_load_factor = 1.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     assert(t != NULL);
 
@@ -3063,15 +3079,15 @@ static void test_inc_overflow(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     /* Create key with INT64_MAX */
-    int64_t r = ht_inc(t, "k", 1, INT64_MAX);
+    int64_t r = ht_inc(t, "k", 1, INT64_MAX, NULL);
     assert(r == INT64_MAX);
 
     /* Increment by 1 — saturates at INT64_MAX (no UB) */
-    r = ht_inc(t, "k", 1, 1);
+    r = ht_inc(t, "k", 1, 1, NULL);
     assert(r == INT64_MAX);
 
     /* Decrement by 1 — back to INT64_MAX - 1 */
-    r = ht_inc(t, "k", 1, -1);
+    r = ht_inc(t, "k", 1, -1, NULL);
     assert(r == INT64_MAX - 1);
 
     INV_CHECK(t, "inc_overflow: after saturate");
@@ -3132,8 +3148,7 @@ static void test_custom_eq_fn(void) {
 
 static void test_remove_with_hash_after_resize(void) {
     printf("Testing remove_with_hash after resize...\n");
-    ht_config_t cfg = { .initial_capacity = 4, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 4, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert entries with known hashes */
@@ -3176,8 +3191,7 @@ static void test_remove_with_hash_after_resize(void) {
 
 static void test_remove_with_hash_collision(void) {
     printf("Testing remove_with_hash under collision...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, NULL, NULL);
 
     int vals[10];
@@ -3215,9 +3229,8 @@ static void test_remove_with_hash_collision(void) {
 }
 
 static void test_spill_compact(void) {
-    printf("Testing spill entries survive ht_compact...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    printf("Testing spill entries survive ht_repack...\n");
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, hash_zero, NULL, NULL);
 
     /* Insert 5 spill entries (hash_zero returns 0) */
@@ -3239,7 +3252,7 @@ static void test_spill_compact(void) {
     assert(st.size == 15);
 
     /* Compact */
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "spill_compact: after compact");
 
     ht_stats(t, &st);
@@ -3289,8 +3302,7 @@ static bool find_all_tomb_cb(const void *key, size_t key_len,
 
 static void test_find_all_with_tombstones(void) {
     printf("Testing find_all with tombstones in chain...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, NULL, NULL);
 
     /* Insert 10 colliding keys */
@@ -3327,8 +3339,7 @@ static void test_find_all_with_tombstones(void) {
 
 static void test_find_all_tombstone_early_termination(void) {
     printf("Testing find_all early termination doesn't skip entries...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, NULL, NULL);
 
     /* Insert 10 colliding keys */
@@ -3373,7 +3384,7 @@ static void test_hash1_lifecycle(void) {
     assert(ht_upsert_with_hash(t, 1, "c", 1, &v2, sizeof(int)));
 
     /* Compact with spill entries */
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "hash1_life: after compact");
 
     assert(*(int *)ht_find_with_hash(t, 1, "a", 1, NULL) == 10);
@@ -3394,7 +3405,7 @@ static void test_hash1_lifecycle(void) {
     assert(*(int *)ht_find_with_hash(t, 1, "c", 1, NULL) == 30);
 
     /* Inc on hash=1 key */
-    int64_t r = ht_inc(t, "b", 1, 5);
+    int64_t r = ht_inc(t, "b", 1, 5, NULL);
     /* val was int (4 bytes), inc discards it, sets new_val = delta = 5 */
     assert(r == 5);
     const int64_t *iv = ht_find(t, "b", 1, NULL);
@@ -3414,7 +3425,7 @@ static void test_hash1_lifecycle(void) {
 
 static void test_large_spill_lane(void) {
     printf("Testing large spill lane (50 entries)...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64};
     ht_table_t *t = ht_create(&cfg, hash_zero, NULL, NULL);
 
     const int N = 50;
@@ -3570,7 +3581,7 @@ static void test_find_all_spill_with_deletions(void) {
 
 static void test_compact_only_spill(void) {
     printf("Testing compact with only spill entries...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32};
     ht_table_t *t = ht_create(&cfg, hash_zero, NULL, NULL);
 
     /* Insert only spill entries — no main-table entries */
@@ -3585,7 +3596,7 @@ static void test_compact_only_spill(void) {
     assert(st.size == 8);
 
     /* Compact */
-    ht_compact(t);
+    ht_repack(t, 1.0);
     INV_CHECK(t, "compact_spill_only: after compact");
 
     ht_stats(t, &st);
@@ -3617,7 +3628,7 @@ static void test_inc_zero_len_value(void) {
     assert(v != NULL && vl == 0);
 
     /* Inc — val_len=0 != sizeof(int64_t), so discards old, sets new_val=delta */
-    int64_t r = ht_inc(t, "k", 1, 42);
+    int64_t r = ht_inc(t, "k", 1, 42, NULL);
     assert(r == 42);
 
     vl = 99;
@@ -3633,8 +3644,7 @@ static void test_inc_zero_len_value(void) {
 
 static void test_custom_eq_collision(void) {
     printf("Testing custom eq_fn under full collision...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, const_hash42, memcmp_eq, NULL);
 
     /* All keys hash to 42 — eq_fn must distinguish them */
@@ -3735,7 +3745,7 @@ static void test_binary_key_lifecycle(void) {
     assert(v != NULL && *v == 99);
 
     /* Inc */
-    int64_t r = ht_inc(t, key, sizeof(key), 1);
+    int64_t r = ht_inc(t, key, sizeof(key), 1, NULL);
     assert(r == 1);
     const int64_t *iv = ht_find(t, key, sizeof(key), NULL);
     assert(iv != NULL && *iv == 1);
@@ -3784,7 +3794,7 @@ static void test_insert_with_hash_update(void) {
 
 static void test_remove_mid_iteration(void) {
     printf("Testing ht_remove between iter_next calls...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int i = 0; i < 20; i++) {
@@ -3881,11 +3891,11 @@ static void test_inc_int64_min_delta(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     /* Start at 1 */
-    int64_t r = ht_inc(t, "k", 1, 1);
+    int64_t r = ht_inc(t, "k", 1, 1, NULL);
     assert(r == 1);
 
     /* Subtract INT64_MIN — this is 1 - INT64_MIN = 1 + INT64_MAX + 1 = wraps */
-    r = ht_inc(t, "k", 1, INT64_MIN);
+    r = ht_inc(t, "k", 1, INT64_MIN, NULL);
     /* 1 + INT64_MIN = INT64_MIN + 1 (wraps on 2's complement) */
     assert(r == INT64_MIN + 1);
 
@@ -3908,7 +3918,7 @@ static void test_pointer_stability_after_inc(void) {
     assert(ptr1 != NULL && vl1 == sizeof(int));
 
     /* Inc changes value to int64_t — old arena pointer may be stale */
-    ht_inc(t, "k", 1, 5);
+    ht_inc(t, "k", 1, 5, NULL);
 
     size_t vl2 = 0;
     const void *ptr2 = ht_find(t, "k", 1, &vl2);
@@ -3926,9 +3936,8 @@ static void test_pointer_stability_after_inc(void) {
 }
 
 static void test_resize_exact_minimum(void) {
-    printf("Testing ht_resize to exact minimum capacity...\n");
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    printf("Testing ht_repack to exact minimum capacity...\n");
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 10 entries */
@@ -3940,7 +3949,7 @@ static void test_resize_exact_minimum(void) {
 
     /* Resize to minimum: 10 entries at 0.75 load needs ceil(10/0.75)=14, next pow2=16 */
     size_t min_cap = 16;
-    assert(ht_resize(t, min_cap));
+    assert(test_ht_repack_capacity(t, min_cap));
     INV_CHECK(t, "resize_exact: after resize");
 
     ht_stats_t st;
@@ -3961,7 +3970,7 @@ static void test_resize_exact_minimum(void) {
 
 static void test_remove_insert_remove(void) {
     printf("Testing remove-insert-remove cycle on same key...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     int v1 = 10, v2 = 20;
@@ -4135,21 +4144,21 @@ static void test_upsert_heap_matches(void) {
         for (uint32_t i = 0; i < counts[c]; ++i)
             assert(ht_insert(t, "duplicate", 9, &i, sizeof(i)) == HT_INSERT_OK);
         check_duplicate_upsert_table(t, counts[c], false);
-        assert(ht_compact(t));
+        assert(ht_repack(t, 1.0));
         check_duplicate_upsert_table(t, counts[c], false);
         ht_stats_t stats;
         ht_stats(t, &stats);
-        assert(ht_resize(t, stats.capacity * 2));
+        assert(test_ht_repack_capacity(t, stats.capacity * 2));
         check_duplicate_upsert_table(t, counts[c], false);
 
         uint32_t replacement = UINT32_MAX;
         assert(ht_upsert(t, "duplicate", 9, &replacement, sizeof(replacement)) ==
                HT_INSERT_UPDATE);
         check_duplicate_upsert_table(t, 1, true);
-        assert(ht_compact(t));
+        assert(ht_repack(t, 1.0));
         check_duplicate_upsert_table(t, 1, true);
         ht_stats(t, &stats);
-        assert(ht_resize(t, stats.capacity * 2));
+        assert(test_ht_repack_capacity(t, stats.capacity * 2));
         check_duplicate_upsert_table(t, 1, true);
         ht_destroy(t);
     }
@@ -4876,6 +4885,205 @@ static void test_val_len_max_boundary(void) {
     printf("  PASS val_len_max_boundary\n");
 }
 
+static void test_rebuild_and_input_regressions(void) {
+    printf("Testing rebuild and compact-input regressions...\n");
+    ht_config_t cfg = {.initial_capacity = 8, .max_load_factor = .97,
+                       .min_load_factor = 0};
+    ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(t);
+
+    int values[] = {10, 20, 30, 40};
+    assert(ht_insert_with_hash(t, 2, "", 0, &values[0], sizeof(values[0])) ==
+           HT_INSERT_OK);
+    assert(ht_insert_with_hash(t, 3, "a", 1, &values[1], sizeof(values[1])) ==
+           HT_INSERT_OK);
+    assert(ht_insert_with_hash(t, 4, "b", 1, &values[2], sizeof(values[2])) ==
+           HT_INSERT_OK);
+    assert(ht_insert_with_hash(t, 5, "c", 1, &values[3], sizeof(values[3])) ==
+           HT_INSERT_OK);
+    assert(test_ht_repack_capacity(t, 4));
+    assert(*(const int *)ht_find_with_hash(t, 2, "", 0, NULL) == values[0]);
+    assert(ht_repack(t, 1.0));
+    ht_stats_t stats;
+    ht_stats(t, &stats);
+    assert(stats.capacity >= 8 && stats.size == 4);
+    assert(*(const int *)ht_find_with_hash(t, 2, "", 0, NULL) == values[0]);
+
+    size_t before = ht_size(t);
+    assert(ht_insert(t, "x", (size_t)UINT16_MAX + 1, "v", 1) ==
+           HT_INSERT_FAILED);
+    assert(ht_insert(t, "x", 1, NULL, 1) == HT_INSERT_FAILED);
+#if SIZE_MAX > UINT32_MAX
+    assert(ht_insert(t, "x", 1, "v", (size_t)UINT32_MAX + 1) ==
+           HT_INSERT_FAILED);
+#endif
+    assert(ht_size(t) == before);
+    assert(!test_ht_repack_capacity(t, SIZE_MAX));
+    assert(ht_size(t) == before);
+    assert(ht_check_invariants(t) == NULL);
+    ht_destroy(t);
+
+    cfg.initial_capacity = SIZE_MAX;
+    assert(ht_create(&cfg, fnv1a_hash, NULL, NULL) == NULL);
+
+    cfg.initial_capacity = 4;
+    cfg.max_load_factor = .01;
+    t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(t);
+    assert(ht_insert(t, "low", 3, "v", 1) == HT_INSERT_OK);
+    ht_stats(t, &stats);
+    assert(stats.size == 1 && stats.capacity >= 128);
+    ht_destroy(t);
+    printf("Rebuild and compact-input regressions passed!\n");
+}
+
+static void test_borrowed_remove_buffers(void) {
+    printf("Testing removal with table-owned input buffers...\n");
+    ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
+    assert(t);
+    for (unsigned i = 0; i < 3; ++i)
+        assert(ht_insert(t, "alias", 5, "value", 5) == HT_INSERT_OK);
+
+    ht_iter_t iter = ht_iter_begin(t);
+    const void *key;
+    const void *value;
+    size_t key_len;
+    size_t value_len;
+    assert(ht_iter_next(t, &iter, &key, &key_len, &value, &value_len));
+    assert(ht_remove_kv(t, key, key_len, value, value_len) == 3);
+    assert(ht_size(t) == 0);
+    assert(ht_check_invariants(t) == NULL);
+
+    for (unsigned i = 0; i < 3; ++i)
+        assert(ht_insert(t, "alias", 5, &i, sizeof(i)) == HT_INSERT_OK);
+    iter = ht_iter_begin(t);
+    assert(ht_iter_next(t, &iter, &key, &key_len, NULL, NULL));
+    assert(ht_remove(t, key, key_len) == 3);
+    assert(ht_size(t) == 0);
+    assert(ht_check_invariants(t) == NULL);
+
+    /* A pointer returned for one field is still a valid operation input for
+     * the other field.  The matching entries must not free it mid-scan. */
+    for (unsigned i = 0; i < 3; ++i)
+        assert(ht_insert(t, "abc", 3, "abc", 3) == HT_INSERT_OK);
+    iter = ht_iter_begin(t);
+    assert(ht_iter_next(t, &iter, &key, &key_len, &value, &value_len));
+    assert(ht_remove(t, value, value_len) == 3);
+    assert(ht_size(t) == 0 && ht_check_invariants(t) == NULL);
+
+    for (unsigned i = 0; i < 3; ++i)
+        assert(ht_insert_with_hash(t, 0, "abc", 3, "abc", 3) ==
+               HT_INSERT_OK);
+    iter = ht_iter_begin(t);
+    assert(ht_iter_next(t, &iter, &key, &key_len, &value, &value_len));
+    assert(ht_remove_kv_with_hash(t, 0, "abc", 3, key, key_len) == 3);
+    assert(ht_size(t) == 0 && ht_check_invariants(t) == NULL);
+    ht_destroy(t);
+    printf("Borrowed removal buffers passed!\n");
+}
+
+static void test_inc_status(void) {
+    printf("Testing ht_inc status reporting...\n");
+    ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
+    assert(t);
+    bool ok = false;
+    assert(ht_inc(t, "counter", 7, 4, &ok) == 4 && ok);
+    ok = true;
+    assert(ht_inc(t, NULL, 0, 4, &ok) == 0 && !ok);
+    assert(ht_inc(t, "x", (size_t)UINT16_MAX + 1, 4, &ok) == 0 && !ok);
+    assert(ht_size(t) == 1);
+    ht_destroy(t);
+    printf("ht_inc status reporting passed!\n");
+}
+
+struct count_callback_ctx {
+    size_t calls;
+    size_t stop_after;
+};
+
+static bool count_callback(const void *key, size_t key_len,
+                           const void *value, size_t value_len,
+                           void *user_ctx) {
+    (void)key;
+    (void)key_len;
+    (void)value;
+    (void)value_len;
+    struct count_callback_ctx *ctx = user_ctx;
+    ++ctx->calls;
+    return ctx->stop_after == 0 || ctx->calls < ctx->stop_after;
+}
+
+static void test_find_all_full_hash(void) {
+    printf("Testing ht_find_all full-hash filtering...\n");
+    ht_config_t cfg = {.initial_capacity = 16, .min_load_factor = 0};
+    ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(t);
+    const uint64_t main_a = (UINT64_C(0x1234) << 48) | 2;
+    const uint64_t main_b = (UINT64_C(0x5678) << 48) | 2;
+    const uint64_t spill_a = UINT64_C(0x1234) << 48;
+    const uint64_t spill_b = UINT64_C(0x5678) << 48;
+    int value = 1;
+    assert(ht_insert_with_hash(t, main_a, "a", 1, &value, sizeof(value)) ==
+           HT_INSERT_OK);
+    assert(ht_insert_with_hash(t, main_a, "b", 1, &value, sizeof(value)) ==
+           HT_INSERT_OK);
+    assert(ht_insert_with_hash(t, main_b, "c", 1, &value, sizeof(value)) ==
+           HT_INSERT_OK);
+    assert(ht_insert_with_hash(t, spill_a, "d", 1, &value, sizeof(value)) ==
+           HT_INSERT_OK);
+    assert(ht_insert_with_hash(t, spill_b, "e", 1, &value, sizeof(value)) ==
+           HT_INSERT_OK);
+
+    struct count_callback_ctx count = {0};
+    ht_find_all(t, main_a, count_callback, &count);
+    assert(count.calls == 2);
+    count.calls = 0;
+    ht_find_all(t, main_b, count_callback, &count);
+    assert(count.calls == 1);
+    count.calls = 0;
+    ht_find_all(t, spill_a, count_callback, &count);
+    assert(count.calls == 1);
+    count.calls = 0;
+    ht_find_all(t, spill_b, count_callback, &count);
+    assert(count.calls == 1);
+
+    count = (struct count_callback_ctx){.stop_after = 1};
+    ht_find_all(t, main_a, count_callback, &count);
+    assert(count.calls == 1);
+    assert(ht_check_invariants(t) == NULL);
+    ht_destroy(t);
+    printf("ht_find_all full-hash filtering passed!\n");
+}
+
+static uint64_t counted_hash(const void *key, size_t key_len, void *user_ctx) {
+    size_t *calls = user_ctx;
+    ++*calls;
+    return fnv1a_hash(key, key_len, NULL);
+}
+
+static void test_inc_hashes_once(void) {
+    printf("Testing ht_inc hashes once and reuses its lookup...\n");
+    size_t hash_calls = 0;
+    ht_table_t *t = ht_create(NULL, counted_hash, NULL, &hash_calls);
+    assert(t);
+    bool ok = false;
+    assert(ht_inc(t, "counter", 7, 4, &ok) == 4 && ok);
+    assert(hash_calls == 1);
+    assert(ht_insert(t, "counter", 7, &(int64_t){4}, sizeof(int64_t)) ==
+           HT_INSERT_OK);
+    hash_calls = 0;
+    assert(ht_inc(t, "counter", 7, 3, &ok) == 7 && ok);
+    assert(hash_calls == 1);
+    assert(ht_size(t) == 1);
+    size_t value_len = 0;
+    const int64_t *value = ht_find(t, "counter", 7, &value_len);
+    assert(value && value_len == sizeof(*value) && *value == 7);
+    assert(hash_calls == 2);
+    assert(ht_check_invariants(t) == NULL);
+    ht_destroy(t);
+    printf("ht_inc single-hash lookup passed!\n");
+}
+
 int run_ht_unit_tests() {
     int bugs = 0;
     test_basic();
@@ -4940,6 +5148,7 @@ int run_ht_unit_tests() {
     test_inc_lifecycle();
     test_iter_values_correct();
     test_find_all_early_stop();
+    test_find_all_callback_mutation();
     test_collision_find_after_interleaved_delete();
     test_update_value_grow();
     test_insert_with_hash1();
@@ -5044,6 +5253,11 @@ int run_ht_unit_tests() {
     test_find_kv_key_not_found();
     test_remove_kv_nonexistent();
     test_val_len_max_boundary();
+    test_rebuild_and_input_regressions();
+    test_borrowed_remove_buffers();
+    test_inc_status();
+    test_find_all_full_hash();
+    test_inc_hashes_once();
 
     printf("\nAll tests passed!\n");
     return bugs;

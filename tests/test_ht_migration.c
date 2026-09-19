@@ -26,8 +26,7 @@ static int test_migration_interleaved(void) {
         .initial_capacity = 64,
         .max_load_factor = 0.5,  // Trigger resize at 50% load
         .min_load_factor = 0.0,  // Disable auto-shrink
-        .tomb_threshold = 0.5,
-        .zombie_window = 0
+
     };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     
@@ -176,9 +175,7 @@ static int test_sequential_resizes(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     
     int *present = calloc(200, sizeof(int));
@@ -286,9 +283,7 @@ static int test_migration_spill(void) {
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, selective_zero_hash, NULL, NULL);
 
     /* Insert spill entries (z-prefix) and normal entries */
@@ -338,9 +333,7 @@ static int test_migration_collision(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
 
     int *present = calloc(200, sizeof(int));
@@ -390,16 +383,14 @@ static int test_migration_collision(void) {
     return 0;
 }
 
-// Test migration with zombie_window enabled
+// Test migration with mandatory Zombie maintenance.
 static int test_migration_zombie(void) {
-    printf("Test: migration with zombie enabled...\n");
+    printf("Test: migration with mandatory Zombie maintenance...\n");
 
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.0,
-        .zombie_window = 4
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     int *present = calloc(300, sizeof(int));
@@ -455,9 +446,7 @@ static int test_migration_auto_shrink(void) {
     ht_config_t cfg = {
         .initial_capacity = 128,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.25,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 100 — 100 > 128*0.75=96, triggers growth beyond 128 */
@@ -508,9 +497,7 @@ static int test_migration_string_integrity(void) {
     ht_config_t cfg = {
         .initial_capacity = 16,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     const char *values[] = {
@@ -564,9 +551,7 @@ static int test_migration_compact_cycle(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     int *present = calloc(200, sizeof(int));
@@ -593,7 +578,7 @@ static int test_migration_compact_cycle(void) {
         }
 
         /* Compact */
-        ht_compact(t);
+        ht_repack(t, 1.0);
 
         INV_CHECK(t, "test_migration_compact_cycle: after compact");
 
@@ -627,9 +612,7 @@ static int test_migration_heterogeneous_values(void) {
     ht_config_t cfg = {
         .initial_capacity = 16,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Prepare diverse values */
@@ -718,9 +701,7 @@ static int test_migration_many_deletes_before(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 100 entries */
@@ -737,7 +718,7 @@ static int test_migration_many_deletes_before(void) {
     }
 
     /* Trigger compact */
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_migration_many_deletes_before: after compact");
 
@@ -778,9 +759,7 @@ static int test_migration_spill_to_main(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 5 spill entries via ht_upsert_with_hash(t, 0, ...) */
@@ -842,16 +821,14 @@ static int test_migration_spill_to_main(void) {
     return 0;
 }
 
-// Test prophylactic tombstones after compact with zombie_window
+// Test prophylactic tombstones after compact with mandatory maintenance
 static int test_migration_prophylactic_tombstones(void) {
     printf("Test: migration prophylactic tombstones after compact...\n");
 
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .zombie_window = 8
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert many entries */
@@ -872,7 +849,7 @@ static int test_migration_prophylactic_tombstones(void) {
     size_t before_tombs = st_before.tombstone_cnt;
 
     /* Trigger a full compact */
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_migration_prophylactic_tombstones: after compact");
 
@@ -917,9 +894,7 @@ static int test_migration_zombie_then_resize(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .zombie_window = 8
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 30, delete 15 to create tombstones, each insert triggers zombie step */
@@ -943,7 +918,7 @@ static int test_migration_zombie_then_resize(void) {
     INV_CHECK(t, "test_zombie_then_resize: after more inserts");
 
     /* Force resize — zombie cursor must reset */
-    ht_resize(t, 256);
+    test_ht_repack_capacity(t, 256);
 
     INV_CHECK(t, "test_zombie_then_resize: after resize");
 
@@ -989,9 +964,7 @@ static int test_migration_shrink_grow_oscillation(void) {
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.25,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int cycle = 0; cycle < 5; cycle++) {
@@ -1047,9 +1020,7 @@ static int test_migration_spill_auto_shrink(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.25,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, selective_zero_hash, NULL, NULL);
 
     /* Insert 10 spill entries (z-prefix) and 40 normal entries */
@@ -1095,17 +1066,14 @@ static int test_migration_spill_auto_shrink(void) {
     return 0;
 }
 
-// Test tomb_threshold burst: rapid deletes trigger rebuild, then verify
-static int test_migration_tomb_threshold_burst(void) {
-    printf("Test: tomb_threshold burst rebuild...\n");
+// Test heavy tombstone churn while Zombie maintenance remains enabled.
+static int test_migration_tombstone_churn(void) {
+    printf("Test: tombstone churn during migration...\n");
 
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.85,
-        .min_load_factor = 0.0,
-        .tomb_threshold = 0.15,
-        .zombie_window = 4
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 50 entries */
@@ -1115,7 +1083,7 @@ static int test_migration_tomb_threshold_burst(void) {
         ht_upsert(t, k, strlen(k), &v, sizeof(int));
     }
 
-    /* Delete 40 — tombstone ratio skyrockets past 0.15 */
+    /* Delete 40 to create a dense tombstone workload. */
     for (int i = 0; i < 40; i++) {
         char k[32]; snprintf(k, sizeof(k), "tb%d", i);
         ht_remove(t, k, strlen(k));
@@ -1123,14 +1091,14 @@ static int test_migration_tomb_threshold_burst(void) {
 
     INV_CHECK(t, "test_tomb_burst: after massive delete");
 
-    /* Insert 10 more — tomb_threshold triggers extra zombie steps */
+    /* Insert 10 more while Zombie maintenance is active. */
     for (int i = 50; i < 60; i++) {
         char k[32]; snprintf(k, sizeof(k), "tb%d", i);
         int v = i * 5;
         ht_upsert(t, k, strlen(k), &v, sizeof(int));
     }
 
-    INV_CHECK(t, "test_tomb_burst: after threshold-triggered inserts");
+    INV_CHECK(t, "test_tombstone_churn: after active maintenance");
 
     /* Verify survivors: tb40-49 (original) and tb50-59 (new) */
     for (int i = 40; i < 60; i++) {
@@ -1160,9 +1128,7 @@ static int test_migration_compact_during_zombie(void) {
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.85,
-        .min_load_factor = 0.0,
-        .zombie_window = 8
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 40, delete 30, insert 20 — zombie steps active */
@@ -1184,7 +1150,7 @@ static int test_migration_compact_during_zombie(void) {
     INV_CHECK(t, "test_compact_during_zombie: before compact");
 
     /* Compact while zombie cursor is mid-scan */
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_compact_during_zombie: after compact");
 
@@ -1213,16 +1179,15 @@ static int test_migration_compact_during_zombie(void) {
     return 0;
 }
 
-// Test resize to capacity that exactly fits current size (zero slack)
+// Test that explicit resize treats its argument as a minimum while preserving
+// the configured total-membership load bound.
 static int test_migration_resize_exact_fit(void) {
-    printf("Test: resize to capacity that exactly fits size...\n");
+    printf("Test: resize minimum respects total load...\n");
 
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 20, delete 12, leaves 8 */
@@ -1240,16 +1205,17 @@ static int test_migration_resize_exact_fit(void) {
     ht_stats(t, &st);
     assert(st.size == 8);
 
-    /* Resize to exactly 8 (next_pow2 rounds to 8) */
-    assert(ht_resize(t, 8));
+    /* The requested 8 is a minimum; eight live members at 0.75 load need
+     * 16 directory slots after the full repack. */
+    assert(test_ht_repack_capacity(t, 8));
 
     INV_CHECK(t, "test_resize_exact_fit: after resize");
 
     ht_stats(t, &st);
-    assert(st.capacity == 8);
+    assert(st.capacity == 16);
     assert(st.size == 8);
 
-    /* All 8 must be findable at 100% load factor */
+    /* All eight remain findable after the repack. */
     for (int i = 12; i < 20; i++) {
         char k[32]; snprintf(k, sizeof(k), "ef%d", i);
         const int *v = ht_find(t, k, strlen(k), NULL);
@@ -1259,12 +1225,12 @@ static int test_migration_resize_exact_fit(void) {
         }
     }
 
-    /* Insert one more — must trigger resize */
+    /* Insert one more without violating the rebuilt load bound. */
     int extra = 999;
     assert(ht_upsert(t, "extra", 5, &extra, sizeof(int)));
 
     ht_stats(t, &st);
-    assert(st.capacity > 8);
+    assert(st.capacity == 16);
     assert(st.size == 9);
 
     INV_CHECK(t, "test_resize_exact_fit: after overflow insert");
@@ -1281,9 +1247,7 @@ static int test_migration_spill_remove_after_resize(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, selective_zero_hash, NULL, NULL);
 
     /* Insert 10 spill (z-prefix) + 50 normal */
@@ -1337,9 +1301,7 @@ static int test_migration_delete_all_rebuild(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Phase 1: Fill and delete all */
@@ -1397,9 +1359,7 @@ static int test_migration_tiny_wrap(void) {
     ht_config_t cfg = {
         .initial_capacity = 4,
         .max_load_factor = 0.99,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 3 keys */
@@ -1442,15 +1402,13 @@ static int test_migration_inc_remove_collision(void) {
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.9,
-        .min_load_factor = 0.0,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
 
     /* Inc 10 colliding keys */
     for (int i = 0; i < 10; i++) {
         char k[32]; snprintf(k, sizeof(k), "ir%d", i);
-        ht_inc(t, k, strlen(k), i * 10);
+        ht_inc(t, k, strlen(k), i * 10, NULL);
     }
 
     /* Remove even keys */
@@ -1464,14 +1422,14 @@ static int test_migration_inc_remove_collision(void) {
     /* Inc odd keys again */
     for (int i = 1; i < 10; i += 2) {
         char k[32]; snprintf(k, sizeof(k), "ir%d", i);
-        int64_t r = ht_inc(t, k, strlen(k), 1);
+        int64_t r = ht_inc(t, k, strlen(k), 1, NULL);
         assert(r == i * 10 + 1);
     }
 
     /* Inc deleted keys — should create fresh entries */
     for (int i = 0; i < 10; i += 2) {
         char k[32]; snprintf(k, sizeof(k), "ir%d", i);
-        int64_t r = ht_inc(t, k, strlen(k), 99);
+        int64_t r = ht_inc(t, k, strlen(k), 99, NULL);
         assert(r == 99);
     }
 
@@ -1516,7 +1474,7 @@ int run_ht_migration_tests(void) {
     if (test_migration_zombie_then_resize()) return 1;
     if (test_migration_shrink_grow_oscillation()) return 1;
     if (test_migration_spill_auto_shrink()) return 1;
-    if (test_migration_tomb_threshold_burst()) return 1;
+    if (test_migration_tombstone_churn()) return 1;
     if (test_migration_compact_during_zombie()) return 1;
     if (test_migration_resize_exact_fit()) return 1;
     if (test_migration_spill_remove_after_resize()) return 1;

@@ -122,7 +122,7 @@ static void test_tombstone_tracking(void) {
     my_srand(seed);
     printf("  seed=%u\n", seed);
     
-    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75, .tomb_threshold = 0.2 };
+    ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75 };
     ht_table_t *ht = ht_create(&cfg, simple_hash, NULL, NULL);
     if (!ht) { BUG("ht_create failed"); return; }
     model_t *m = model_create();
@@ -149,7 +149,8 @@ static void test_tombstone_tracking(void) {
     if (tomb == ht->bare.tombstone_cnt) {
         PASS("tombstone count matches actual tombstone slots");
     } else {
-        printf("  counted=%zu recorded=%zu\n", tomb, ht->bare.tombstone_cnt);
+        printf("  counted=%zu recorded=%zu\n", tomb,
+               (size_t)ht->bare.tombstone_cnt);
         BUG("tombstone count mismatch");
     }
     
@@ -241,7 +242,7 @@ static void test_shrink_verification(void) {
     
     size_t cap_after_remove = ht->bare.capacity;
     
-    ht_resize(ht, 32);
+    test_ht_repack_capacity(ht, 32);
     
     size_t cap_after_resize = ht->bare.capacity;
     
@@ -330,9 +331,9 @@ static void test_combined_operations_sequence(void) {
             r1 = splitmix64(&sm_state);
             if (ht_size(ht) > 10) {
                 if ((r1 & 7) == 0) {
-                    ht_resize(ht, 64 + ((r1 >> 3) & 0xFF));
+                    test_ht_repack_capacity(ht, 64 + ((r1 >> 3) & 0xFF));
                 } else if ((r1 & 7) == 1) {
-                    ht_compact(ht);
+                    ht_repack(ht, 1.0);
                 }
             }
         }
@@ -431,7 +432,6 @@ static void test_long_running_sequence(void) {
         .initial_capacity = 32 + (my_rand() % 64),
         .max_load_factor = 0.5f + (my_rand() % 5) * 0.1f,
         .min_load_factor = 0.1f,
-        .tomb_threshold = 0.3f,
     };
     ht_table_t *ht = ht_create(&cfg, simple_hash, NULL, NULL);
     if (!ht) { BUG("ht_create failed"); return; }
@@ -495,10 +495,10 @@ static void test_long_running_sequence(void) {
             r1 = splitmix64(&sm_state);
             if (r1 & 3) {
                 size_t new_cap = 32 + ((r1 >> 2) & 0xFF);
-                ht_resize(ht, new_cap);
+                test_ht_repack_capacity(ht, new_cap);
             }
             if (ht_size(ht) > 10 && (r1 & 7) == 7) {
-                ht_compact(ht);
+                ht_repack(ht, 1.0);
             }
         }
     }
@@ -690,7 +690,7 @@ static void test_arena_exhaustion(void) {
         
         if (i % 100 == 0) {
             printf(" i=%d success=%d fail=%d entry_count=%zu\n",
-                    i, success_count, fail_count, ht->entry_count);
+                    i, success_count, fail_count, (size_t)ht->entry_count);
         }
     }
     
@@ -1084,7 +1084,7 @@ static void test_iterator_during_migration(void) {
         }
         
         size_t new_cap = 64 + ((splitmix64(&sm_state) & 0x1F) * 64);
-        ht_resize(ht, new_cap);
+        test_ht_repack_capacity(ht, new_cap);
         
         iter = ht_iter_begin(ht);
         int collected_after = 0;
@@ -1138,7 +1138,6 @@ static void test_state_machine_transitions(void) {
             .initial_capacity = 4 + (r & 60),
             .max_load_factor = 0.5f + (splitmix64(&sm_state) & 7) * 0.1f,
             .min_load_factor = 0.05f + (splitmix64(&sm_state) & 3) * 0.05f,
-            .tomb_threshold = 0.15f + (splitmix64(&sm_state) & 3) * 0.1f,
         };
         
         ht_table_t *ht = ht_create(&cfg, simple_hash, NULL, NULL);
@@ -1241,7 +1240,8 @@ static void test_auto_resize_triggers(void) {
                 
                 if (ht->bare.capacity != prev_cap) {
                     printf("  lf=%.1f cap=%d: resize at %d inserts (capacity %zu -> %zu)\n",
-                           load_factors[li], capacities[ci], insert_count, prev_cap, ht->bare.capacity);
+                           load_factors[li], capacities[ci], insert_count,
+                           prev_cap, (size_t)ht->bare.capacity);
                     prev_cap = ht->bare.capacity;
                 }
             }

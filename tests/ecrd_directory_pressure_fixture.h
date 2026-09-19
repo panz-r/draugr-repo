@@ -11,6 +11,10 @@
 static bool ecrd_directory_pressure_enabled;
 static size_t ecrd_directory_pressure_removals;
 
+/* E-CRD owns this fixed policy fraction. Keep this test pressure synchronized
+ * with its private maintenance threshold without making it ht_bare state. */
+#define ECRD_TEST_DIRECTORY_MAINTENANCE_FRACTION 0.30
+
 static void ecrd_directory_pressure_begin(void) {
     assert(!ecrd_directory_pressure_enabled);
     ecrd_directory_pressure_enabled = true;
@@ -27,7 +31,8 @@ static bool ecrd_directory_pressure_after_remove(ht_bare_t *table,
                                                  bool removed) {
     if (!removed || !ecrd_directory_pressure_enabled) return removed;
     ++ecrd_directory_pressure_removals;
-    double scaled = (double)table->capacity * table->tomb_threshold;
+    double scaled = (double)table->capacity *
+        ECRD_TEST_DIRECTORY_MAINTENANCE_FRACTION;
     size_t threshold = (size_t)scaled;
     if ((double)threshold < scaled) ++threshold;
     if (threshold == 0) threshold = 1;

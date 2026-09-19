@@ -76,7 +76,7 @@ static int run_stress(const stress_cfg_t *cfg, const char *label) {
             INV_CHECK(t, op);
         }
         if (cfg->compact_interval > 0 && op % cfg->compact_interval == cfg->compact_interval - 1) {
-            ht_compact(t);
+            ht_repack(t, 1.0);
         }
         if (cfg->check_stats && op % 5000 == 4999) {
             ht_stats_t st;
@@ -185,7 +185,7 @@ static int stress_inc(void) {
         if (action < 40) {
             /* ht_inc — creates or increments */
             int64_t delta = (rand() % 201) - 100;  /* -100 to +100 */
-            int64_t result = ht_inc(t, &k, sizeof(int), delta);
+            int64_t result = ht_inc(t, &k, sizeof(int), delta, NULL);
             if (!present[k]) {
                 expected[k] = delta;
                 present[k] = 1;

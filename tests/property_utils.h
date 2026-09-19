@@ -39,6 +39,28 @@ size_t alloc_mock_get_live_bytes(void);
 size_t alloc_mock_get_peak_bytes(void);
 size_t alloc_mock_get_live_allocations(void);
 
+/* Capacity-oriented property fixtures use this adapter while the production
+ * API is expressed in target occupancy. */
+static inline bool test_ht_repack_capacity(ht_table_t *table,
+                                           size_t capacity) {
+    if (!table) return ht_repack(NULL, 1.0);
+    if (capacity < 4) capacity = 4;
+    ht_stats_t stats;
+    ht_stats(table, &stats);
+    double target = stats.size == 0
+        ? 1.0 : (double)stats.size / (double)capacity;
+    return ht_repack(table, target);
+}
+
+static inline bool test_ht_bare_repack_capacity(ht_bare_t *table,
+                                                size_t capacity) {
+    if (!table) return ht_bare_repack(NULL, 1.0);
+    if (capacity < 4) capacity = 4;
+    double target = table->size == 0
+        ? 1.0 : (double)table->size / (double)capacity;
+    return ht_bare_repack(table, target);
+}
+
 /* ─── Hash functions ──────────────────────────────────────── */
 uint64_t simple_hash(const void *key, size_t len, void *ctx);
 uint64_t fixed_hash(const void *key, size_t len, void *ctx);

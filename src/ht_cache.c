@@ -132,7 +132,8 @@ ht_cache_t *ht_cache_create(const ht_cache_config_t *cfg) {
 }
 
 ht_cache_t *ht_cache_create_with_arena(const ht_cache_config_t *cfg, struct arena *arena) {
- if (!cfg || cfg->capacity == 0 || cfg->entry_size == 0 || !cfg->hash_fn)
+ if (!cfg || cfg->capacity == 0 || cfg->entry_size == 0 || !cfg->hash_fn ||
+     cfg->capacity > (size_t)HT_BARE_MAX_CAPACITY / 2)
   return NULL;
 
  void *alloc = (void *)arena;
@@ -196,11 +197,9 @@ ht_cache_t *ht_cache_create_with_arena(const ht_cache_config_t *cfg, struct aren
  if (bare_cap < 64) bare_cap = 64;
 
  ht_config_t bare_cfg = {
-  .initial_capacity = bare_cap,
-  .max_load_factor = 0.75,
-  .min_load_factor = 0,
-  .tomb_threshold = 0.30,
-  .zombie_window = 16,
+ .initial_capacity = bare_cap,
+ .max_load_factor = 0.75,
+ .min_load_factor = 0,
  };
  c->bare = ht_bare_create(&bare_cfg, arena);
  if (!c->bare) { DRAUGR_FREE(alloc, c->cache_block, block_sz); free(c); return NULL; }

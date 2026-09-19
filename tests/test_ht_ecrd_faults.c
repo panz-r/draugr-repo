@@ -225,6 +225,22 @@ static void test_directory_maintenance_oom_is_non_destructive(void) {
         assert(put_u64(cache, keys[slot], 1) == HT_ECRD_PUT_OK);
     }
     assert(alloc_mock_get_fail_count() > 0);
+    ht_ecrd_telemetry_snapshot(cache, &stats);
+    assert(stats.resident_directory_maintenance_runs == 0);
+
+    /* Failed maintenance is rate limited by the existing removal interval,
+     * rather than retried by every following operation. Once allocation is
+     * available again, a later interval records a successful rebuild. */
+    alloc_mock_set_max_alloc_size(SIZE_MAX);
+    for (uint64_t cycle = 0; cycle < 256; ++cycle) {
+        size_t slot = (size_t)(cycle % live);
+        uint64_t retired = keys[slot];
+        assert(ht_ecrd_remove(cache, &retired, sizeof(retired), 1));
+        keys[slot] = 2000 + cycle;
+        assert(put_u64(cache, keys[slot], 1) == HT_ECRD_PUT_OK);
+    }
+    ht_ecrd_telemetry_snapshot(cache, &stats);
+    assert(stats.resident_directory_maintenance_runs != 0);
     ecrd_directory_pressure_end();
     for (size_t i = 0; i < live; ++i)
         assert(ht_ecrd_get(cache, &keys[i], sizeof(keys[i]), 1, NULL));
@@ -268,7 +284,9 @@ static void test_history_get_never_services_maintenance(void) {
     ecrd_directory_pressure_end();
     for (size_t i = 0; i < 8; ++i)
         assert(ht_ecrd_abandon(cache, &requests[i]));
-    assert(alloc_mock_get_fail_count() > 0);
+    /* The pending directory is empty when abandon services maintenance, so
+     * its fixed-capacity reset is allocation-free. */
+    assert(alloc_mock_get_fail_count() == 0);
 
     uint64_t key = 8;
     ht_ecrd_request_t restored = HT_ECRD_REQUEST_INIT;

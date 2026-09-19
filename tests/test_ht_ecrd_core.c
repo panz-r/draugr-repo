@@ -6253,6 +6253,8 @@ static void test_capacity_sentinel_boundary(void) {
         ecrd_layout_t layout;
         assert(layout_for(HT_ECRD_MAX_CAPACITY, 0, 0, sizeof(uint64_t),
                           8, 64, &layout));
+        assert(!layout_for((size_t)HT_ECRD_MAX_CAPACITY + 1,
+                           0, 0, sizeof(uint64_t), 8, 64, &layout));
     }
 }
 
@@ -6283,6 +6285,21 @@ static void test_retirement_recovery_reporting(void) {
         assert(ht_ecrd_debug_validate(cache));
         ht_ecrd_destroy(cache);
     }
+}
+
+static void test_directory_reservation_uses_reachable_aux_storage(void) {
+    ht_ecrd_t *cache = make_cache(256);
+    size_t overflow_bytes = HT_OVERFLOW_STASH_CAP *
+        (sizeof(uint64_t) + sizeof(uint32_t));
+
+    /* E-CRD never emits bare sentinel hashes, so its fixed charge covers the
+     * permanently allocated spill reserve plus only the bounded-probe
+     * contingency for each of its two indexes. */
+    assert(cache->fixed_reserved_bytes >= policy_retained_bytes(cache));
+    assert(cache->fixed_reserved_bytes - policy_retained_bytes(cache) ==
+           2 * overflow_bytes);
+    assert(ht_ecrd_debug_validate(cache));
+    ht_ecrd_destroy(cache);
 }
 
 static void test_queued_rescue_scan_limit(void) {
@@ -6370,6 +6387,7 @@ static void test_rescue_scan_limits(void) {
 }
 
 int main(void) {
+    test_directory_reservation_uses_reachable_aux_storage();
     test_rescue_scan_limits();
     test_queued_rescue_scan_limit();
     test_retirement_recovery_reporting();

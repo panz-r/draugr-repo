@@ -18,6 +18,13 @@
 #include <stdbool.h>
 #include <assert.h>
 #include <stdarg.h>
+#include <math.h>
+
+#if defined(DRAUGR_HT_CALLBACK_GUARD_TESTS)
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "draugr/ht.h"
 #include "draugr/ht_internal.h"
@@ -63,8 +70,7 @@ static ht_table_t *create_default_ht(void) {
         .initial_capacity = 64,
         .max_load_factor = 0.75,
         .min_load_factor = 0.0,
-        .tomb_threshold = 0.3f,
-        .zombie_window = 0,  // Disable zombie for predictable tests
+// Disable zombie for predictable tests
     };
     return ht_create(&cfg, simple_hash, simple_eq, NULL);
 }
@@ -98,6 +104,58 @@ static bool count_only_cb(const void *key, size_t klen, const void *val, size_t 
     return true;
 }
 
+#if defined(DRAUGR_HT_CALLBACK_GUARD_TESTS)
+typedef struct {
+    ht_table_t *table;
+} callback_reentry_ctx_t;
+
+static uint64_t reentrant_hash(const void *key, size_t key_len, void *ctx) {
+    callback_reentry_ctx_t *state = ctx;
+    ht_clear(state->table);
+    return simple_hash(key, key_len, NULL);
+}
+
+static bool reentrant_eq(const void *a, size_t len_a, const void *b,
+                         size_t len_b, void *ctx) {
+    callback_reentry_ctx_t *state = ctx;
+    ht_clear(state->table);
+    return len_a == len_b && memcmp(a, b, len_a) == 0;
+}
+
+static void expect_callback_reentry_abort(bool through_equality) {
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        callback_reentry_ctx_t state = {0};
+        ht_table_t *table = ht_create(NULL, reentrant_hash,
+                                      through_equality ? reentrant_eq : NULL,
+                                      &state);
+        assert(table);
+        state.table = table;
+        const char key[] = "key";
+        const uint32_t value = 1;
+        assert(ht_insert_with_hash(table, 2, key, sizeof(key) - 1,
+                                   &value, sizeof(value)) == HT_INSERT_OK);
+        if (through_equality)
+            (void)ht_find_with_hash(table, 2, key, sizeof(key) - 1, NULL);
+        else
+            (void)ht_find(table, key, sizeof(key) - 1, NULL);
+        _Exit(EXIT_SUCCESS);
+    }
+
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+}
+
+static void test_callback_reentry_is_debug_diagnosed(void) {
+    printf("\n  [callbacks] Same-table reentry is debug-diagnosed...\n");
+    expect_callback_reentry_abort(false);
+    expect_callback_reentry_abort(true);
+    PASS("hash/equality same-table callback reentry is rejected");
+}
+#endif
+
 // ============================================================================
 // Test: ht_create
 // ============================================================================
@@ -118,10 +176,7 @@ static void test_ht_create_custom_cfg(void) {
     ht_config_t cfg = {
         .initial_capacity = 256,
         .max_load_factor = 0.5,
-        .min_load_factor = 0.1,
-        .tomb_threshold = 0.15,
-        .zombie_window = 8,
-    };
+        .min_load_factor = 0.1};
     ht_table_t *t = ht_create(&cfg, simple_hash, simple_eq, NULL);
     ASSERT_NOT_NULL(t, "ht_create with custom cfg should succeed");
     ht_stats_t st;
@@ -441,7 +496,7 @@ static void test_ht_unsert_with_hash_spill_lane(void) {
 static void test_ht_inc_new_key(void) {
     printf("\n  [ht_inc] New key (delta=5)...\n");
     ht_table_t *t = create_default_ht();
-    int64_t result = ht_inc(t, "counter", 7, 5);
+    int64_t result = ht_inc(t, "counter", 7, 5, NULL);
     ASSERT_EQ(result, 5, "New key should return delta as initial value");
     int found_val = 0;
     const void *v = ht_find(t, "counter", 7, NULL);
@@ -457,7 +512,7 @@ static void test_ht_inc_existing_key(void) {
     ht_table_t *t = create_default_ht();
     int64_t initial = 10;
     ht_upsert(t, "counter", 7, &initial, sizeof(initial));
-    int64_t result = ht_inc(t, "counter", 7, 3);
+    int64_t result = ht_inc(t, "counter", 7, 3, NULL);
     ASSERT_EQ(result, 13, "Should return new value (10+3)");
     int64_t found_val = 0;
     const void *v = ht_find(t, "counter", 7, NULL);
@@ -472,7 +527,7 @@ static void test_ht_inc_negative_delta(void) {
     ht_table_t *t = create_default_ht();
     int64_t initial = 100;
     ht_upsert(t, "counter", 7, &initial, sizeof(initial));
-    int64_t result = ht_inc(t, "counter", 7, -40);
+    int64_t result = ht_inc(t, "counter", 7, -40, NULL);
     ASSERT_EQ(result, 60, "Should return 60");
     ht_destroy(t);
     PASS("ht_inc negative delta");
@@ -985,11 +1040,11 @@ static void test_ht_remove_kv_one_spill(void) {
 }
 
 // ============================================================================
-// Test: ht_resize
+// Test: ht_repack
 // ============================================================================
 
-static void test_ht_resize_grow(void) {
-    printf("\n  [ht_resize] Grow table...\n");
+static void test_ht_repack_reserve(void) {
+    printf("\n  [ht_repack] Low target reserves capacity...\n");
     ht_table_t *t = create_default_ht();
     for (int i = 0; i < 30; i++) {
         char k[32]; snprintf(k, sizeof(k), "k%d", i);
@@ -997,46 +1052,58 @@ static void test_ht_resize_grow(void) {
     }
     ht_stats_t st_before;
     ht_stats(t, &st_before);
-    bool ok = ht_resize(t, 256);
-    ASSERT_EQ(ok, true, "Resize should succeed");
+    bool ok = ht_repack(t, 30.0 / 256.0);
+    ASSERT_EQ(ok, true, "Repack should succeed");
     ht_stats_t st_after;
     ht_stats(t, &st_after);
     ASSERT_EQ(st_after.size, st_before.size, "Size should be preserved");
+    ASSERT_EQ(st_after.capacity, 256, "Low target should reserve capacity");
     ht_destroy(t);
-    PASS("ht_resize grow");
+    PASS("ht_repack reserves capacity");
 }
 
-static void test_ht_resize_shrink(void) {
-    printf("\n  [ht_resize] Shrink table...\n");
-    ht_table_t *t = create_default_ht();
+static void test_ht_repack_clamps_target(void) {
+    printf("\n  [ht_repack] Target clamps to maximum load...\n");
+    ht_config_t cfg = {.initial_capacity = 64, .max_load_factor = 0.5};
+    ht_table_t *t = ht_create(&cfg, simple_hash, simple_eq, NULL);
+    ASSERT_NOT_NULL(t, "Table should be created");
     for (int i = 0; i < 10; i++) {
         char k[32]; snprintf(k, sizeof(k), "k%d", i);
         insert_test_kv(t, k, i);
     }
-    bool ok = ht_resize(t, 64);
-    ASSERT_EQ(ok, true, "Resize should succeed");
+    bool ok = ht_repack(t, 1.0);
+    ASSERT_EQ(ok, true, "Repack should succeed");
+    ht_stats_t st;
+    ht_stats(t, &st);
+    ASSERT_EQ(st.capacity, 32, "Target should clamp to configured maximum");
     ht_destroy(t);
-    PASS("ht_resize shrink");
+    PASS("ht_repack clamps target");
 }
 
-static void test_ht_resize_same_size(void) {
-    printf("\n  [ht_resize] Same size (no-op)...\n");
+static void test_ht_repack_same_capacity(void) {
+    printf("\n  [ht_repack] Same capacity still fully repacks...\n");
     ht_table_t *t = create_default_ht();
-    insert_test_kv(t, "key1", 1);
+    for (int i = 0; i < 30; ++i) {
+        char k[32]; snprintf(k, sizeof(k), "k%d", i);
+        insert_test_kv(t, k, i);
+    }
     ht_stats_t st_before;
     ht_stats(t, &st_before);
-    bool ok = ht_resize(t, st_before.capacity);
-    ASSERT_EQ(ok, true, "Resize to same should succeed");
+    uintptr_t old_block = (uintptr_t)ht_table_block_const(t);
+    bool ok = ht_repack(t, 0.5);
+    ASSERT_EQ(ok, true, "Same-capacity repack should succeed");
+    ht_stats_t st_after;
+    ht_stats(t, &st_after);
+    ASSERT_EQ(st_after.capacity, st_before.capacity,
+              "Capacity should remain unchanged");
+    ASSERT_NE((uintptr_t)ht_table_block_const(t), old_block,
+              "Same-capacity request should replace storage");
     ht_destroy(t);
-    PASS("ht_resize same size");
+    PASS("ht_repack same capacity");
 }
 
-// ============================================================================
-// Test: ht_compact
-// ============================================================================
-
-static void test_ht_compact_basic(void) {
-    printf("\n  [ht_compact] Basic...\n");
+static void test_ht_repack_after_removals(void) {
+    printf("\n  [ht_repack] Repack after removals...\n");
     ht_table_t *t = create_default_ht();
     for (int i = 0; i < 20; i++) {
         char k[32]; snprintf(k, sizeof(k), "k%d", i);
@@ -1049,43 +1116,74 @@ static void test_ht_compact_basic(void) {
     ht_stats_t st_before;
     ht_stats(t, &st_before);
     ASSERT_GT(st_before.tombstone_cnt, 0, "Should have tombstones");
-    bool ok = ht_compact(t);
-    ASSERT_EQ(ok, true, "Compact should succeed");
+    bool ok = ht_repack(t, 1.0);
+    ASSERT_EQ(ok, true, "Repack should succeed");
     ht_stats_t st_after;
     ht_stats(t, &st_after);
     ASSERT_EQ(st_after.size, st_before.size, "Size should be preserved");
     ht_destroy(t);
-    PASS("ht_compact basic");
+    PASS("ht_repack after removals");
 }
 
-static void test_ht_compact_empty(void) {
-    printf("\n  [ht_compact] Empty table...\n");
+static void test_ht_repack_empty(void) {
+    printf("\n  [ht_repack] Empty table returns to floor...\n");
     ht_table_t *t = create_default_ht();
-    bool ok = ht_compact(t);
-    ASSERT_EQ(ok, true, "Compact on empty should succeed");
+    bool ok = ht_repack(t, 1.0);
+    ASSERT_EQ(ok, true, "Repack on empty should succeed");
+    ht_stats_t st;
+    ht_stats(t, &st);
+    ASSERT_EQ(st.capacity, 4, "Empty repack should use four-slot floor");
     ht_destroy(t);
-    PASS("ht_compact empty");
+    PASS("ht_repack empty");
 }
 
-static void test_ht_compact_preserves_entries(void) {
-    printf("\n  [ht_compact] Preserves all entries...\n");
+static void test_ht_repack_preserves_all_lanes(void) {
+    printf("\n  [ht_repack] Preserves main and spill entries...\n");
     ht_table_t *t = create_default_ht();
-    for (int i = 0; i < 15; i++) {
+    for (int i = 0; i < 15; ++i) {
         char k[32]; snprintf(k, sizeof(k), "key%d", i);
         insert_test_kv(t, k, i * 10);
     }
-    for (int i = 0; i < 5; i++) {
-        char k[32]; snprintf(k, sizeof(k), "key%d", i);
-        ht_remove(t, k, strlen(k));
+    for (uint32_t i = 0; i < 5; ++i) {
+        ASSERT_EQ(ht_insert_with_hash(t, 0, &i, sizeof(i), &i, sizeof(i)),
+                  HT_INSERT_OK, "Spill insertion should succeed");
     }
-    ht_compact(t);
-    for (int i = 5; i < 15; i++) {
+    ASSERT_EQ(ht_repack(t, 0.25), true, "Repack should succeed");
+    ht_stats_t st;
+    ht_stats(t, &st);
+    ASSERT_EQ(st.capacity, 128, "Total membership should size the directory");
+    for (int i = 0; i < 15; ++i) {
         char k[32]; snprintf(k, sizeof(k), "key%d", i);
         const void *v = ht_find(t, k, strlen(k), NULL);
-        ASSERT_NOT_NULL(v, "Entry should still exist after compact");
+        ASSERT_NOT_NULL(v, "Main entry should survive repack");
+    }
+    for (uint32_t i = 0; i < 5; ++i) {
+        const uint32_t *v = ht_find_with_hash(t, 0, &i, sizeof(i), NULL);
+        ASSERT(v && *v == i, "Spill entry should survive repack");
     }
     ht_destroy(t);
-    PASS("ht_compact preserves");
+    PASS("ht_repack preserves all lanes");
+}
+
+static void test_ht_repack_rejects_invalid_target(void) {
+    printf("\n  [ht_repack] Invalid targets fail transactionally...\n");
+    ht_table_t *t = create_default_ht();
+    insert_test_kv(t, "key", 7);
+    const uint8_t *block = ht_table_block_const(t);
+    uint64_t epoch = t->bare.mutation_epoch;
+    ht_stats_t before;
+    ht_stats(t, &before);
+    ASSERT_EQ(ht_repack(t, 0.0), false, "Zero target should fail");
+    ASSERT_EQ(ht_repack(t, -0.5), false, "Negative target should fail");
+    ASSERT_EQ(ht_repack(t, NAN), false, "NaN target should fail");
+    ht_stats_t after;
+    ht_stats(t, &after);
+    ASSERT_EQ(ht_table_block_const(t), block, "Failed repack should keep storage");
+    ASSERT_EQ(t->bare.mutation_epoch, epoch, "Failed repack should keep epoch");
+    ASSERT_EQ(after.size, before.size, "Failed repack should keep membership");
+    ASSERT_EQ(after.capacity, before.capacity, "Failed repack should keep capacity");
+    ht_destroy(t);
+    PASS("ht_repack invalid targets");
 }
 
 // ============================================================================
@@ -1294,7 +1392,7 @@ static void test_ht_dump_with_hash_filter(void) {
     ht_table_t *t = create_default_ht();
     insert_test_kv(t, "key1", 1);
     uint64_t h = simple_hash("key1", 4, NULL);
-    ht_dump(t, (uint32_t)(h >> 32), 5);
+    ht_dump(t, h, 5);
     ht_destroy(t);
     PASS("ht_dump with filter");
 }
@@ -1357,6 +1455,9 @@ int run_ht_public_api_tests(void) {
     test_ht_clear_empty();
     test_ht_clear_nonempty();
     test_ht_clear_with_tombstones();
+#if defined(DRAUGR_HT_CALLBACK_GUARD_TESTS)
+    test_callback_reentry_is_debug_diagnosed();
+#endif
 
     // Insert
     test_ht_insert_basic();
@@ -1424,13 +1525,14 @@ int run_ht_public_api_tests(void) {
     test_ht_remove_kv_one_not_found();
     test_ht_remove_kv_one_spill();
 
-    // Resize
-    test_ht_resize_grow();
-    test_ht_resize_shrink();
-    test_ht_resize_same_size();
-    test_ht_compact_basic();
-    test_ht_compact_empty();
-    test_ht_compact_preserves_entries();
+    // Explicit repacking
+    test_ht_repack_reserve();
+    test_ht_repack_clamps_target();
+    test_ht_repack_same_capacity();
+    test_ht_repack_after_removals();
+    test_ht_repack_empty();
+    test_ht_repack_preserves_all_lanes();
+    test_ht_repack_rejects_invalid_target();
 
     // Iterator
     test_ht_iter_empty();

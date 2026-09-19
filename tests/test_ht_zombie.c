@@ -37,7 +37,7 @@ static void check_state(ht_bare_t *table, const uint64_t *hashes,
 static void churn(size_t capacity, size_t probe_limit, bool collisions,
                   size_t operations) {
     ht_config_t cfg = {.initial_capacity = capacity, .max_load_factor = 0.85,
-        .zombie_window = 1, .max_probe_dist = probe_limit};
+.max_probe_dist = probe_limit};
     ht_bare_t *table = ht_bare_create(&cfg, NULL);
     assert(table);
     uint64_t hashes[128];
@@ -62,7 +62,7 @@ static void churn(size_t capacity, size_t probe_limit, bool collisions,
             check_state(table, hashes, live, count);
         }
         if (operation % 997 == 0) {
-            ht_bare_compact(table);
+            ht_bare_repack(table, 1.0);
             assert(table->zombie_cursor == 0);
             check_state(table, hashes, live, count);
         }
@@ -73,12 +73,13 @@ static void churn(size_t capacity, size_t probe_limit, bool collisions,
 }
 
 static void pushing_boundary(void) {
-    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = 0.5,
-        .zombie_window = 1};
+    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = 0.5};
     ht_bare_t *table = ht_bare_create(&cfg, NULL);
     assert(table);
     /* Home 2 occupies slots 2..31; the next run starts at slot 32 with
-     * home 20. Rebuilding [0,12) must leave excess tombstones at home 12. */
+     * home 20. Rebuilding logical homes [0,12) must scan through slot 32,
+     * well past that interval, to preserve the displaced live record and
+     * leave excess tombstones pushing at home 12. */
     for (size_t i = 2; i < 32; ++i) {
         bare_set_tomb(table, i, 2);
         ++table->tombstone_cnt;
@@ -101,16 +102,42 @@ static void pushing_boundary(void) {
         assert(ht_bare_check_invariants(table) == NULL);
     }
     assert(table->tombstone_cnt <= (table->capacity + 5) / 6);
-    table->zombie_window = 0;
-    size_t cursor = table->zombie_cursor, tombs = table->tombstone_cnt;
+    size_t cursor = table->zombie_cursor;
     bare_zombie_step(table);
-    assert(table->zombie_cursor == cursor && table->tombstone_cnt == tombs);
+    assert(table->zombie_cursor != cursor);
+    assert(ht_bare_check_invariants(table) == NULL);
+    ht_bare_destroy(table);
+}
+
+/* A maintenance interval that starts at zero must retain records displaced
+ * from homes in the wrapped suffix. This mirrors the CBMC proof so a
+ * stale direct fixture cannot silently disable the native regression. */
+static void wrapped_prefix(void) {
+    ht_config_t cfg = {.initial_capacity = 16, .max_load_factor = .75};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table);
+
+    bare_set_tomb(table, 14, 14);
+    bare_set_tomb(table, 15, 14);
+    table->tombstone_cnt = 2;
+    table->hash_pd[0] = hpd_pack(14, 2);
+    table->vals[0] = 14;
+    table->hash_pd[1] = hpd_pack(15, 2);
+    table->vals[1] = 15;
+    table->size = 2;
+
+    bare_zombie_step(table);
+    uint32_t value = 0;
+    assert(ht_bare_find(table, 14, &value) && value == 14);
+    assert(ht_bare_find(table, 15, &value) && value == 15);
+    assert(table->size == 2 && table->zombie_cursor == 0);
+    assert(ht_bare_check_invariants(table) == NULL);
     ht_bare_destroy(table);
 }
 
 static void shrinking_churn(void) {
     ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .85,
-        .min_load_factor = .2, .max_probe_dist = 2, .zombie_window = 1};
+        .min_load_factor = .2, .max_probe_dist = 2};
     ht_bare_t *table = ht_bare_create(&cfg, NULL);
     assert(table);
     uint64_t hashes[64];
@@ -154,6 +181,7 @@ static void shrinking_churn(void) {
 int main(int argc, char **argv) {
     size_t operations = argc > 1 ? (size_t)strtoull(argv[1], NULL, 10) : 10000;
     assert(operations > 0);
+    wrapped_prefix();
     pushing_boundary();
     shrinking_churn();
     for (size_t capacity = 4; capacity <= 512; capacity *= 2) {

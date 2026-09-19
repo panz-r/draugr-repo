@@ -97,7 +97,7 @@ static void test_grow_delete_compact(void) {
            st2.size, st2.capacity, st2.tombstone_cnt);
     
     // Compact - should rebuild and reduce tombstones
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_grow_delete_compact: after compact");
 
@@ -130,7 +130,7 @@ static void test_grow_delete_compact(void) {
         return;
     }
     
-    // After compact, tombstones may be 0 (backward-shift) or > 0 (prophylactic)
+    // After compact, tombstones may be zero or include scheduled maintenance.
     // The key invariant is that size == count and all entries are findable
     
     free(present);
@@ -166,7 +166,7 @@ static void test_multiple_grow_compact_cycles(void) {
         }
         
         // Compact
-        ht_compact(t);
+        ht_repack(t, 1.0);
 
         INV_CHECK(t, "test_multiple_grow_compact_cycles: after compact");
 
@@ -250,7 +250,7 @@ static void test_random_workload(void) {
         
         // Periodic compact
         if (op % 500 == 0 && op > 0) {
-            ht_compact(t);
+            ht_repack(t, 1.0);
             INV_CHECK(t, "test_random_workload: periodic compact");
         }
     }
@@ -296,13 +296,12 @@ static void test_random_workload(void) {
 static void test_zombie_cleanup(void) {
     printf("Test: zombie cleanup...\n");
     
-    // Use small zombie window to trigger compaction faster
+    // Maintenance has a fixed bounded work budget per mutation.
     ht_config_t cfg = {
         .initial_capacity = 16,
         .max_load_factor = 0.75,
         .min_load_factor = 0.1,  // Disable auto-shrink for this test
-        .tomb_threshold = 0.3,
-        .zombie_window = 4  // Small window for faster testing
+
     };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     
@@ -325,7 +324,7 @@ static void test_zombie_cleanup(void) {
     printf("  After delete: size=%zu tombstones=%zu ratio=%.2f\n",
            st1.size, st1.tombstone_cnt, st1.tombstone_ratio);
     
-    // Do many inserts - zombie window should clean up tombstones
+    // Do many inserts so incremental zombie maintenance cleans tombstones.
     for (int i = 0; i < 200; i++) {
         char key[32];
         snprintf(key, sizeof(key), "newkey%d", i);
@@ -366,13 +365,12 @@ static void test_zombie_cleanup(void) {
 static void test_auto_shrink(void) {
     printf("Test: auto-shrink...\n");
     
-    // Create table with high min_load_factor to trigger shrink
+    // Use valid hysteresis so deletions can trigger automatic shrink.
     ht_config_t cfg = {
         .initial_capacity = 256,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.5,  // Shrink when load < 0.5
-        .tomb_threshold = 0.2,
-        .zombie_window = 0  // Disable zombie for this test
+        .min_load_factor = 0.25,  // Shrink when load < 0.25
+
     };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
     
@@ -430,15 +428,12 @@ static void test_auto_shrink(void) {
     printf("  PASS\n");
 }
 
-static void test_grow_with_tomb_threshold(void) {
-    printf("Test: growth + tomb_threshold interaction...\n");
+static void test_grow_with_tombstone_churn(void) {
+    printf("Test: growth with tombstone churn...\n");
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .tomb_threshold = 0.15,
-        .zombie_window = 4
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Fill past capacity */
@@ -447,20 +442,20 @@ static void test_grow_with_tomb_threshold(void) {
         ht_upsert(t, k, strlen(k), &i, sizeof(i));
     }
 
-    /* Delete many to exceed tomb_threshold */
+    /* Delete many entries before the next growth phase. */
     for (int i = 0; i < 20; i++) {
         char k[32]; snprintf(k, sizeof(k), "gt%d", i);
         ht_remove(t, k, strlen(k));
     }
 
-    /* Insert more — triggers both growth and tomb_threshold zombie steps */
+    /* Insert more while growth and enabled Zombie maintenance interact. */
     for (int i = 30; i < 60; i++) {
         char k[32]; snprintf(k, sizeof(k), "gt%d", i);
         int v = i;
         ht_upsert(t, k, strlen(k), &v, sizeof(v));
     }
 
-    INV_CHECK(t, "test_grow_with_tomb_threshold: after growth+tomb");
+    INV_CHECK(t, "test_grow_with_tombstone_churn: after growth+tomb");
 
     /* Verify survivors: gt20-29 + gt30-59 */
     for (int i = 20; i < 60; i++) {
@@ -482,9 +477,7 @@ static void test_shrink_blocked_at_64(void) {
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.25,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 10 entries */
@@ -513,9 +506,7 @@ static void test_shrink_exact_boundary(void) {
     ht_config_t cfg = {
         .initial_capacity = 128,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.20,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.20};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 90 to trigger grow to 256 */
@@ -557,9 +548,7 @@ static void test_zombie_cursor_reset_on_growth(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .zombie_window = 4
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert and delete to advance zombie cursor */
@@ -607,9 +596,7 @@ static void test_zombie_all_deleted(void) {
     ht_config_t cfg = {
         .initial_capacity = 64,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .zombie_window = 8
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 30, delete all 30 — tombstone ratio = 100% */
@@ -657,9 +644,7 @@ static void test_multiple_auto_shrinks(void) {
     ht_config_t cfg = {
         .initial_capacity = 128,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.25,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Fill to grow to 256 */
@@ -700,8 +685,7 @@ static void test_multiple_auto_shrinks(void) {
 /* Grow with heterogeneous value sizes, verify byte-exact data after resize */
 static void test_grow_data_integrity(void) {
     printf("Test: grow data integrity with heterogeneous values...\n");
-    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 16, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     const char *str_vals[] = { "alpha", "bravo", "charlie", "delta" };
@@ -749,9 +733,7 @@ static void test_shrink_preserves_byte_exact(void) {
     ht_config_t cfg = {
         .initial_capacity = 16,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.25,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Value strings of varying lengths */
@@ -857,7 +839,7 @@ static void test_compact_repeatedly(void) {
         }
 
         /* Compact */
-        ht_compact(t);
+        ht_repack(t, 1.0);
 
         INV_CHECK(t, "test_compact_repeatedly: after compact");
 
@@ -889,9 +871,7 @@ static void test_capacity_power_of_2(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.25,
-        .zombie_window = 4
-    };
+        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     srand(12345);
@@ -971,9 +951,7 @@ static void test_shrink_to_minimum(void) {
     ht_config_t cfg = {
         .initial_capacity = 128,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.25,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 100 entries to trigger growth */
@@ -1020,10 +998,7 @@ static void test_grow_under_heavy_tombstones(void) {
     ht_config_t cfg = {
         .initial_capacity = 32,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.0,
-        .tomb_threshold = 0.4,
-        .zombie_window = 0
-    };
+        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 25 entries */
@@ -1082,8 +1057,7 @@ static void test_grow_under_heavy_tombstones(void) {
 
 static void test_zombie_on_empty(void) {
     printf("Test: zombie steps on empty table...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 8 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert one to trigger a zombie step, then remove it */
@@ -1110,8 +1084,7 @@ static void test_zombie_on_empty(void) {
 
 static void test_tombstone_count_accuracy(void) {
     printf("Test: tombstone count accuracy under churn...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.85,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.85};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     int vals[20];
@@ -1147,8 +1120,7 @@ static void test_tombstone_count_accuracy(void) {
 
 static void test_compact_all_deleted_reuse(void) {
     printf("Test: compact after deleting all entries, then reuse...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 20, delete all */
@@ -1163,7 +1135,7 @@ static void test_compact_all_deleted_reuse(void) {
     }
 
     /* Compact with size=0 */
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_compact_all_deleted: after compact");
 
@@ -1198,8 +1170,7 @@ static void test_compact_all_deleted_reuse(void) {
 static void test_compact_then_collision_insert(void) {
     printf("Test: compact then insert colliding keys...\n");
 
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.85,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.85};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert 20 entries to fill, then delete 15 to create tombstones */
@@ -1214,7 +1185,7 @@ static void test_compact_then_collision_insert(void) {
     }
 
     /* Compact — places prophylactic tombstones */
-    ht_compact(t);
+    ht_repack(t, 1.0);
 
     INV_CHECK(t, "test_compact_collision: after compact");
 
@@ -1249,7 +1220,7 @@ static void test_compact_then_collision_insert(void) {
 static void test_resize_same_cap_zombie_active(void) {
     printf("Test: resize to same capacity while zombie active...\n");
     ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .min_load_factor = 0.0, .zombie_window = 8 };
+                        .min_load_factor = 0.0};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     /* Insert enough to advance zombie cursor */
@@ -1263,8 +1234,8 @@ static void test_resize_same_cap_zombie_active(void) {
     ht_stats(t, &st);
     size_t cap_before = st.capacity;
 
-    /* Resize to same capacity — no-op, zombie cursor preserved */
-    assert(ht_resize(t, cap_before));
+    /* Resize to the same capacity — a full repack resets maintenance state. */
+    assert(test_ht_repack_capacity(t, cap_before));
 
     ht_stats(t, &st);
     assert(st.capacity == cap_before);
@@ -1290,10 +1261,63 @@ static void test_resize_same_cap_zombie_active(void) {
 
 /* ---- Grow-shrink-grow triple oscillation ---- */
 
+static void test_credit_gated_oscillation(void) {
+    printf("Test: credit-gated grow/shrink oscillation...\n");
+    ht_config_t cfg = {.initial_capacity = 64, .max_load_factor = .40,
+                       .min_load_factor = .19};
+    ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(t);
+
+    for (uint32_t i = 0; i < 48; ++i) {
+        char key[32];
+        snprintf(key, sizeof(key), "credit-%u", i);
+        assert(ht_insert_with_hash(t, i + 2, key, strlen(key), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    }
+    ht_stats_t st;
+    ht_stats(t, &st);
+    assert(st.capacity == 128);
+
+    for (uint32_t i = 0; i < 2; ++i) {
+        char key[32];
+        snprintf(key, sizeof(key), "credit-%u", i);
+        assert(ht_remove_with_hash(t, i + 2, key, strlen(key)) == 1);
+    }
+    ht_stats(t, &st);
+    assert(st.capacity == 128 && st.size == 46);
+
+    for (uint32_t i = 2; i < 32; ++i) {
+        char key[32];
+        snprintf(key, sizeof(key), "credit-%u", i);
+        assert(ht_remove_with_hash(t, i + 2, key, strlen(key)) == 1);
+    }
+    ht_stats(t, &st);
+    assert(st.capacity == 64 && st.size == 16);
+
+    for (uint32_t i = 0; i < 10; ++i) {
+        char key[32];
+        snprintf(key, sizeof(key), "credit-new-%u", i);
+        assert(ht_insert_with_hash(t, 100 + i, key, strlen(key), &i,
+                                   sizeof(i)) == HT_INSERT_OK);
+    }
+    ht_stats(t, &st);
+    assert(st.capacity == 128 && st.size == 26);
+    for (uint32_t i = 0; i < 2; ++i) {
+        char key[32];
+        snprintf(key, sizeof(key), "credit-new-%u", i);
+        assert(ht_remove_with_hash(t, 100 + i, key, strlen(key)) == 1);
+    }
+    ht_stats(t, &st);
+    assert(st.capacity == 128 && st.size == 24);
+    INV_CHECK(t, "test_credit_gated_oscillation");
+    ht_destroy(t);
+    printf("  PASS\n");
+}
+
 static void test_triple_oscillation(void) {
     printf("Test: grow-shrink-grow triple oscillation...\n");
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.75,
-                        .min_load_factor = 0.25, .zombie_window = 0 };
+                        .min_load_factor = 0.25};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     for (int round = 0; round < 3; round++) {
@@ -1340,8 +1364,7 @@ static void test_triple_oscillation(void) {
 /* Stats invariants: load_factor == size/cap, tombstone_ratio formula */
 static void test_stats_invariants(void) {
     printf("Test: stats formula invariants...\n");
-    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75,
-                        .zombie_window = 0 };
+    ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.75};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
     int vals[50];
@@ -1390,7 +1413,7 @@ int run_ht_grow_shrink_tests(void) {
     test_random_workload();
     test_zombie_cleanup();
     test_auto_shrink();
-    test_grow_with_tomb_threshold();
+    test_grow_with_tombstone_churn();
     test_shrink_blocked_at_64();
     test_shrink_exact_boundary();
     test_zombie_cursor_reset_on_growth();
@@ -1409,6 +1432,7 @@ int run_ht_grow_shrink_tests(void) {
     test_compact_all_deleted_reuse();
     test_compact_then_collision_insert();
     test_resize_same_cap_zombie_active();
+    test_credit_gated_oscillation();
     test_triple_oscillation();
 
     printf("\nAll grow/shrink tests passed!\n");
