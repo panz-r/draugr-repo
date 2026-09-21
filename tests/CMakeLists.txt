@@ -636,46 +636,82 @@ set_tests_properties(
 # ── HTc CBMC models ──
 add_test(NAME cbmc_htc_core
     COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
-            -D__CBMC__ --unwind 4 --bounds-check --pointer-check
+            -D__CBMC__ --unwind 4 --unwinding-assertions
+            --bounds-check --pointer-check
             ${CMAKE_SOURCE_DIR}/tests/cbmc_cuckoo_model.c --function main
 )
 set_tests_properties(cbmc_htc_core PROPERTIES LABELS "htc;verification")
 
 add_test(NAME cbmc_htc_extended
     COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
-            -D__CBMC__ --unwind 10 --bounds-check --pointer-check
+            -D__CBMC__ --unwind 10 --unwinding-assertions
+            --bounds-check --pointer-check
             ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
 )
 set_tests_properties(cbmc_htc_extended PROPERTIES LABELS "htc;verification")
 
 add_test(NAME cbmc_htc_concurrent
     COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
-            -D__CBMC__ --unwind 14 --bounds-check
+            -D__CBMC__ --unwind 14 --unwinding-assertions --bounds-check
             ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_concurrent.c --function main
 )
 set_tests_properties(cbmc_htc_concurrent PROPERTIES LABELS "htc;verification")
 
+# Production-linked refinement slices. The primitive proof uses production
+# container sizes. The public proof executes the real insert/find/duplicate
+# entry points with explicitly smaller CBMC-only finite containers so that it
+# remains a routine verification job rather than the monolithic quarantined
+# constructor/grow/reclamation proof.
+add_test(NAME cbmc_htc_production_primitives
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DDRAUGR_USE_MALLOC
+            --unwind 4 --unwinding-assertions --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_production.c
+            ${CMAKE_SOURCE_DIR}/src/htc.c --function main
+)
+add_test(NAME cbmc_htc_public
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHTC_CBMC_SMALL_BOUNDS -DDRAUGR_USE_MALLOC
+            --unwind 5 --unwinding-assertions --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_public.c
+            ${CMAKE_SOURCE_DIR}/src/htc.c --function main
+)
+set_tests_properties(cbmc_htc_production_primitives cbmc_htc_public PROPERTIES
+    LABELS "htc;verification" TIMEOUT 120 RUN_SERIAL TRUE
+    ENVIRONMENT "CBMC_MEMORY_KB=3145728")
+
 # Mutation tests — expect counterexamples
 add_test(NAME cbmc_htc_mutation_skip_stash
-    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
-            -D__CBMC__ -DMUTATION_SKIP_STASH --unwind 6 --bounds-check
+    COMMAND ${CBMC_RUNNER} --expect-failure --expect-property
+            htc_mutation_skip_stash_visibility "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DMUTATION_SKIP_STASH --unwind 6
+            --unwinding-assertions --bounds-check
             ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
 )
-set_tests_properties(cbmc_htc_mutation_skip_stash PROPERTIES LABELS "htc;verification")
+set_tests_properties(cbmc_htc_mutation_skip_stash PROPERTIES
+    LABELS "htc;verification;mutation")
 
 add_test(NAME cbmc_htc_mutation_allow_dup
-    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
-            -D__CBMC__ -DMUTATION_ALLOW_DUPLICATE --unwind 6 --bounds-check
+    COMMAND ${CBMC_RUNNER} --expect-failure --expect-property
+            htc_mutation_duplicate_multiplicity "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DMUTATION_ALLOW_DUPLICATE --unwind 6
+            --unwinding-assertions --bounds-check
             ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
 )
-set_tests_properties(cbmc_htc_mutation_allow_dup PROPERTIES LABELS "htc;verification")
+set_tests_properties(cbmc_htc_mutation_allow_dup PROPERTIES
+    LABELS "htc;verification;mutation")
 
 add_test(NAME cbmc_htc_mutation_remap
-    COMMAND ${CBMC_RUNNER} --expect-failure "${CBMC_EXECUTABLE}"
-            -D__CBMC__ -DMUTATION_FORGET_REMAP_INC --unwind 6 --bounds-check
+    COMMAND ${CBMC_RUNNER} --expect-failure --expect-property
+            htc_mutation_remap_visibility "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DMUTATION_FORGET_REMAP_INC --unwind 6
+            --unwinding-assertions --bounds-check
             ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_extended.c --function main
 )
-set_tests_properties(cbmc_htc_mutation_remap PROPERTIES LABELS "htc;verification")
+set_tests_properties(cbmc_htc_mutation_remap PROPERTIES
+    LABELS "htc;verification;mutation")
 
 # ── RSQF CBMC models ──
 add_test(NAME cbmc_rsqf_layout

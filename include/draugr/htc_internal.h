@@ -18,13 +18,28 @@ extern "C" {
 
 #define HTC_BUCKET_SLOTS         8
 #define HTC_TAG_ZERO_REPLACEMENT 1
-#define HTC_STASH_GROW           4
 
+/* Whole-operation CBMC proofs compile the production implementation with
+ * smaller finite containers. The algorithms and public entry points are
+ * unchanged; native builds and all other proofs retain production geometry. */
+#if defined(__CPROVER__) && defined(HTC_CBMC_SMALL_BOUNDS)
+#define HTC_STASH_GROW           1
+#define HTC_BFS_MAX_DEPTH        2
+#define HTC_BFS_BUCKET_BUDGET    4
+#define HTC_BFS_MAX_PATH         2
+#define HTC_BFS_MAX_SHARDS       2
+#define HTC_DEFAULT_SHARD_COUNT  1
+#define HTC_EPOCH_MAX_THREADS    2
+#else
+#define HTC_STASH_GROW           4
 /* BFS displacement parameters */
-#define HTC_BFS_MAX_DEPTH       5
-#define HTC_BFS_BUCKET_BUDGET  64
-#define HTC_BFS_MAX_PATH        8
-#define HTC_BFS_MAX_SHARDS     8   /* fall back to stash if path touches more */
+#define HTC_BFS_MAX_DEPTH        5
+#define HTC_BFS_BUCKET_BUDGET   64
+#define HTC_BFS_MAX_PATH         8
+#define HTC_BFS_MAX_SHARDS       8 /* fall back to stash if path touches more */
+#define HTC_DEFAULT_SHARD_COUNT 128
+#define HTC_EPOCH_MAX_THREADS   64
+#endif
 
 #define HTC_STATE_EMPTY      0U
 #define HTC_STATE_LIVE       1U
@@ -34,9 +49,6 @@ extern "C" {
 
 #define HTC_SEQ_BUSY 1U
 #define HTC_REMAP_SATURATED 0xFFU
-#define HTC_DEFAULT_SHARD_COUNT 128
-#define HTC_EPOCH_MAX_THREADS 64
-
 #define HTC_SLOT_INDEX_MASK  0x000000FFFFFFFFFFULL
 #define HTC_SLOT_INDEX_SHIFT 0
 #define HTC_SLOT_TAG_SHIFT   40
@@ -340,7 +352,11 @@ typedef struct {
 
 /* Arena record blocks — fixed-size pages so htc_arena_ptr is never
  * invalidated by concurrent arena growth (Battery 27 §15). */
+#if defined(__CPROVER__) && defined(HTC_CBMC_SMALL_BOUNDS)
+#define HTC_ARENA_BLOCK_SHIFT   2
+#else
 #define HTC_ARENA_BLOCK_SHIFT  10
+#endif
 #define HTC_ARENA_BLOCK_SIZE   (1u << HTC_ARENA_BLOCK_SHIFT)
 #define HTC_ARENA_BLOCK_MASK   (HTC_ARENA_BLOCK_SIZE - 1)
 
@@ -366,9 +382,15 @@ _Static_assert(sizeof(htc_arena_t) == 56, "htc_arena_t layout changed; review pa
 /* Stash: fixed-size generation-owned overflow for one shard.
  * The embedded slots remain stable for the lifetime of their generation,
  * so lock-free readers never observe a dangling array during resize. */
+#if defined(__CPROVER__) && defined(HTC_CBMC_SMALL_BOUNDS)
+#define HTC_STASH_MIN      1
+#define HTC_STASH_DEFAULT  1
+#define HTC_STASH_MAX      2
+#else
 #define HTC_STASH_MIN      4
 #define HTC_STASH_DEFAULT  8
 #define HTC_STASH_MAX     32
+#endif
 
 typedef struct {
     _Atomic uint64_t slots[HTC_STASH_MAX];  /* 32 * 8 = 256 bytes */
@@ -378,7 +400,13 @@ typedef struct {
     _Atomic uint16_t  full_events;           /* 4 bytes (with empty_epochs) */
     _Atomic uint16_t  empty_epochs;
 } htc_stash_t;
-_Static_assert(sizeof(htc_stash_t) == 280, "htc_stash_t layout changed; review packing");
+#if defined(__CPROVER__) && defined(HTC_CBMC_SMALL_BOUNDS)
+_Static_assert(sizeof(htc_stash_t) == 40,
+               "bounded htc_stash_t layout changed; review packing");
+#else
+_Static_assert(sizeof(htc_stash_t) == 280,
+               "htc_stash_t layout changed; review packing");
+#endif
 
 /* ─── Per-shard counters MUST be defined before htc_shard_t ── */
 #ifdef HTC_STATS
@@ -449,7 +477,11 @@ typedef struct {
  * Thread-local storage avoids cache-line bouncing between CPUs.
  * Each entry is tagged with the table pointer to prevent cross-table
  * reuse after a table is destroyed and a new one is created. */
+#if defined(__CPROVER__) && defined(HTC_CBMC_SMALL_BOUNDS)
+#define HTC_FRONT_CACHE_ENTRIES 2
+#else
 #define HTC_FRONT_CACHE_ENTRIES 128
+#endif
 
 typedef struct {
     const void *table;      /* table instance pointer */
@@ -470,7 +502,11 @@ typedef struct {
 extern _Thread_local htc_front_cache_t htc_thread_cache;
 
 /* ─── Table generation (for resize/migration) ────────────── */
-#define HTC_CHUNK_SHIFT    6  /* 64 buckets per chunk */
+#if defined(__CPROVER__) && defined(HTC_CBMC_SMALL_BOUNDS)
+#define HTC_CHUNK_SHIFT    2 /* four buckets per chunk */
+#else
+#define HTC_CHUNK_SHIFT    6 /* 64 buckets per chunk */
+#endif
 #define HTC_CHUNK_SIZE     (1U << HTC_CHUNK_SHIFT)
 #define HTC_CHUNK_MASK     (HTC_CHUNK_SIZE - 1)
 

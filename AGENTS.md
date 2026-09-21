@@ -134,7 +134,9 @@ CBMC tests verify invariants via bounded model checking. The verification tier i
 | `cbmc_htc_core` | Two-bucket cuckoo hash table model (unwind=4) |
 | `cbmc_htc_extended` | Extended HTC model (unwind=10) |
 | `cbmc_htc_concurrent` | HTC concurrency model (unwind=14) |
-| `cbmc_htc_mutation_*` | Mutation tests — expect counterexamples (3 variants) |
+| `cbmc_htc_production_primitives` | Selected production HTC primitives |
+| `cbmc_htc_public` | Public HTC operations on a bounded table |
+| `cbmc_htc_mutation_*` | Three controls that must violate their designated properties |
 | `cbmc_rsqf_layout` | Production RSQF layout for 64 and 128 slots with 8-bit remainders |
 | `cbmc_cqf_encode_decode` | CQF encode/decode correctness |
 

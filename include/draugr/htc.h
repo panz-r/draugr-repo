@@ -150,6 +150,11 @@ typedef enum {
  *     C1: two-thread concurrency (insert||find, remove||find, insert||insert)
  *     C2: remove/find race: find never returns DELETED
  *
+ *   Production-linked bounded refinements additionally execute the actual
+ *   htc.c stash/bucket scans and public insert/find/duplicate paths. The public
+ *   slice uses smaller CBMC-only container bounds while retaining the
+ *   production algorithms and entry points.
+ *
  *   NOT verified in CBMC (covered by other methods):
  *     Epochs/reclamation        → ASan + stress + deterministic tests
  *     Front cache               → non-authoritative per spec §12
@@ -159,7 +164,9 @@ typedef enum {
  *     Ctrl tags                 → seq protocol (see htc_internal.h)
  *
  *   Full model fidelity matrix in tests/cbmc_htc_extended.c.
- *   Model mutation tests confirm properties catch known-bad variants.
+ *   Model mutation tests confirm designated properties catch known-bad
+ *   variants; tests/cbmc_htc_production.c and cbmc_htc_public.c connect the
+ *   corresponding bounded claims to production code.
  *
  * ─── Progress guarantees (Battery 21 Q26) ────────────────────────
  *

@@ -45,7 +45,7 @@
  *   M8: + boundedness/purity (scan counters, no side effects on failure)
  *
  * CBMC command:
- *   cbmc --unwind 6 --bounds-check --pointer-check \
+ *   cbmc --unwind 10 --unwinding-assertions --bounds-check --pointer-check \
  *         cbmc_htc_extended.c --function main
  */
 
@@ -487,7 +487,9 @@ static int tracking_find(uint64_t hash, uint64_t *val) {
 /* ================================================================
  * CBMC harness
  * ================================================================ */
-#ifdef __CBMC__
+#if defined(__CBMC__) && !defined(MUTATION_SKIP_STASH) &&                   \
+    !defined(MUTATION_ALLOW_DUPLICATE) &&                                  \
+    !defined(MUTATION_FORGET_REMAP_INC)
 int main(void) {
     uint64_t h1, h2, tmp;
     int r;
@@ -729,15 +731,15 @@ int main(void) {
  * properties are too weak.  Compile separately from the main harness.
  *
  * Usage:
- *   cbmc --unwind 6 --bounds-check \
+ *   cbmc --unwind 6 --unwinding-assertions --bounds-check \
  *         -DMUTATION_SKIP_STASH cbmc_htc_extended.c --function main
  *   → should find counterexample
  *
- *   cbmc --unwind 6 --bounds-check \
+ *   cbmc --unwind 6 --unwinding-assertions --bounds-check \
  *         -DMUTATION_ALLOW_DUPLICATE cbmc_htc_extended.c --function main
  *   → should find counterexample
  *
- *   cbmc --unwind 6 --bounds-check \
+ *   cbmc --unwind 6 --unwinding-assertions --bounds-check \
  *         -DMUTATION_FORGET_REMAP_INC cbmc_htc_extended.c --function main
  *   → should find counterexample
  * ================================================================ */
@@ -755,15 +757,13 @@ static int mutation_full_scan_find(uint64_t hash, uint64_t *val) {
 }
 static int mutation_insert_force_stash(uint64_t hash) {
     /* Force insertion into stash by filling buckets */
-    int r;
     for (unsigned i = 0; i < BUCKET_SLOTS * NUM_BUCKETS; i++)
-        (void)model_insert(hash + i + 1);
-    r = model_insert(hash);
-    if (r == 0) {
-        uint64_t tmp = 0;
-        /* Stash entry should be visible via full scan — but mutation skips stash */
-        assert(mutation_full_scan_find(hash, &tmp) == 0);
-    }
+        assert(model_insert(hash + i + 1) == 0);
+    assert(model_insert(hash) == 0);
+    uint64_t tmp = 0;
+    /* Stash entry should be visible via full scan — but mutation skips stash. */
+    __CPROVER_assert(mutation_full_scan_find(hash, &tmp) == 0,
+                     "htc_mutation_skip_stash_visibility");
     return 0;
 }
 int main(void) {
@@ -816,12 +816,11 @@ int main(void) {
     used_records = 0;
     memset(remap_count, 0, sizeof(remap_count));
 
-    mutation_insert_no_dup(42);
-    int r = mutation_insert_no_dup(42);
-    if (r == 0) {
-        /* Two inserts of same hash should have created duplicate */
-        assert(count_hash(42) <= 1); /* BUG: this SHOULD fail */
-    }
+    assert(mutation_insert_no_dup(42) == 0);
+    assert(mutation_insert_no_dup(42) == 0);
+    /* Two inserts of the same hash created a duplicate. */
+    __CPROVER_assert(count_hash(42) <= 1,
+                     "htc_mutation_duplicate_multiplicity");
     return 0;
 }
 #endif
@@ -864,16 +863,14 @@ int main(void) {
     memset(remap_count, 0, sizeof(remap_count));
 
     /* Insert into primary to force next insertion to secondary */
-    (void)model_insert(10);
-    (void)mutation_secondary_no_remap(20);
+    assert(model_insert(10) == 0);
+    assert(mutation_secondary_no_remap(20) == 0);
 
     /* remap_count should be 1 (one entry in secondary) but is 0 due to mutation */
-    for (uint64_t hh = 0; hh < 8; hh++) {
-        uint64_t fv1, fv2;
-        int r1 = full_scan_find(hh, &fv1);
-        int r2 = fast_find(hh, &fv2);
-        assert(r1 == r2); /* BUG: this SHOULD fail when remap under-reports */
-    }
+    uint64_t fv1, fv2;
+    int r1 = full_scan_find(20, &fv1);
+    int r2 = fast_find(20, &fv2);
+    __CPROVER_assert(r1 == r2, "htc_mutation_remap_visibility");
     return 0;
 }
 #endif
