@@ -326,6 +326,19 @@ target_link_libraries(test_htc_kv_stress draugr m pthread)
 add_test(NAME htc_kv_stress COMMAND test_htc_kv_stress)
 set_tests_properties(htc_kv_stress PROPERTIES LABELS "htc")
 
+add_executable(test_htc_kv_collision test_htc_kv_collision.c
+    ${CMAKE_SOURCE_DIR}/src/htc_kv.c)
+target_compile_definitions(test_htc_kv_collision PRIVATE
+    DRAUGR_HTC_TEST_FORCE_HASH)
+target_compile_options(test_htc_kv_collision PRIVATE -UNDEBUG)
+if(DRAUGR_USE_MALLOC)
+    target_compile_definitions(test_htc_kv_collision PRIVATE DRAUGR_USE_MALLOC)
+endif()
+draugr_apply_sanitizer(test_htc_kv_collision)
+target_link_libraries(test_htc_kv_collision draugr m pthread)
+add_test(NAME htc_kv_collision COMMAND test_htc_kv_collision)
+set_tests_properties(htc_kv_collision PROPERTIES LABELS "htc;unit-fast")
+
 add_executable(test_htc_epoch_cutoff test_htc_epoch_cutoff.c
     ${CMAKE_SOURCE_DIR}/src/htc.c)
 target_compile_definitions(test_htc_epoch_cutoff PRIVATE

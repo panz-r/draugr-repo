@@ -38,11 +38,11 @@ static void test_insert_remove_destroy(void) {
             make_key(i, kbuf, sizeof(kbuf));
             make_val(i, vbuf, sizeof(vbuf));
             assert(htc_kv_insert_copy(kv, kbuf, strlen(kbuf)+1,
-                                       vbuf, strlen(vbuf)+1));
+                                       vbuf, strlen(vbuf)+1) == HTC_OK);
         }
         for (int i = 0; i < N; i++) {
             make_key(i, kbuf, sizeof(kbuf));
-            assert(htc_kv_remove(kv, kbuf, strlen(kbuf)+1));
+            assert(htc_kv_remove(kv, kbuf, strlen(kbuf)+1) == HTC_OK);
         }
         assert(htc_kv_count(kv) == 0);
         htc_kv_destroy(kv);
@@ -131,7 +131,7 @@ static void *m3_worker(void *arg) {
         make_key(base + i, kbuf, sizeof(kbuf));
         make_val(base + i, vbuf, sizeof(vbuf));
         if (htc_kv_insert_copy(a->kv, kbuf, strlen(kbuf)+1,
-                               vbuf, strlen(vbuf)+1))
+                               vbuf, strlen(vbuf)+1) == HTC_OK)
             a->ok++;
     }
     return NULL;
@@ -187,11 +187,11 @@ static void test_iter_after_mixed(void) {
         make_key(i, kbuf, sizeof(kbuf));
         make_val(i, vbuf, sizeof(vbuf));
         assert(htc_kv_insert_copy(kv, kbuf, strlen(kbuf)+1,
-                                   vbuf, strlen(vbuf)+1));
+                                   vbuf, strlen(vbuf)+1) == HTC_OK);
     }
     for (int i = 0; i < 100; i += 2) {
         make_key(i, kbuf, sizeof(kbuf));
-        assert(htc_kv_remove(kv, kbuf, strlen(kbuf)+1));
+        assert(htc_kv_remove(kv, kbuf, strlen(kbuf)+1) == HTC_OK);
     }
     htc_kv_iter_t it;
     htc_kv_iter_init(&it, kv);

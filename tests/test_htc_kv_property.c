@@ -69,7 +69,7 @@ static int test_seed(uint64_t seed, FILE *log) {
         if (op < 40) {
             char v[16]; rkey(v, 12, &rng);
             int me = mod_insert(pairs, &model_cnt, k, v);
-            int ke = htc_kv_insert_copy(kv, k, strlen(k)+1, v, strlen(v)+1) ? 1 : 0;
+            int ke = htc_kv_insert_copy(kv, k, strlen(k)+1, v, strlen(v)+1) == HTC_OK;
             if (me != ke) {
                 fprintf(log, "insert mismatch step %d: key=%s model=%d kv=%d\n",
                         step, k, me, ke);
@@ -77,7 +77,7 @@ static int test_seed(uint64_t seed, FILE *log) {
             }
         } else if (op < 70) {
             int me = mod_remove(pairs, &model_cnt, k);
-            int ke = htc_kv_remove(kv, k, strlen(k)+1) ? 1 : 0;
+            int ke = htc_kv_remove(kv, k, strlen(k)+1) == HTC_OK;
             if (me != ke) {
                 fprintf(log, "remove mismatch step %d: key=%s model=%d kv=%d\n",
                         step, k, me, ke);
@@ -85,7 +85,7 @@ static int test_seed(uint64_t seed, FILE *log) {
             }
         } else {
             int mi = mod_find(pairs, k);
-            int found = htc_kv_find(kv, k, strlen(k)+1, NULL, NULL) ? 1 : 0;
+            int found = htc_kv_find(kv, k, strlen(k)+1, NULL, NULL) == HTC_OK;
             int me = (mi >= 0) ? 1 : 0;
             if (me != found) {
                 fprintf(log, "find mismatch step %d: key=%s model=%d kv=%d\n",
@@ -94,7 +94,7 @@ static int test_seed(uint64_t seed, FILE *log) {
             }
             if (mi >= 0) {
                 char buf[64]; size_t blen = sizeof(buf);
-                assert(htc_kv_find(kv, k, strlen(k)+1, buf, &blen));
+                assert(htc_kv_find(kv, k, strlen(k)+1, buf, &blen) == HTC_OK);
                 buf[blen < 63 ? blen : 63] = 0;
                 if (strcmp(buf, pairs[mi].val) != 0) {
                     fprintf(log, "value mismatch step %d: key=%s exp=%s got=%s\n",
