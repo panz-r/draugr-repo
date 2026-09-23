@@ -365,7 +365,9 @@ void ht_bare_stats(const ht_bare_t *t, ht_stats_t *out_stats);
 const char *ht_bare_check_invariants(const ht_bare_t *t);
 void ht_bare_dump(const ht_bare_t *t, uint64_t hash, size_t count);
 
-// Returns NULL if invariants hold, or a static error string.
+// Returns NULL only after a complete successful check. Otherwise returns a
+// static diagnostic; allocation failure reports that validation was unavailable,
+// not that the table is invalid.
 // Invariants checked:
 //   1. probe_dist == ((pos - ideal + capacity) % capacity) for every live entry
 //   2. every live record is reachable under tomb-aware lookup termination

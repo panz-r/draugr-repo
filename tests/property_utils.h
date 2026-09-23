@@ -31,6 +31,10 @@ void  alloc_mock_reset(void);
 void  alloc_mock_set_max_alloc_calls(int);
 void  alloc_mock_set_max_alloc_size(size_t);
 void  alloc_mock_set_alloc_num_to_fail(int);
+/* Pause failures and the fault-attempt ordinal for diagnostic validation.
+ * Live allocation accounting continues. Restore the returned active state. */
+bool  alloc_mock_pause_faults(void);
+void  alloc_mock_restore_faults(bool active);
 int   alloc_mock_get_count(void);
 int   alloc_mock_get_fail_count(void);
 void  alloc_mock_begin_accounting(void);

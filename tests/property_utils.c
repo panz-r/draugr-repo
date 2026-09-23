@@ -9,7 +9,8 @@ static struct {
     size_t fail_size_threshold;
     int fail_count;
     bool active;
-} mock = {-1, 0, -1, false, 0, 0, false};
+    bool paused;
+} mock = {.max_alloc_calls = -1, .alloc_num_to_fail = -1};
 
 #define ALLOC_TRACK_CAPACITY 32768
 typedef struct {
@@ -69,12 +70,25 @@ void alloc_mock_reset(void) {
     mock.fail_size_threshold = SIZE_MAX;
     mock.fail_count = 0;
     mock.active = false;
+    mock.paused = false;
     memset(&allocation_accounting, 0, sizeof(allocation_accounting));
 }
 
 void alloc_mock_set_max_alloc_calls(int n) { mock.max_alloc_calls = n; mock.active = (n > 0); }
 void alloc_mock_set_max_alloc_size(size_t t) { mock.fail_by_size = true; mock.fail_size_threshold = t; mock.active = true; }
 void alloc_mock_set_alloc_num_to_fail(int n) { mock.alloc_num_to_fail = n; mock.active = (n >= 0); }
+bool alloc_mock_pause_faults(void) {
+    assert(!mock.paused);
+    bool previous = mock.active;
+    mock.active = false;
+    mock.paused = true;
+    return previous;
+}
+void alloc_mock_restore_faults(bool active) {
+    assert(mock.paused);
+    mock.paused = false;
+    mock.active = active;
+}
 int  alloc_mock_get_count(void) { return mock.alloc_count; }
 int  alloc_mock_get_fail_count(void) { return mock.fail_count; }
 
@@ -109,7 +123,7 @@ static bool should_fail(size_t size) {
 }
 
 void *__wrap_malloc(size_t size) {
-    mock.alloc_count++;
+    if (!mock.paused) mock.alloc_count++;
     if (should_fail(size)) { mock.fail_count++; return NULL; }
     void *pointer = __real_malloc(size);
     account_add(pointer, size);
@@ -117,7 +131,7 @@ void *__wrap_malloc(size_t size) {
 }
 
 void *__wrap_calloc(size_t nmemb, size_t size) {
-    mock.alloc_count++;
+    if (!mock.paused) mock.alloc_count++;
     size_t total = size != 0 && nmemb > SIZE_MAX / size
         ? SIZE_MAX : nmemb * size;
     if (should_fail(total)) { mock.fail_count++; return NULL; }
@@ -127,7 +141,7 @@ void *__wrap_calloc(size_t nmemb, size_t size) {
 }
 
 void *__wrap_realloc(void *ptr, size_t size) {
-    mock.alloc_count++;
+    if (!mock.paused) mock.alloc_count++;
     if (should_fail(size)) { mock.fail_count++; return NULL; }
     /* The tracking slot survives realloc even when the old pointer does not. */
     alloc_track_entry_t *entry = account_find(ptr);

@@ -3791,58 +3791,6 @@ void ht_dump(const ht_table_t *t, uint64_t hash, size_t count) {
 // High-Level Public API: Invariant Checker
 // ============================================================================
 
-static size_t ht_entry_reference_count(const ht_table_t *t, uint32_t wanted) {
-    size_t count = 0;
-    for (size_t i = 0; i < t->bare.capacity; ++i)
-        if (hpd_live(t->bare.hash_pd[i]) && t->bare.vals[i] == wanted)
-            ++count;
-    for (size_t i = 0; i < t->bare.spill_len; ++i)
-        if (bare_spill_vals_const(&t->bare)[i] == wanted) ++count;
-    for (size_t i = 0; i < t->bare.overflow_len; ++i)
-        if (overflow_vals_const(&t->bare)[i] == wanted) ++count;
-    return count;
-}
-
-static size_t ht_free_list_occurrences(const ht_table_t *t, uint32_t head,
-                                       uint32_t wanted) {
-    size_t count = 0;
-    size_t steps = 0;
-    while (head != VAL_NONE && steps++ <= t->entry_count) {
-        if (head >= t->entry_count) return SIZE_MAX;
-        if (head == wanted) ++count;
-        head = t->entries[head].val_len;
-    }
-    return head == VAL_NONE ? count : SIZE_MAX;
-}
-
-static size_t ht_all_free_occurrences(const ht_table_t *t, uint32_t wanted) {
-    size_t total = ht_free_list_occurrences(t, t->entry_free_head, wanted);
-    if (total == SIZE_MAX || !t->entry_compact) return total;
-    size_t low = ht_free_list_occurrences(
-        t, t->entry_compact->low_free_head, wanted);
-    size_t high = ht_free_list_occurrences(
-        t, t->entry_compact->high_free_head, wanted);
-    if (low == SIZE_MAX || high == SIZE_MAX || total > SIZE_MAX - low ||
-        total + low > SIZE_MAX - high)
-        return SIZE_MAX;
-    return total + low + high;
-}
-
-static const char *ht_check_entries_slow(const ht_table_t *t) {
-    for (uint32_t i = 0; i < t->entry_count; ++i) {
-        size_t refs = ht_entry_reference_count(t, i);
-        size_t frees = ht_all_free_occurrences(t, i);
-        if (frees == SIZE_MAX) return "entry free list is malformed";
-        if (t->entries[i].kv_ptr) {
-            if (refs != 1 || frees != 0)
-                return "live entry is not referenced exactly once";
-        } else if (refs != 0 || frees != 1) {
-            return "free entry is not listed exactly once";
-        }
-    }
-    return NULL;
-}
-
 static const char *ht_mark_free_list(const ht_table_t *t, uint32_t head,
                                      uint8_t *marks, uint32_t lower,
                                      uint32_t upper) {
@@ -3880,10 +3828,7 @@ const char *ht_check_invariants(const ht_table_t *t) {
 
     uint8_t *marks = calloc(t->entry_count ? t->entry_count : 1,
                             sizeof(*marks));
-    if (!marks) {
-        const char *slow_error = ht_check_entries_slow(t);
-        if (slow_error) return slow_error;
-    }
+    if (!marks) return "invariant check unavailable: out of memory";
 
     size_t referenced = 0;
     for (size_t i = 0; i < t->bare.capacity; ++i) {
@@ -3891,27 +3836,27 @@ const char *ht_check_invariants(const ht_table_t *t) {
         uint32_t eidx = t->bare.vals[i];
         if (eidx >= t->entry_count || !t->entries[eidx].kv_ptr)
             { free(marks); return "main slot references an invalid entry"; }
-        if (marks && marks[eidx] != 0)
+        if (marks[eidx] != 0)
             { free(marks); return "entry record has duplicate lane references"; }
-        if (marks) marks[eidx] = 1;
+        marks[eidx] = 1;
         ++referenced;
     }
     for (size_t i = 0; i < t->bare.spill_len; ++i) {
         uint32_t eidx = bare_spill_vals_const(&t->bare)[i];
         if (eidx >= t->entry_count || !t->entries[eidx].kv_ptr)
             { free(marks); return "spill slot references an invalid entry"; }
-        if (marks && marks[eidx] != 0)
+        if (marks[eidx] != 0)
             { free(marks); return "entry record has duplicate lane references"; }
-        if (marks) marks[eidx] = 1;
+        marks[eidx] = 1;
         ++referenced;
     }
     for (size_t i = 0; i < t->bare.overflow_len; ++i) {
         uint32_t eidx = overflow_vals_const(&t->bare)[i];
         if (eidx >= t->entry_count || !t->entries[eidx].kv_ptr)
             { free(marks); return "overflow slot references an invalid entry"; }
-        if (marks && marks[eidx] != 0)
+        if (marks[eidx] != 0)
             { free(marks); return "entry record has duplicate lane references"; }
-        if (marks) marks[eidx] = 1;
+        marks[eidx] = 1;
         ++referenced;
     }
     if (referenced != t->bare.size) {
@@ -3919,30 +3864,25 @@ const char *ht_check_invariants(const ht_table_t *t) {
         return "entry reference count does not match table size";
     }
 
-    if (marks) {
-        const char *error = ht_mark_free_list(
-            t, t->entry_free_head, marks, 0, t->entry_count);
-        if (!error && t->entry_compact) {
-            error = ht_mark_free_list(t, t->entry_compact->low_free_head,
-                                      marks, 0,
-                                      t->entry_compact->target_cap);
-            if (!error)
-                error = ht_mark_free_list(t,
-                                          t->entry_compact->high_free_head,
-                                          marks,
-                                          t->entry_compact->target_cap,
-                                          t->entry_count);
+    const char *error = ht_mark_free_list(
+        t, t->entry_free_head, marks, 0, t->entry_count);
+    if (!error && t->entry_compact) {
+        error = ht_mark_free_list(t, t->entry_compact->low_free_head,
+                                  marks, 0, t->entry_compact->target_cap);
+        if (!error)
+            error = ht_mark_free_list(t, t->entry_compact->high_free_head,
+                                      marks, t->entry_compact->target_cap,
+                                      t->entry_count);
+    }
+    if (error) { free(marks); return error; }
+    for (uint32_t i = 0; i < t->entry_count; ++i) {
+        if (t->entries[i].kv_ptr && marks[i] != 1) {
+            free(marks);
+            return "live entry is not referenced exactly once";
         }
-        if (error) { free(marks); return error; }
-        for (uint32_t i = 0; i < t->entry_count; ++i) {
-            if (t->entries[i].kv_ptr && marks[i] != 1) {
-                free(marks);
-                return "live entry is not referenced exactly once";
-            }
-            if (!t->entries[i].kv_ptr && marks[i] != 2) {
-                free(marks);
-                return "free entry is not listed exactly once";
-            }
+        if (!t->entries[i].kv_ptr && marks[i] != 2) {
+            free(marks);
+            return "free entry is not listed exactly once";
         }
     }
 

@@ -12,6 +12,8 @@
 #include "draugr/ht_cache.h"
 #include "draugr/ht_cache_internal.h"
 
+static const char *check_table_invariants(ht_table_t *t);
+
 /* Scoped to the spill regression; all other wrapped-test calls pass through. */
 static bool count_spill_moves;
 static size_t spill_move_bytes;
@@ -69,7 +71,7 @@ static void test_high_level_duplicate_linear_work(void) {
     /* The duplicate collapse may allocate one cold incremental-compaction
      * state object; it must not allocate per duplicate or rebuild here. */
     assert(alloc_mock_get_count() <= allocations + 1);
-    assert(ht_check_invariants(t) == NULL);
+    assert(check_table_invariants(t) == NULL);
     ht_destroy(t);
 }
 
@@ -97,7 +99,7 @@ static void test_direct_growth_and_empty_reclaim_oom(void) {
     assert(ht_insert_with_hash(high, 2, "k", 1, "v", 1) ==
            HT_INSERT_FAILED);
     assert(ht_size(high) == 0 && high->bare.capacity == 4);
-    assert(ht_check_invariants(high) == NULL);
+    assert(check_table_invariants(high) == NULL);
     ht_destroy(high);
     alloc_mock_end_accounting();
 
@@ -167,7 +169,7 @@ static void test_direct_growth_and_empty_reclaim_oom(void) {
     assert(ht_remove_with_hash(table, 42, "same", 4) == 65);
     assert(ht_size(table) == 0 && table->entry_cap == 64 &&
            table->entries_in_block);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
     ht_destroy(table);
     alloc_mock_end_accounting();
 }
@@ -204,7 +206,7 @@ static void test_high_insert_growth_oom_is_logically_atomic(void) {
            ht_table_block(table) == table_block &&
            table->bare.mutation_epoch == epoch);
     assert(alloc_mock_get_live_bytes() == bytes);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
 
     bool seen[3] = {false};
     do {
@@ -255,7 +257,7 @@ static void test_saturation_maintenance_precedes_failed_rebuild(void) {
     ++bare->tombstone_cnt;
     bare->zombie_cursor = 2;
     assert(bare->tombstone_cnt == 9);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
 
     uint8_t *table_block = ht_table_block(table);
     uint64_t epoch = bare->mutation_epoch;
@@ -274,7 +276,7 @@ static void test_saturation_maintenance_precedes_failed_rebuild(void) {
         assert(found && *found == i);
     }
     assert(!ht_find_with_hash(table, 26, &pending, sizeof(pending), NULL));
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
 
     alloc_mock_set_alloc_num_to_fail(-1);
     ht_destroy(table);
@@ -434,12 +436,12 @@ static void test_empty_directory_reclaim_oom(void) {
     assert(alloc_mock_get_fail_count() == 1 && table->bare.size == 0 &&
            table->bare.capacity == 128 && ht_table_block(table) == table_block &&
            table->bare.shrink_countdown == 0);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
     alloc_mock_set_alloc_num_to_fail(-1);
     assert(ht_insert_with_hash(table, 3, "again", 5, &value,
                                sizeof(value)) == HT_INSERT_OK);
     assert(ht_remove_with_hash(table, 3, "again", 5) == 1);
-    assert(table->bare.capacity == 64 && ht_check_invariants(table) == NULL);
+    assert(table->bare.capacity == 64 && check_table_invariants(table) == NULL);
     ht_destroy(table);
     alloc_mock_end_accounting();
 }
@@ -543,7 +545,7 @@ static void test_spill_partial_repack_oom(void) {
     assert(alloc_mock_get_fail_count() == 1 && table->bare.spill_len == 16 &&
            table->bare.spill_cap == 64 && table->bare.spill_block == spill_block &&
            table->bare.capacity == capacity);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
     alloc_mock_set_alloc_num_to_fail(-1);
     uint32_t retry_key = 48;
     assert(ht_remove_with_hash(table, 0, &retry_key, sizeof(retry_key)) == 1);
@@ -555,7 +557,7 @@ static void test_spill_partial_repack_oom(void) {
                                                    &value_len);
         assert(value && value_len == sizeof(*value) && *value == i);
     }
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
     ht_destroy(table);
     alloc_mock_end_accounting();
 }
@@ -604,7 +606,7 @@ static void test_full_rebuild_external_aux_oom(void) {
         assert(alloc_mock_get_fail_count() == 1);
         assert(memcmp(&before, table, sizeof(before)) == 0);
         assert(alloc_mock_get_live_bytes() == bytes);
-        assert(ht_check_invariants(table) == NULL);
+        assert(check_table_invariants(table) == NULL);
         ht_destroy(table);
         alloc_mock_end_accounting();
     }
@@ -624,9 +626,11 @@ static const char *check_bare_invariants(ht_bare_t *t) {
 
 static const char *check_table_invariants(ht_table_t *t) {
     if (!t) return "NULL table";
+    bool active = alloc_mock_pause_faults();
     const char *err = check_bare_invariants(&t->bare);
-    if (err) return err;
-    return ht_check_invariants(t);
+    if (!err) err = ht_check_invariants(t);
+    alloc_mock_restore_faults(active);
+    return err;
 }
 
 static void verify_table_state(ht_table_t *ht) {
@@ -1810,7 +1814,7 @@ static void test_inc_reports_allocation_failure(void) {
     assert(ht_inc(ht, "counter", 7, 9, &ok) == 0);
     assert(!ok && ht_size(ht) == 0);
     assert(alloc_mock_get_live_bytes() == bytes);
-    assert(ht_check_invariants(ht) == NULL);
+    assert(check_table_invariants(ht) == NULL);
     alloc_mock_set_alloc_num_to_fail(-1);
     assert(ht_inc(ht, "counter", 7, 9, &ok) == 9 && ok);
     ht_destroy(ht);
@@ -1829,7 +1833,7 @@ static void test_inc_reports_allocation_failure(void) {
     const char *value = ht_find(ht, "counter", 7, &value_len);
     assert(value && value_len == 1 && value[0] == 'x');
     assert(ht_size(ht) == 1 && alloc_mock_get_live_bytes() == bytes);
-    assert(ht_check_invariants(ht) == NULL);
+    assert(check_table_invariants(ht) == NULL);
     ht_destroy(ht);
     alloc_mock_end_accounting();
 }
@@ -1857,7 +1861,7 @@ static void test_upsert_replacement_oom_is_atomic(void) {
     assert(found && value_len == sizeof(old_value) - 1 &&
            memcmp(found, old_value, value_len) == 0);
     assert(alloc_mock_get_live_bytes() == bytes);
-    assert(ht_check_invariants(ht) == NULL);
+    assert(check_table_invariants(ht) == NULL);
     alloc_mock_set_alloc_num_to_fail(-1);
     ht_destroy(ht);
     alloc_mock_end_accounting();
@@ -1883,14 +1887,14 @@ static void test_entry_compaction_state_oom(void) {
     assert(alloc_mock_get_fail_count() == 1);
     assert(ht_size(table) == 64 && !table->entry_compact &&
            table->entry_cap == 256);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
 
     alloc_mock_set_alloc_num_to_fail(-1);
     key = 65;
     assert(ht_upsert_with_hash(table, key + 2, &key, sizeof(key), &key,
                                sizeof(key)) == HT_INSERT_UPDATE);
     assert(table->entry_compact);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
 
     /* Finish-time realloc is best-effort: its failure must not fail the
      * mutation or discard the completed index-remapping state. */
@@ -1904,13 +1908,56 @@ static void test_entry_compaction_state_oom(void) {
     assert(alloc_mock_get_fail_count() > failures);
     assert(ht_size(table) == 64 && table->entry_compact &&
            table->entry_cap == 256);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
 
     alloc_mock_set_alloc_num_to_fail(-1);
     assert(ht_upsert_with_hash(table, key + 2, &key, sizeof(key), &key,
                                sizeof(key)) == HT_INSERT_UPDATE);
     assert(!table->entry_compact && table->entry_cap == 128);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
+    ht_destroy(table);
+    alloc_mock_end_accounting();
+}
+
+static void test_checker_oom_is_unavailable(void) {
+    alloc_mock_reset();
+    alloc_mock_begin_accounting();
+    ht_table_t *table = ht_create(NULL, simple_hash, NULL, NULL);
+    assert(table);
+    uint32_t value = 7;
+    assert(ht_insert_with_hash(table, 7, &value, sizeof(value), &value,
+                               sizeof(value)) == HT_INSERT_OK);
+    size_t bytes = alloc_mock_get_live_bytes();
+    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
+    const char *error = ht_check_invariants(table);
+    assert(error && strcmp(error,
+           "invariant check unavailable: out of memory") == 0);
+    assert(alloc_mock_get_fail_count() == 1);
+    assert(alloc_mock_get_live_bytes() == bytes);
+    alloc_mock_set_alloc_num_to_fail(-1);
+    assert(check_table_invariants(table) == NULL);
+    ht_destroy(table);
+    alloc_mock_end_accounting();
+}
+
+static void test_validation_does_not_consume_fault(void) {
+    alloc_mock_reset();
+    alloc_mock_begin_accounting();
+    ht_table_t *table = ht_create(NULL, simple_hash, NULL, NULL);
+    assert(table);
+    int next_attempt = alloc_mock_get_count() + 1;
+    size_t bytes = alloc_mock_get_live_bytes();
+    alloc_mock_set_alloc_num_to_fail(next_attempt);
+    assert(check_table_invariants(table) == NULL);
+    assert(alloc_mock_get_count() == next_attempt - 1);
+    assert(alloc_mock_get_fail_count() == 0);
+    assert(alloc_mock_get_live_bytes() == bytes);
+    assert(ht_insert_with_hash(table, 7, "key", 3, "value", 5) ==
+           HT_INSERT_FAILED);
+    assert(alloc_mock_get_count() == next_attempt);
+    assert(alloc_mock_get_fail_count() == 1 && ht_size(table) == 0);
+    alloc_mock_set_alloc_num_to_fail(-1);
+    assert(check_table_invariants(table) == NULL);
     ht_destroy(table);
     alloc_mock_end_accounting();
 }
@@ -1933,7 +1980,7 @@ static void test_large_directory_spill_clear_destroy(void) {
     assert(ht_size(table) == 0 && bare_spill_is_in_block(&table->bare) &&
            table->entries_in_block);
     assert(alloc_mock_get_live_bytes() == baseline_bytes);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
 
     for (uint32_t key = 0; key < 12; ++key)
         assert(ht_insert_with_hash(table, 0, &key, sizeof(key),
@@ -1958,7 +2005,7 @@ static void test_large_directory_spill_clear_destroy(void) {
     assert(ht_size(table) == 1 && table->bare.spill_len == 1 &&
            table->bare.overflow_len == 0 &&
            table->entry_count > 1024);
-    assert(ht_check_invariants(table) == NULL);
+    assert(check_table_invariants(table) == NULL);
     ht_destroy(table);
     assert(alloc_mock_get_live_allocations() == 0);
     alloc_mock_end_accounting();
@@ -1984,6 +2031,8 @@ int run_ht_oom_tests(void) {
     test_inc_reports_allocation_failure();
     test_upsert_replacement_oom_is_atomic();
     test_entry_compaction_state_oom();
+    test_checker_oom_is_unavailable();
+    test_validation_does_not_consume_fault();
     test_large_directory_spill_clear_destroy();
     printf("Test: OOM tests with state integrity verification\n\n");
 
