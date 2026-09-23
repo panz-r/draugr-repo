@@ -40,12 +40,12 @@ SoA (Structure of Arrays) layout stores hash + probe distance packed into a sing
 
 ## Concurrent Cuckoo HT (htc)
 Concurrent bucketized cuckoo hash table with:
-- Lock-free readers (no shard locks, no allocation in find)
+- Lookups take no shard locks and allocate no memory
 - Per-shard spinlocks for writers (sorted-lock acquisition)
 - BFS displacement with bounded budget
 - Fixed 32-entry stash per shard
 - Epoch-based reclamation (64 thread slots)
-- Seq-guarded bucket snapshots for reader consistency
+- Lookups retry when committed bucket images change during a scan
 - Front cache (128-entry thread-local, ABA-protected by table_id+generation)
 - Seeded placement hashing (identity_hash vs placement_hash split)
 - CBMC formal verification of core semantics (see tests/cbmc_htc_extended.c)

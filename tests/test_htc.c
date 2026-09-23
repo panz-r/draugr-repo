@@ -722,9 +722,9 @@ static void test_no_old_resurrection(void) {
     htc_table_t *t = htc_create(NULL);
 
     assert(htc_insert(t, 42, 100) == HTC_OK);
-    /* Trigger synchronous grow */
+    /* Publish a new generation; the old one remains searchable. */
     htc_grow(t, false);
-    /* Remove from current gen — old gen should be empty (all slots cleared) */
+    /* Remove from whichever generation still owns the record. */
     assert(htc_remove(t, 42) == HTC_OK);
     /* New find must NOT find it (would resurrect from old gen) */
     assert(htc_find(t, 42, NULL) == HTC_ERR_NOT_FOUND);
@@ -815,7 +815,7 @@ static void test_grow_cache_safety(void) {
     uint64_t out;
     assert(htc_find(t, 42, &out) == HTC_OK && out == 100); /* populate front cache */
 
-    htc_grow(t, false); /* synchronous grow */
+    htc_grow(t, false); /* publish the next generation */
 
     /* Front cache should still find it (record is stable) */
     assert(htc_find(t, 42, &out) == HTC_OK && out == 100);
@@ -968,9 +968,8 @@ static void test_lazy_resize_stash_preserve(void)
     assert(htc_resize_start(t, old_buckets * 2));
     assert(htc_debug_checksum(t) == checksum);
 
-    /* The eagerly copied stash entry exists in both generations until the
-     * old generation is retired.  Removal must clear the old reference so
-     * record-index reuse cannot make an unpublished record visible. */
+    /* The source stash remains authoritative until incremental migration.
+     * Removal must not let record-index reuse expose its old slot. */
     assert(htc_remove(t, stashed_hash) == HTC_OK);
     assert(htc_find(t, stashed_hash, NULL) == HTC_ERR_NOT_FOUND);
     assert(htc_insert(t, stashed_hash, stashed_value) == HTC_OK);
@@ -1777,6 +1776,8 @@ static void test_checksum_oracle(void) {
     assert(htc_remove(t, 0) == HTC_OK);
     assert(htc_insert(t, 0, 999) == HTC_OK);
     uint64_t cs2 = htc_debug_checksum(t);
+    /* The second explicit grow waits for the bounded lazy source to drain. */
+    htc_migrate_help(t, UINT32_MAX, UINT32_MAX);
     assert(htc_grow(t, false) == HTC_OK);
     assert(htc_debug_checksum(t) == cs2);
     {
@@ -2236,8 +2237,8 @@ static void test_validation_coverage(void) {
 }
 
 /* ─── Grow failure atomicity (Battery 22 Q7) ──────────────── */
-/* Grow must be all-or-nothing.  We simulate the early-return paths
- * (OOM during allocation) and verify the table remains usable. */
+/* Grow must preserve the logical table. This smoke test accepts an OOM
+ * result but does not inject allocation failures. */
 static void test_grow_failure_atomicity(void) {
     TEST("grow failure atomicity (OOM recovery)");
     htc_table_t *t = htc_create(NULL);
@@ -2257,9 +2258,8 @@ static void test_grow_failure_atomicity(void) {
         /* grow succeeded — checksum should be preserved */
         assert(htc_debug_checksum(t) == cs);
     }
-    /* If grow failed (OOM), state is unchanged because htc_grow
-     * restores t->buckets/t->meta and sets old_gen back to ACTIVE
-     * on failure. */
+    /* A failed candidate was never published, so the old generation
+     * remains current and writable. */
 
     /* All entries still findable */
     for (int i = 0; i < 30; i++) {
@@ -2633,18 +2633,16 @@ static void test_model_conformance(void) {
 
 /* ─── Battery 27 tests ───────────────────────────────────────── */
 
-/* Test that every allocation failure point in htc_grow is handled
- * atomically: failed grow leaves abstract state and all entries unchanged.
- * (Battery 27 §13: grow failure injection at all allocation points) */
-static void test_grow_allocation_failure(void) {
-    TEST("grow allocation failure atomicity (all OOM points)");
-    /* Create a table with 2 buckets, 8 slots — small enough that
-     * htc_grow will try to allocate multiple blocks. */
+/* Growth preserves the logical contents whether it publishes a generation
+ * or returns an allocation error. This is not an allocation fault campaign. */
+static void test_grow_outcome_content(void) {
+    TEST("grow outcome preserves logical content");
+    /* Small geometry exercises generation allocation and publication. */
     htc_config_t cfg = {2, 0.99, 0, HTC_CFG_DISABLE_FRONT_CACHE};
     htc_table_t *t = htc_create(&cfg);
     assert(t);
 
-    /* Insert enough entries to trigger rehash (which calls htc_grow) */
+    /* Insert enough entries to exercise growth. */
     for (int i = 0; i < 10; i++)
         assert(htc_insert(t, (uint64_t)i, (uint64_t)i) == HTC_OK);
     uint64_t cs = htc_debug_checksum(t);
@@ -2771,7 +2769,7 @@ int run_htc_phase1_tests(void) {
     test_poison_on_free();
     /* Cross-generation delete during migration */
     test_migration_crossgen_delete();
-    /* No old-gen resurrection after synchronous grow */
+    /* No old-generation resurrection after incremental growth */
     test_no_old_resurrection();
     /* Front cache delete race (flags ordering) */
     test_front_cache_delete_race();
@@ -2874,8 +2872,8 @@ int run_htc_phase1_tests(void) {
     test_stash_live_count();
     /* Model conformance */
     test_model_conformance();
-    /* Battery 27: grow allocation failure atomicity */
-    test_grow_allocation_failure();
+    /* Battery 27: growth content preservation */
+    test_grow_outcome_content();
     /* Battery 27: retire synchronous-fallback on malloc failure */
     test_retire_failure_quarantines();
     /* Spec-drift tripwire: key constants (Battery 16 Q30) */

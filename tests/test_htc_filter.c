@@ -27,7 +27,30 @@ static void *worker(void *arg) {
     return NULL;
 }
 
+/* Exercise the exact callback type used by the table for each adapter. */
+static void check_lookup(htc_amq_filter_t amq) {
+    assert(amq.filter);
+    assert(amq.insert(amq.filter, 42));
+    assert(amq.lookup(amq.filter, 42));
+}
+
+static void test_adapters(void) {
+    cuckoo_filter_t *cf = cuckoo_filter_create(128, 4, 10, 200);
+    vacuum_filter_t *vf = vacuum_filter_create(128, 4, 10, 200);
+    rsqf_filter_t *rf = rsqf_filter_create(128, 10);
+    cqf_filter_t *qf = cqf_filter_create(128, 10);
+    check_lookup(htc_amq_cuckoo(cf));
+    check_lookup(htc_amq_vacuum(vf));
+    check_lookup(htc_amq_rsqf(rf));
+    check_lookup(htc_amq_cqf(qf));
+    cuckoo_filter_destroy(cf);
+    vacuum_filter_destroy(vf);
+    rsqf_filter_destroy(rf);
+    cqf_filter_destroy(qf);
+}
+
 int main(void) {
+    test_adapters();
     setvbuf(stdout, NULL, _IONBF, 0);
     htc_config_t cfg = {64, 0.75, 0, HTC_CFG_DISABLE_FRONT_CACHE};
     htc_table_t *t = htc_create(&cfg);

@@ -69,24 +69,38 @@ static inline bool draugr_alignment_valid(size_t alignment) {
     return alignment != 0 && (alignment & (alignment - 1)) == 0;
 }
 
+/* Exact malloc request made by draugr_malloc_aligned_calloc, not the
+ * allocator's internal usable size. */
+static inline bool draugr_malloc_aligned_size(size_t count,
+                                               size_t element_size,
+                                               size_t alignment,
+                                               size_t *out) {
+    if (!out || count == 0 || element_size == 0 ||
+        !draugr_alignment_valid(alignment) ||
+        count > SIZE_MAX / element_size)
+        return false;
+    if (alignment < _Alignof(draugr_aligned_allocation_t))
+        alignment = _Alignof(draugr_aligned_allocation_t);
+    size_t payload = count * element_size;
+    if (payload > SIZE_MAX - sizeof(draugr_aligned_allocation_t) ||
+        payload + sizeof(draugr_aligned_allocation_t) >
+            SIZE_MAX - (alignment - 1))
+        return false;
+    *out = payload + sizeof(draugr_aligned_allocation_t) + alignment - 1;
+    return true;
+}
+
 static inline void *draugr_malloc_aligned_calloc(size_t count,
                                                   size_t element_size,
                                                   size_t alignment) {
-    if (count == 0 || element_size == 0 ||
-        !draugr_alignment_valid(alignment) ||
-        count > SIZE_MAX / element_size)
-        return NULL;
+    size_t raw_size;
+    if (!draugr_malloc_aligned_size(count, element_size, alignment,
+                                    &raw_size)) return NULL;
 
     if (alignment < _Alignof(draugr_aligned_allocation_t))
         alignment = _Alignof(draugr_aligned_allocation_t);
 
     size_t payload_size = count * element_size;
-    if (payload_size > SIZE_MAX - sizeof(draugr_aligned_allocation_t))
-        return NULL;
-    size_t with_header = payload_size + sizeof(draugr_aligned_allocation_t);
-    if (with_header > SIZE_MAX - (alignment - 1)) return NULL;
-
-    size_t raw_size = with_header + alignment - 1;
     void *raw = malloc(raw_size);
     if (!raw) return NULL;
 

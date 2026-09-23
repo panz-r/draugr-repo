@@ -2,7 +2,7 @@
  * test_fault_injection.c — Fault injection tests for htc and ht
  *
  * Battery coverage:
- *   M4: htc_epoch_retire_custom_oom  (retire node malloc fail → retain owner)
+ *   M4: htc_epoch_retire_custom_oom  (retire node malloc fail → caller retains owner)
  *   A1: htc_grow_bitmap_oom          (calloc fail during grow → clean recovery)
  *   A2: ht_bare_repack_oom           (calloc fail during resize → table unchanged)
  *   A3: htc_arena_alloc_block_oom    (calloc fail for arena block → ERR_OOM)
@@ -14,6 +14,7 @@
 #include "property_utils.h"
 #include "draugr/htc.h"
 #include "draugr/htc_kv.h"
+#include "draugr/htc_internal.h"
 
 /* ─── Helpers ────────────────────────────────────────────────────── */
 
@@ -21,53 +22,30 @@ static uint64_t hash_seq(int i) {
     return (uint64_t)i * 0x9e3779b97f4a7c15ULL;
 }
 
-/* ─── M4: htc_epoch_retire_custom OOM ──────────────────────────────
- * Insert one entry, remove it while the retire-node malloc fails.
- * The removed entry remains owned by the tracking list until destroy.
- * LeakSanitizer verifies that the retained ownership is reclaimed. */
+/* ─── M4: retirement metadata OOM ──────────────────────────────────
+ * The retired object remains caller-owned when the retire node cannot
+ * be allocated. KV no longer uses custom retirement: its stripe lock
+ * protects group ownership and removes entries synchronously. */
+
+static void test_retire_callback(void *ctx) { (void)ctx; }
 
 static void test_m4_retire_custom_oom(void) {
-    printf("  M4: htc_epoch_retire_custom OOM retention ... ");
-
-    for (int attempt = 0; attempt < 200; attempt++) {
-        alloc_mock_reset();
-        htc_kv_t *kv = htc_kv_create(NULL);
-        if (!kv) continue;
-
-        char kbuf[32], vbuf[32];
-        snprintf(kbuf, sizeof(kbuf), "key-%08x", 42u);
-        snprintf(vbuf, sizeof(vbuf), "val-%08x", 42u);
-        if (!htc_kv_insert_copy(kv, kbuf, strlen(kbuf)+1,
-                                 vbuf, strlen(vbuf)+1)) {
-            alloc_mock_reset();
-            htc_kv_destroy(kv);
-            continue;
-        }
-
-        /* Set up to fail the Nth allocation after setup */
-        int setup_count = alloc_mock_get_count();
-        alloc_mock_set_alloc_num_to_fail(setup_count + 1 + attempt);
-
-        bool removed = htc_kv_remove(kv, kbuf, strlen(kbuf)+1);
-        alloc_mock_reset();
-
-        if (!removed) {
-            /* The targeted alloc wasn't the retire node or remove failed
-             * for another reason — clean up and try next offset */
-            htc_kv_destroy(kv);
-            continue;
-        }
-
-        /* Logical removal succeeds even when deferred-retirement metadata
-         * cannot be allocated.  The entry remains list-owned until destroy. */
-        size_t vlen = sizeof(vbuf);
-        assert(!htc_kv_find(kv, kbuf, strlen(kbuf)+1, vbuf, &vlen));
-        htc_kv_destroy(kv);
-        printf("PASS (fail_at=%d)\n", setup_count + 1 + attempt);
-        return;
-    }
-    printf("FAIL (could not trigger retire node OOM)\n");
-    assert(0);
+    printf("  M4: htc_epoch_retire_custom OOM ownership ... ");
+    alloc_mock_reset();
+    htc_table_t *table = htc_create(NULL);
+    assert(table);
+    int *object = malloc(sizeof(*object));
+    assert(object);
+    *object = 42;
+    int next_alloc = alloc_mock_get_count() + 1;
+    alloc_mock_set_alloc_num_to_fail(next_alloc);
+    assert(!htc_epoch_retire_custom(table->epoch, test_retire_callback,
+                                    object));
+    alloc_mock_reset();
+    assert(*object == 42);
+    free(object);
+    htc_destroy(table);
+    printf("PASS\n");
 }
 
 /* ─── A1: htc_grow bitmap OOM ─────────────────────────────────────

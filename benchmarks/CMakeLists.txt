@@ -10,6 +10,13 @@ dr_add_benchmark(bench_htc
     LINK_OPTS "-lpthread"
 )
 
+if(BUILD_TESTS)
+    add_test(NAME htc_benchmark_protocol
+        COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:bench_htc>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_htc_benchmark.cmake)
+    set_tests_properties(htc_benchmark_protocol PROPERTIES LABELS "htc;unit-fast")
+endif()
+
 # E-CRD microbenchmarks and deterministic policy workloads. E-CRD is not
 # compared with ht_cache/LRU because their contracts and invariants differ.
 dr_add_benchmark(bench_ecrd

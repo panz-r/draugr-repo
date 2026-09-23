@@ -11,7 +11,8 @@
  * Usage:
  *   cuckoo_filter_t *cf = cuckoo_filter_create(...);
  *   htc_filter_t *hf = htc_filter_create(htc_amq_cuckoo(cf));
- *   htc_set_filter(t, htc_amq_htc_filter(hf));
+ *   htc_amq_filter_t amq = htc_amq_htc_filter(hf);
+ *   htc_set_filter(t, &amq);
  */
 
 #include "draugr/htc.h"

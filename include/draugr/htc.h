@@ -42,9 +42,10 @@ typedef enum {
     HTC_ERR_DUPLICATE    = 1,  /* key already exists */
     HTC_ERR_NOT_FOUND    = 2,  /* key not present */
     HTC_ERR_OOM          = 3,  /* allocation failure */
-    HTC_ERR_PATHOLOGICAL = 4,  /* adversarial hash — too many retries/grows */
+    HTC_ERR_PATHOLOGICAL = 4,  /* retry limit or three live generations block growth */
     HTC_ERR_THREAD_LIMIT = 5,  /* max threads exceeded (epoch slot exhaustion) */
     HTC_ERR_BAD_CONFIG   = 6,  /* invalid configuration parameter */
+    HTC_ERR_SYNC         = 7,  /* KV synchronization primitive failed */
 } htc_error_t;
 
 /*
@@ -55,19 +56,25 @@ typedef enum {
  *
  * Operations guarantee:
  *   insert(H,V):  returns HTC_OK or HTC_ERR_DUPLICATE / HTC_ERR_OOM /
- *                 HTC_ERR_PATHOLOGICAL.  Never replaces existing H.
- *   upsert(H,V):  returns HTC_OK or HTC_ERR_OOM / HTC_ERR_PATHOLOGICAL.
+ *                 HTC_ERR_PATHOLOGICAL / HTC_ERR_THREAD_LIMIT.
+ *                 Never replaces existing H.
+ *   upsert(H,V):  returns HTC_OK or HTC_ERR_OOM / HTC_ERR_PATHOLOGICAL /
+ *                 HTC_ERR_THREAD_LIMIT.
  *                 Leaves exactly one logical entry for H.
- *   update(H,V):  returns HTC_OK or HTC_ERR_NOT_FOUND.
+ *   update(H,V):  returns HTC_OK or HTC_ERR_NOT_FOUND / HTC_ERR_OOM /
+ *                 HTC_ERR_THREAD_LIMIT.
  *                 Atomically updates value at declared linearization point
  *                 (RELEASE store to user_value).
- *   find(H):      returns HTC_OK with value, or HTC_ERR_NOT_FOUND.
- *   remove(H):    returns HTC_OK or HTC_ERR_NOT_FOUND.
+ *   find(H):      returns HTC_OK with value, or HTC_ERR_NOT_FOUND /
+ *                 HTC_ERR_OOM / HTC_ERR_THREAD_LIMIT.
+ *   remove(H):    returns HTC_OK or HTC_ERR_NOT_FOUND / HTC_ERR_OOM /
+ *                 HTC_ERR_THREAD_LIMIT.
  *                 Delete linearizes at flags=DELETED (RELEASE store).
  *                 All find paths check flags before returning.
  *
  * Thread safety: fully concurrent readers + writers.
- *   Readers are lock-free (seq validation, no shard locks).
+ *   Lookups read committed bucket images without taking shard locks.
+ *   Concurrent changes can force retries.
  *   Writers serialize via per-shard spinlocks (ascending shard ID order).
  *
  * Memory model:
@@ -124,10 +131,10 @@ typedef enum {
  *    pressure may accumulate until destroy.
  *
  * 5. PATHOLOGICAL vs OOM:
- *    htc_insert returns HTC_ERR_PATHOLOGICAL after 4 failed
- *    grow/reseed attempts.  This means the table could not find a
- *    valid placement within configured budgets.  Prior successful
- *    inserts remain findable.  Distinguished from OOM.
+ *    htc_insert returns HTC_ERR_PATHOLOGICAL when it exhausts its
+ *    four attempts or three live generations prevent further growth.
+ *    A generation change can consume an attempt before placement.
+ *    Allocation failure returns HTC_ERR_OOM.
  *
  * 6. Reseed changes placement for all entries.
  *    This is intentional: reseed redistributes across the key space.
@@ -170,22 +177,26 @@ typedef enum {
  *
  * ─── Progress guarantees (Battery 21 Q26) ────────────────────────
  *
- *   find:         lock-free (no shard locks, no allocation).
- *                 Readers may spin on bucket seq busy if a writer
- *                 stalls between seq_begin and seq_end.
+ *   find:         takes no shard locks and allocates no memory. It may
+ *                 retry when a committed image changes. There is no
+ *                 formal lock-free progress guarantee.
  *
- *   insert:       blocking (acquires up to 2 shard locks).
+ *   insert:       blocking. Ordinary placement locks up to two shards.
+ *                 BFS relocation can lock additional shards along the
+ *                 path, and growth can lock all shards.
  *                 BFS, stash, and grow paths bounded by config
  *                 (HTC_BFS_BUCKET_BUDGET, HTC_STASH_MAX, 4 max grows).
  *
- *   remove:       blocking (acquires up to 2 shard locks, no grow).
+ *   remove:       blocking. Checks for older generations under grow_lock.
+ *                 Locks up to two shards for a single generation or all
+ *                 shards under grow_lock during migration. Never grows.
  *
- *   update:       lock-free (no locks, no allocation, no structural
- *                 mutation).  May race with concurrent remove (finds
- *                 slot deleted -> returns HTC_ERR_NOT_FOUND).
+ *   update:       takes no shard lock or allocation and does not mutate
+ *                 structure. Its record claim is nonblocking; bucket-seq
+ *                 scans can wait for a paused structural writer.
  *
- *   upsert:       blocking if insert required, lock-free if update
- *                 only (delegates to htc_place_entry under shard locks).
+ *   upsert:       blocking if insertion is required; its update path may
+ *                 wait for a paused structural writer during bucket scans.
  *
  *   grow:         blocking (acquires grow_lock, then all shard locks).
  *                 Waits for in-flight writers to drain after freeze.
@@ -199,6 +210,8 @@ typedef enum {
 htc_table_t *htc_create(const htc_config_t *cfg);
 htc_table_t *htc_create_with_arena(const htc_config_t *cfg, struct arena *arena);
 void         htc_destroy(htc_table_t *t);
+/* Quiescent-only, like destroy: no active, queued, or concurrent calls.
+ * Retains current capacity; invalidates cached records. */
 void         htc_clear(htc_table_t *t);
 
 htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value);
@@ -211,8 +224,12 @@ htc_error_t htc_remove(htc_table_t *t, uint64_t hash);
 
 size_t htc_size(const htc_table_t *t);
 
-/* Optional AMQ filter (spec §25). Attach a filter for negative lookup
- * acceleration. The filter is NOT owned by the table — caller must
+/* Optional AMQ filter (spec §25). Attach/detach only while quiescent.
+ * Negatives can prune only when attached to an empty table and every later
+ * insertion succeeds in the AMQ. A failed callback disables pruning;
+ * normal table lookup remains authoritative. Deletions leave harmless stale
+ * positives in the AMQ. Concurrent callbacks must be thread-safe (use
+ * htc_filter_t for a nonconcurrent filter). The filter is caller-owned;
  * destroy it after htc_destroy. Pass NULL to detach. */
 void        htc_set_filter(htc_table_t *t, const htc_amq_filter_t *amq);
 const htc_amq_filter_t *htc_get_filter(const htc_table_t *t);
@@ -226,13 +243,16 @@ const htc_amq_filter_t *htc_get_filter(const htc_table_t *t);
 static inline bool htc_amq_cuckoo_insert(void *cf, uint64_t h) {
     return cuckoo_filter_insert((cuckoo_filter_t *)cf, h) == CUCKOO_OK;
 }
+static inline bool htc_amq_cuckoo_lookup(void *filter, uint64_t h) {
+    return cuckoo_filter_lookup((const cuckoo_filter_t *)filter, h);
+}
 static inline bool htc_amq_cuckoo_delete(void *cf, uint64_t h) {
     return cuckoo_filter_delete((cuckoo_filter_t *)cf, h) == CUCKOO_OK;
 }
 static inline htc_amq_filter_t htc_amq_cuckoo(cuckoo_filter_t *cf) {
     htc_amq_filter_t f = { .filter = cf,
         .insert = htc_amq_cuckoo_insert,
-        .lookup = (bool (*)(void *, uint64_t))cuckoo_filter_lookup,
+        .lookup = htc_amq_cuckoo_lookup,
         .delete = htc_amq_cuckoo_delete };
     return f;
 }
@@ -240,13 +260,16 @@ static inline htc_amq_filter_t htc_amq_cuckoo(cuckoo_filter_t *cf) {
 static inline bool htc_amq_vacuum_insert(void *vf, uint64_t h) {
     return vacuum_filter_insert((vacuum_filter_t *)vf, h) == VACUUM_OK;
 }
+static inline bool htc_amq_vacuum_lookup(void *filter, uint64_t h) {
+    return vacuum_filter_lookup((const vacuum_filter_t *)filter, h);
+}
 static inline bool htc_amq_vacuum_delete(void *vf, uint64_t h) {
     return vacuum_filter_delete((vacuum_filter_t *)vf, h) == VACUUM_OK;
 }
 static inline htc_amq_filter_t htc_amq_vacuum(vacuum_filter_t *vf) {
     htc_amq_filter_t f = { .filter = vf,
         .insert = htc_amq_vacuum_insert,
-        .lookup = (bool (*)(void *, uint64_t))vacuum_filter_lookup,
+        .lookup = htc_amq_vacuum_lookup,
         .delete = htc_amq_vacuum_delete };
     return f;
 }
@@ -254,13 +277,16 @@ static inline htc_amq_filter_t htc_amq_vacuum(vacuum_filter_t *vf) {
 static inline bool htc_amq_rsqf_insert(void *rf, uint64_t h) {
     return rsqf_filter_insert((rsqf_filter_t *)rf, h) == RSQF_OK;
 }
+static inline bool htc_amq_rsqf_lookup(void *filter, uint64_t h) {
+    return rsqf_filter_lookup((const rsqf_filter_t *)filter, h);
+}
 static inline bool htc_amq_rsqf_delete(void *rf, uint64_t h) {
     return rsqf_filter_delete((rsqf_filter_t *)rf, h) == RSQF_OK;
 }
 static inline htc_amq_filter_t htc_amq_rsqf(rsqf_filter_t *rf) {
     htc_amq_filter_t f = { .filter = rf,
         .insert = htc_amq_rsqf_insert,
-        .lookup = (bool (*)(void *, uint64_t))rsqf_filter_lookup,
+        .lookup = htc_amq_rsqf_lookup,
         .delete = htc_amq_rsqf_delete };
     return f;
 }
@@ -268,13 +294,16 @@ static inline htc_amq_filter_t htc_amq_rsqf(rsqf_filter_t *rf) {
 static inline bool htc_amq_cqf_insert(void *cf, uint64_t h) {
     return cqf_filter_insert((cqf_filter_t *)cf, h) == CQF_OK;
 }
+static inline bool htc_amq_cqf_lookup(void *filter, uint64_t h) {
+    return cqf_filter_lookup((const cqf_filter_t *)filter, h);
+}
 static inline bool htc_amq_cqf_delete(void *cf, uint64_t h) {
     return cqf_filter_delete((cqf_filter_t *)cf, h) == CQF_OK;
 }
 static inline htc_amq_filter_t htc_amq_cqf(cqf_filter_t *cf) {
     htc_amq_filter_t f = { .filter = cf,
         .insert = htc_amq_cqf_insert,
-        .lookup = (bool (*)(void *, uint64_t))cqf_filter_lookup,
+        .lookup = htc_amq_cqf_lookup,
         .delete = htc_amq_cqf_delete };
     return f;
 }

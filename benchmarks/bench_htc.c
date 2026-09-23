@@ -4,17 +4,23 @@
  * Usage: ./bench_htc [options]
  *   -t N        thread count (default 1)
  *   -n N        operations per thread (default 100000)
- *   -b N        initial buckets (default 64)
- *   -l FLOAT    max load factor (default 0.75)
-  *   -m MIX      operation mix: read, balanced, write, insert-nogrow, insert-withgrow, neg, pureneg, mixednogrow (default balanced)
- *   -k DIST     key distribution: seq, random (default seq)
- *   -f          enable cuckoo filter (default off)
- *   -c FLOAT    negative lookup fraction for 'neg' mix (default 0.5)
+ *   -b N        minimum buckets (default 64)
+ *   -l FLOAT    growth threshold in records per bucket (default 0.75)
+ *   -m MIX      r read, b balanced (default), w write, i insert-nogrow,
+ *               j insert-withgrow, n neg, p pureneg, g mixednogrow
+ *   -k DIST     s seq (default), r random
+ *   -f          enable synchronized cuckoo filter
+ *   -c FLOAT    miss fraction for 'neg', rounded to nearest whole miss
+ *               across all threads (default 0.5)
  *
  * Output: tab-separated columns for easy import into spreadsheets.
  */
 
-#include "draugr/htc.h"
+#include "draugr/htc_internal.h"
+#include "draugr/htc_filter.h"
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,9 +34,10 @@ static int    opt_threads    = 1;
 static int    opt_ops        = 100000;
 static int    opt_buckets    = 64;
 static double opt_load       = 0.75;
-static char   opt_mix        = 'b'; /* r=read, b=balanced, w=write, n=neg */
+static char   opt_mix        = 'b';
 static char   opt_key        = 's'; /* s=seq, r=random */
 static int    opt_filter     = 0;
+static size_t warmup;
 static double opt_neg_frac   = 0.5;
 
 /* ─── Timer ─────────────────────────────────────────────────── */
@@ -47,9 +54,15 @@ typedef struct {
     int          ops;
     double       elapsed;
     uint64_t     seed;
+    size_t       inserted;
+    size_t       removed;
+    uint32_t     miss_target;
+    uint32_t     misses;
+    htc_error_t  error;
+    bool         unexpected_hit;
 } worker_t;
 
-static uint64_t hash_seq(int i) {
+static uint64_t hash_seq(uint64_t i) {
     return (uint64_t)i * 0x9e3779b97f4a7c15ULL;
 }
 
@@ -64,104 +77,93 @@ static uint64_t xorshift64(uint64_t *s) {
 }
 
 /* ─── Worker functions ──────────────────────────────────────── */
+/* The warmup, absent probes and each worker's mutations draw disjoint
+ * ordinals. Both mappings are permutations of the 64-bit domain. */
+static uint64_t key(uint64_t i) {
+    if (opt_key == 's') return hash_seq(i);
+    i ^= i >> 30;
+    i *= UINT64_C(0xbf58476d1ce4e5b9);
+    i ^= i >> 27;
+    i *= UINT64_C(0x94d049bb133111eb);
+    return i ^ (i >> 31);
+}
+
+static uint64_t ordinal(const worker_t *w, int i) {
+    return warmup + (uint64_t)w->id * w->ops + i;
+}
+
+static void insert(worker_t *w, uint64_t h) {
+    w->error = htc_insert(w->t, h, h >> 1);
+    if (w->error == HTC_OK) w->inserted++;
+}
+
+static void find(worker_t *w, uint64_t h, bool present) {
+    uint64_t out;
+    htc_error_t status = htc_find(w->t, h, &out);
+    if (status == HTC_ERR_NOT_FOUND) w->misses++;
+    if (status == HTC_OK && !present) w->unexpected_hit = true;
+    else if (status != (present ? HTC_OK : HTC_ERR_NOT_FOUND)) w->error = status;
+}
+
 static void worker_read(worker_t *w) {
-    for (int i = 0; i < w->ops; i++) {
-        uint64_t h = (opt_key == 'r')
-            ? xorshift64(&w->seed) : hash_seq((int)(w->seed + i));
-        uint64_t out;
-        htc_find(w->t, h, &out);
-    }
+    for (int i = 0; i < w->ops && !w->error; i++)
+        find(w, key((size_t)i % warmup), true);
 }
 
 static void worker_balanced(worker_t *w) {
-    for (int i = 0; i < w->ops; i++) {
-        uint64_t h = (opt_key == 'r')
-            ? xorshift64(&w->seed) : hash_seq((int)(w->seed + i));
-        int op = i & 3;
-        if (op == 0) htc_insert(w->t, h, h >> 1);
-        else if (op == 1) { uint64_t out; htc_find(w->t, h, &out); }
-        else if (op == 2) htc_upsert(w->t, h, h >> 1);
-        else htc_remove(w->t, h);
-    }
-}
-
-static void worker_write(worker_t *w) {
-    for (int i = 0; i < w->ops; i++) {
-        uint64_t h = (opt_key == 'r')
-            ? xorshift64(&w->seed) : hash_seq((int)(w->seed + i));
-        htc_insert(w->t, h, h >> 1);
-    }
-}
-
-static void worker_neg(worker_t *w) {
-    int neg_interval = (int)(1.0 / opt_neg_frac);
-    for (int i = 0; i < w->ops; i++) {
-        uint64_t h = (opt_key == 'r')
-            ? xorshift64(&w->seed) : hash_seq((int)(w->seed + i));
-        if (i % neg_interval == 0) {
-            htc_insert(w->t, h, h >> 1);
-        } else {
-            uint64_t out;
-            htc_find(w->t, h, &out);
+    for (int i = 0; i < w->ops && !w->error; i++) {
+        uint64_t h = key(ordinal(w, i & ~3));
+        switch (i & 3) {
+        case 0: insert(w, h); break;
+        case 1: find(w, h, true); break;
+        case 2: w->error = htc_upsert(w->t, h, h >> 1); break;
+        case 3:
+            w->error = htc_remove(w->t, h);
+            if (!w->error) w->removed++;
+            break;
         }
     }
 }
 
-/* Pure negative find microbench: table pre-filled, no inserts during test.
- * Uses hashes guaranteed to be absent (high range) for negative lookups. */
-static void worker_pure_neg(worker_t *w) {
-    uint64_t base = (uint64_t)w->id * 10000000ULL + 100000000ULL;
-    for (int i = 0; i < w->ops; i++) {
-        uint64_t h = base + (opt_key == 'r' ? xorshift64(&w->seed) : (uint64_t)i);
-        uint64_t out;
-        htc_find(w->t, h, &out);
+static void worker_write(worker_t *w) {
+    for (int i = 0; i < w->ops && !w->error; i++)
+        insert(w, key(ordinal(w, i)));
+}
+
+static void worker_neg(worker_t *w) {
+    /* Distribute exactly miss_target misses over this worker's operations.
+     * Both terms in the sum are bounded by INT_MAX. */
+    uint32_t credit = 0;
+    for (int i = 0; i < w->ops && !w->error; i++) {
+        credit += w->miss_target;
+        bool miss = credit >= (uint32_t)w->ops;
+        if (miss) credit -= (uint32_t)w->ops;
+        find(w, key(miss ? ordinal(w, i) : (size_t)i % warmup), !miss);
     }
 }
 
-/* Insert-no-grow: table pre-sized with slack so no grow occurs during timed
- * section.  Pure inserts into reserved capacity. */
-static void worker_insert_nogrow(worker_t *w) {
-    uint64_t base = (uint64_t)w->id * 10000000ULL + 300000000ULL;
-    for (int i = 0; i < w->ops; i++) {
-        uint64_t h = base + (opt_key == 'r' ? xorshift64(&w->seed) : (uint64_t)i);
-        htc_error_t r = htc_insert(w->t, h, h >> 1);
-        (void)r;
-    }
-}
-
-/* Insert-with-grow: starts near load threshold (using reduced warmup),
- * then inserts to intentionally trigger grow/reseed during timed region. */
-static void worker_insert_withgrow(worker_t *w) {
-    uint64_t base = (uint64_t)w->id * 10000000ULL + 400000000ULL;
-    for (int i = 0; i < w->ops; i++) {
-        uint64_t h = base + (opt_key == 'r' ? xorshift64(&w->seed) : (uint64_t)i);
-        htc_error_t r = htc_insert(w->t, h, h >> 1);
-        (void)r;
-    }
-}
-
-/* Mixed no-grow benchmark: table pre-sized with slack, no growth during timed
- * section.  ~80% successful find, ~15% negative find, ~5% insert/remove.
- * Uses a separate hash range for inserts to stay within slack capacity. */
+/* Each worker owns at most one extra live record. Alternate insertion
+ * and removal on that record, keeping the lookup population immutable. */
 static void worker_mixed_nogrow(worker_t *w) {
-    uint64_t insert_base = (uint64_t)w->id * 1000000ULL + 200000000ULL;
-    uint64_t find_base   = (uint64_t)w->id * 1000000ULL;
-    int      insert_pos  = 0;
-    for (int i = 0; i < w->ops; i++) {
-        int r = (int)(xorshift64(&w->seed) & 63);  /* 0..63 */
+    uint64_t extra = 0;
+    bool live = false;
+    for (int i = 0; i < w->ops && !w->error; i++) {
+        unsigned r = xorshift64(&w->seed) % 100;
         if (r < 5) {
-            /* 5/64 ≈ 8% insert or remove */
-            uint64_t h = insert_base + (uint64_t)(insert_pos++);
-            if (r < 3)
-                htc_insert(w->t, h, h >> 1);
-            else
-                htc_remove(w->t, h);
+            if (live) {
+                w->error = htc_remove(w->t, extra);
+                if (!w->error) w->removed++;
+            } else {
+                /* AMQ deletions leave stale positives. Use a fresh key
+                 * so they do not fill the same two cuckoo buckets. */
+                extra = key(ordinal(w, i));
+                insert(w, extra);
+            }
+            live = !live;
+        } else if (r < 20) {
+            find(w, key(UINT64_MAX - ordinal(w, i)), false);
         } else {
-            uint64_t h = find_base + (uint64_t)((xorshift64(&w->seed)) % (uint64_t)w->ops);
-            if (h < insert_base)
-                h += insert_base;
-            uint64_t out;
-            htc_find(w->t, h, &out);
+            find(w, key(xorshift64(&w->seed) % warmup), true);
         }
     }
 }
@@ -173,80 +175,195 @@ static void *worker_run(void *arg) {
     switch (opt_mix) {
     case 'r': worker_read(w); break;
     case 'b': worker_balanced(w); break;
-    case 'w': worker_write(w); break;
-    case 'i': worker_insert_nogrow(w); break;
-    case 'j': worker_insert_withgrow(w); break;
-    case 'n': worker_neg(w); break;
-    case 'p': worker_pure_neg(w); break;
+    case 'w': case 'i': case 'j': worker_write(w); break;
+    case 'n': case 'p': worker_neg(w); break;
     case 'g': worker_mixed_nogrow(w); break;
     }
     w->elapsed = now_us() - t0;
     return NULL;
 }
 
-/* ─── Main ──────────────────────────────────────────────────── */
-int main(int argc, char **argv) {
-    setvbuf(stdout, NULL, _IONBF, 0);
-
-    /* Parse options */
+static bool parse_options(int argc, char **argv) {
+    static const struct { const char *name; char code; } mixes[] = {
+        {"read", 'r'}, {"balanced", 'b'}, {"write", 'w'},
+        {"insert-nogrow", 'i'}, {"insert-withgrow", 'j'},
+        {"neg", 'n'}, {"pureneg", 'p'}, {"mixednogrow", 'g'},
+        {"insertnogrow", 'i'}, {"insertwithgrow", 'j'}
+    };
     for (int i = 1; i < argc; i++) {
-        if (argv[i][0] != '-') continue;
-        switch (argv[i][1]) {
-        case 't': opt_threads = atoi(argv[++i]); break;
-        case 'n': opt_ops = atoi(argv[++i]); break;
-        case 'b': opt_buckets = atoi(argv[++i]); break;
-        case 'l': opt_load = atof(argv[++i]); break;
-        case 'm': opt_mix = argv[++i][0]; break;
-        case 'k': opt_key = argv[++i][0]; break;
-        case 'f': opt_filter = 1; break;
-        case 'c': opt_neg_frac = atof(argv[++i]); break;
+        const char *option = argv[i];
+        if (!strcmp(option, "-f")) { opt_filter = 1; continue; }
+        if (option[0] != '-' || !option[1] || option[2] || ++i == argc)
+            return false;
+        const char *arg = argv[i];
+        char *end;
+        errno = 0;
+        switch (option[1]) {
+        case 't': case 'n': case 'b': {
+            long v = strtol(arg, &end, 10);
+            if (errno || *end || v <= 0 || v > INT_MAX) return false;
+            if (option[1] == 't') opt_threads = (int)v;
+            if (option[1] == 'n') opt_ops = (int)v;
+            if (option[1] == 'b') opt_buckets = (int)v;
+            break;
+        }
+        case 'c': case 'l': {
+            double v = strtod(arg, &end);
+            if (errno || end == arg || *end || !isfinite(v) || v < 0 || v > 1)
+                return false;
+            if (option[1] == 'c') opt_neg_frac = v;
+            else opt_load = v;
+            break;
+        }
+        case 'm':
+            opt_mix = 0;
+            for (size_t k = 0; k < sizeof(mixes)/sizeof(*mixes); k++) {
+                if (!strcmp(arg, mixes[k].name) || (*arg == mixes[k].code && !arg[1])) {
+                    opt_mix = mixes[k].code;
+                    break;
+                }
+            }
+            if (!opt_mix) return false;
+            break;
+        case 'k':
+            if (!strcmp(arg, "seq") || !strcmp(arg, "s")) opt_key = 's';
+            else if (!strcmp(arg, "random") || !strcmp(arg, "r")) opt_key = 'r';
+            else return false;
+            break;
+        default: return false;
         }
     }
+    return opt_threads <= HTC_EPOCH_MAX_THREADS && opt_load > 0;
+}
 
-    /* Create table */
-    htc_config_t cfg = {(uint32_t)opt_buckets, opt_load, 0, HTC_CFG_DISABLE_FRONT_CACHE};
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (!parse_options(argc, argv)) {
+        fprintf(stderr, "Invalid bench_htc arguments (threads 1..%d, positive "
+                "ops and buckets, 0 < load <= 1, 0 <= fraction <= 1)\n",
+                HTC_EPOCH_MAX_THREADS);
+        return 1;
+    }
+
+    /* HTC compares size / num_buckets with max_load_factor. Slot
+     * occupancy is a separate metric. Size for peak live records. */
+    uint64_t operations = (uint64_t)opt_threads * opt_ops;
+    uint32_t buckets = 4;
+    while (buckets < (uint32_t)opt_buckets) buckets *= 2;
+    if (opt_mix != 'w' && opt_mix != 'j') {
+        warmup = (size_t)(buckets * opt_load * (opt_mix == 'i' ? 0.3 : 0.5));
+        if (!warmup) warmup = 1;
+    }
+    bool no_growth = opt_mix == 'i' || opt_mix == 'g';
+    if (no_growth) {
+        uint64_t peak = warmup + (opt_mix == 'i' ? operations : (uint64_t)opt_threads);
+        while (peak > buckets * opt_load) {
+            if (buckets >= (UINT32_C(1) << 31)) {
+                fprintf(stderr, "No-growth workload exceeds HTC capacity\n");
+                return 1;
+            }
+            buckets *= 2;
+        }
+    }
+    if (operations + warmup > UINT32_MAX || operations + warmup > SIZE_MAX / 2) {
+        fprintf(stderr, "Workload too large\n");
+        return 1;
+    }
+
+    int result = 1;
+    htc_config_t cfg = {buckets, opt_load, 0, HTC_CFG_DISABLE_FRONT_CACHE};
     htc_table_t *t = htc_create(&cfg);
-
-    /* Optional filter */
+    if (!t) { fprintf(stderr, "Cannot create HTC table\n"); return 1; }
     cuckoo_filter_t *cf = NULL;
+    htc_filter_t *hf = NULL;
     if (opt_filter) {
-        cf = cuckoo_filter_create((size_t)opt_threads * opt_ops, 4, 10, 200);
-        htc_amq_filter_t amq = htc_amq_cuckoo(cf);
+        cf = cuckoo_filter_create((size_t)operations + warmup, 4, 10, 200);
+        if (!cf || !(hf = htc_filter_create(htc_amq_cuckoo(cf)))) {
+            fprintf(stderr, "Cannot create synchronized cuckoo filter\n");
+            goto done;
+        }
+        htc_amq_filter_t amq = htc_amq_htc_filter(hf);
         htc_set_filter(t, &amq);
     }
 
-    /* Warmup: pre-fill to target load */
-    if (opt_mix != 'w' && opt_mix != 'j') {
-        int warmup;
-        if (opt_mix == 'i')
-            warmup = (int)((double)opt_buckets * 8 * opt_load * 0.3); /* leave slack for nogrow */
-        else
-            warmup = (int)((double)opt_buckets * 8 * opt_load * 0.5);
-        for (int i = 0; i < warmup; i++)
-            htc_insert(t, hash_seq(i + 1000000), (uint64_t)i);
+    for (size_t i = 0; i < warmup; i++) {
+        uint64_t h = key(i);
+        if (htc_insert(t, h, h >> 1) != HTC_OK) {
+            fprintf(stderr, "Warmup failed at record %zu\n", i);
+            goto done;
+        }
     }
-
-    /* Run threads */
-    pthread_t threads[64];
-    worker_t  workers[64];
-
+    size_t initial_size = htc_size(t);
+    uint32_t initial_buckets = atomic_load(&t->num_buckets);
+    pthread_t threads[HTC_EPOCH_MAX_THREADS];
+    worker_t workers[HTC_EPOCH_MAX_THREADS] = {0};
+    /* Round once so small per-thread samples cannot lose fractional misses. */
+    bool negative_mix = opt_mix == 'n' || opt_mix == 'p';
+    double fraction = opt_mix == 'p' ? 1.0 : opt_neg_frac;
+    uint64_t target = (uint64_t)(fraction * (double)operations + 0.5);
+    for (int i = 0; i < opt_threads; i++) {
+        workers[i].miss_target = (uint32_t)(target / opt_threads +
+                                            ((uint64_t)i < target % opt_threads));
+    }
+    int started = 0;
     double t_start = now_us();
-    for (int ti = 0; ti < opt_threads; ti++) {
-        workers[ti].t = t;
-        workers[ti].id = ti;
-        workers[ti].ops = opt_ops;
-        pthread_create(&threads[ti], NULL, worker_run, &workers[ti]);
+    for (; started < opt_threads; started++) {
+        worker_t *w = &workers[started];
+        w->t = t;
+        w->id = started;
+        w->ops = opt_ops;
+        int err = pthread_create(&threads[started], NULL, worker_run, w);
+        if (err) {
+            fprintf(stderr, "pthread_create: %s\n", strerror(err));
+            break;
+        }
     }
-
-    double total_ops = 0;
-    double max_time = 0;
-    for (int ti = 0; ti < opt_threads; ti++) {
-        pthread_join(threads[ti], NULL);
-        total_ops += workers[ti].ops;
-        if (workers[ti].elapsed > max_time)
-            max_time = workers[ti].elapsed;
+    for (int i = 0; i < started; i++) {
+        int err = pthread_join(threads[i], NULL);
+        if (err) {
+            fprintf(stderr, "pthread_join: %s\n", strerror(err));
+            /* A worker may still be using the table. */
+            exit(EXIT_FAILURE);
+        }
     }
     double t_elapsed = now_us() - t_start;
+    if (started != opt_threads) goto done;
+    size_t inserted = 0, removed = 0, misses = 0;
+    for (int i = 0; i < started; i++) {
+        if (workers[i].unexpected_hit) {
+            fprintf(stderr, "Worker %d found an absent key\n", i);
+            goto done;
+        }
+        if (workers[i].error) {
+            fprintf(stderr, "Worker %d: unexpected HTC result %d\n", i, workers[i].error);
+            goto done;
+        }
+        inserted += workers[i].inserted;
+        removed += workers[i].removed;
+        misses += workers[i].misses;
+    }
+    if (negative_mix && misses != target) {
+        fprintf(stderr, "Unexpected number of negative lookups\n");
+        goto done;
+    }
+    size_t final_sz = htc_size(t);
+    uint32_t final_buckets = atomic_load(&t->num_buckets);
+    if ((no_growth && initial_buckets != final_buckets) ||
+        (opt_mix == 'j' && initial_buckets == final_buckets)) {
+        fprintf(stderr, "Unexpected growth for mix %c (%u -> %u buckets)\n",
+                opt_mix, initial_buckets, final_buckets);
+        goto done;
+    }
+    if (hf && !atomic_load(&t->amq_trusted)) {
+        fprintf(stderr, "Filter maintenance failed, discarding sample\n");
+        goto done;
+    }
+    if (initial_size != warmup || final_sz != initial_size + inserted - removed ||
+        t_elapsed <= 0) {
+        fprintf(stderr, "Invalid population or elapsed time\n");
+        goto done;
+    }
+    double total_ops = (double)operations;
 
     /* Results — tab-separated data line */
     const char *mix_name = "read";
@@ -283,12 +400,21 @@ int main(int argc, char **argv) {
     fprintf(stderr, "=== bench_htc manifest ===\n");
     fprintf(stderr, "threads %d\n", opt_threads);
     fprintf(stderr, "mix %s\n", mix_name);
+    if (negative_mix) {
+        fprintf(stderr, "negative_fraction_requested %.17g\n", fraction);
+        fprintf(stderr, "negative_lookups %zu\n", misses);
+        fprintf(stderr, "negative_fraction_actual %.17g\n", (double)misses / total_ops);
+    }
     fprintf(stderr, "filter %d\n", opt_filter);
     fprintf(stderr, "load %.2f\n", opt_load);
     fprintf(stderr, "key_dist %c\n", opt_key);
-    fprintf(stderr, "buckets_initial %d\n", opt_buckets);
+    fprintf(stderr, "buckets_requested %d\n", opt_buckets);
+    fprintf(stderr, "buckets_initial %u\n", initial_buckets);
+    fprintf(stderr, "buckets_final %u\n", final_buckets);
+    fprintf(stderr, "filter_synchronized %d\n", opt_filter);
     fprintf(stderr, "ops_per_thread %d\n", opt_ops);
-    fprintf(stderr, "warmup %d\n", opt_mix != 'w' ? (int)((double)opt_buckets * 8 * opt_load * 0.5) : 0);
+    fprintf(stderr, "warmup %zu\n", initial_size);
+    fprintf(stderr, "inserted %zu\nremoved %zu\n", inserted, removed);
     fprintf(stderr, "stats %s\n",
 #ifdef HTC_STATS
             "enabled"
@@ -319,35 +445,34 @@ int main(int argc, char **argv) {
 #else
     fprintf(stderr, "arch unknown\n");
 #endif
-    /* Benchmark guardrails: grow estimate, load factors */
-    size_t final_sz = htc_size(t);
-    size_t initial_cap = (size_t)opt_buckets * 8; /* HTC_BUCKET_SLOTS */
-    int grow_est = 0;
-    size_t cap = initial_cap;
-    while (cap < final_sz + initial_cap/2) { grow_est++; cap *= 2; }
-    double final_lf = final_sz > 0 && opt_buckets > 0
-        ? (double)final_sz / (double)(opt_buckets * 8) /* HTC_BUCKET_SLOTS */
-        : 0.0;
+    /* Each HTC growth doubles the bucket count. */
+    int grows = 0;
+    for (uint32_t n = initial_buckets; n < final_buckets; n *= 2) grows++;
+    double final_lf = (double)final_sz / ((double)final_buckets * HTC_BUCKET_SLOTS);
+    fprintf(stderr, "records_per_bucket %.8f\n", (double)final_sz / final_buckets);
     fprintf(stderr, "elapsed_us %.0f\n", t_elapsed);
     fprintf(stderr, "total_ops %.0f\n", total_ops);
     fprintf(stderr, "final_size %zu\n", final_sz);
-    fprintf(stderr, "initial_capacity %zu\n", initial_cap);
-    fprintf(stderr, "final_load_factor %.2f\n", final_lf);
-    fprintf(stderr, "grow_estimate %d\n", grow_est);
+    fprintf(stderr, "initial_capacity %llu\n",
+            (unsigned long long)initial_buckets * HTC_BUCKET_SLOTS);
+    fprintf(stderr, "final_capacity %llu\n",
+            (unsigned long long)final_buckets * HTC_BUCKET_SLOTS);
+    fprintf(stderr, "final_load_factor %.8f\n", final_lf);
+    fprintf(stderr, "growths %d\n", grows);
     fprintf(stderr, "front_cache %s\n", "disabled");
 
-    printf("threads\tmix\tfilter\tload\tfinal_lf\tgrow_est\tops/sec\tus/op\tsize\n");
-    printf("%d\t%s\t%d\t%.2f\t%.2f\t%d\t%.0f\t%.1f\t%zu\n",
+    printf("threads\tmix\tfilter\tload\tfinal_lf\tgrows\tops/sec\tus/op\tsize\n");
+    printf("%d\t%s\t%d\t%.2f\t%.6f\t%d\t%.0f\t%.1f\t%zu\n",
            opt_threads, mix_name, opt_filter, opt_load,
-           final_lf, grow_est,
+           final_lf, grows,
            total_ops / (t_elapsed / 1e6),
            t_elapsed / total_ops,
            final_sz);
 
-    if (cf) {
-        htc_set_filter(t, NULL);
-        cuckoo_filter_destroy(cf);
-    }
+    result = 0;
+done:
     htc_destroy(t);
-    return 0;
+    htc_filter_destroy(hf);
+    if (cf) cuckoo_filter_destroy(cf);
+    return result;
 }

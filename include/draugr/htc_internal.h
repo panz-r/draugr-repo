@@ -55,6 +55,8 @@ extern "C" {
 #define HTC_SLOT_STATE_SHIFT 56
 #define HTC_SLOT_SEC_MASK    0x0800000000000000ULL
 #define HTC_SLOT_HOT_MASK    0x2000000000000000ULL
+#define HTC_RECORD_DELETED  UINT32_C(0x80000000)
+#define HTC_RECORD_UPDATERS UINT32_C(0x7fffffff)
 
 typedef struct {
     _Atomic uint64_t identity_hash;
@@ -63,6 +65,11 @@ typedef struct {
     _Atomic uint32_t  flags;
     _Atomic uint64_t user_value;
 } htc_record_t;
+
+static inline bool htc_record_visible(const htc_record_t *record) {
+    return (atomic_load_explicit(&record->flags, memory_order_acquire) &
+            HTC_RECORD_DELETED) == 0;
+}
 
 typedef struct __attribute__((aligned(64))) {
     _Atomic uint64_t slot[HTC_BUCKET_SLOTS];
@@ -79,6 +86,29 @@ typedef struct __attribute__((aligned(16))) {
     _Atomic uint8_t  remap_count;
     uint8_t           flags;
 } htc_bucket_meta_t;
+
+/* An immutable committed bucket image. Writers may continue using the
+ * compact physical bucket; readers observe only published images. */
+typedef struct {
+    uint64_t slots[HTC_BUCKET_SLOTS];
+    uint64_t ctrl_tags;
+    uint16_t remap_filter;
+    uint8_t remap_count;
+} htc_read_image_t;
+
+struct htc_read_tx;
+typedef struct htc_read_ref {
+    bool transaction;
+    bool individually_allocated;
+    void *allocator;
+    union {
+        htc_read_image_t image;
+        struct {
+            struct htc_read_tx *owner;
+            uint8_t index;
+        } tx;
+    } data;
+} htc_read_ref_t;
 
 /* ─── State-machine diagrams (Battery 15 Q28) ──────────────────
  *
@@ -124,7 +154,7 @@ typedef struct __attribute__((aligned(16))) {
  *   FREEZING (no new writers, in-flight writers drain)
  *     │
  *     ▼ (htc_grow: rehash complete, mark OLD, publish new gen)
- *   OLD (not searched by new readers)
+ *   OLD (readers search the linked old chain until migration detaches it)
  *     │
  *     ▼ (htc_grow: htc_epoch_retire_gen)
  *   RETIRED (on epoch retire_gen list)
@@ -242,34 +272,17 @@ typedef struct __attribute__((aligned(16))) {
  *   ACQ_REL — ensures grow sees prior writer state and publishes
  *   freeze before continuing.
  *
- * gen->state STORE (OLD):
- *   RELEASE — ensures all reinserted entries are visible before
- *   readers see OLD and stop searching this gen.
+ * gen->state STORE (FREEZING):
+ *   RELEASE — excludes later writers before generation publication.
  *
- * current_gen LOAD:
- *   ACQUIRE — ensures generation data is visible after loading gen.
+ * current_gen LOAD/STORE and old-link detach/load:
+ *   SEQ_CST — orders a reader's epoch-slot reservation against generation
+ *   publication/detachment. A reader reserving before detachment is seen
+ *   by the collector; one reserving afterward cannot obtain the old link.
  *
- * current_gen STORE:
- *   RELEASE — ensures gen is fully initialized before readers see it.
- *
- * epoch.global_epoch LOAD:
- *   ACQUIRE — prevents reader's epoch load from reordering before
- *   record access, ensuring epoch protects the right generation.
- *
- * epoch.global_epoch STORE:
- *   RELEASE — pairs with reader's ACQUIRE on epoch load.
- *
- * epoch.thread_epoch[] LOAD:
- *   ACQUIRE — ensures collector sees thread's most recent epoch,
- *   preventing premature reclamation.
- *
- * epoch.thread_epoch[] CAS (outer pin):
- *   ACQ_REL — exclusively leases a zero slot and publishes the reader's
- *   epoch before any protected generation or record access.
- *
- * epoch.thread_epoch[] STORE (unpin):
- *   RELEASE — ensures unpin (0) is visible; paired with collector's
- *   ACQUIRE that computes min_ep.
+ * epoch.global_epoch and epoch.thread_epoch[] handshake:
+ *   SEQ_CST for pin, advance, collection scans, and unpin.  The total
+ *   order closes the late-reservation window during generation retirement.
  *
  * shard lock:
  *   ACQUIRE on lock, RELEASE on unlock — standard mutex semantics.
@@ -520,16 +533,19 @@ typedef struct htc_table_gen {
     _Atomic uint32_t   state;
     htc_bucket_t      *buckets;
     htc_bucket_meta_t *meta;
+    _Atomic(htc_read_ref_t *) *read_refs;
+    htc_read_ref_t *initial_read_refs;
     htc_arena_t       *arena;      /* per-shard arena access via htc_shard_arena() */
     htc_shard_t       *shards;
     htc_stash_t       *stashes;    /* generation-owned, one per shard */
     htc_stash_t        overflow;
-    _Atomic uint64_t  *migrated_bitmap;
     uint64_t           seed;       /* placement seed for this generation */
     uint32_t           bucket_mask;
     uint32_t           num_buckets;
     uint32_t           shard_count;
     uint32_t           chunk_count;
+    uint32_t           migration_bucket; /* next source bucket to help */
+    uint32_t           migration_stash;  /* next source shard stash, then overflow */
     _Atomic(struct htc_table_gen *) old;
 } htc_table_gen_t;
 
@@ -591,8 +607,8 @@ typedef struct {
     _Atomic uint64_t writer_retry_gen_frozen;
     _Atomic uint64_t attempted_write_to_frozen_gen;
     _Atomic uint64_t attempted_write_to_old_gen;
-    _Atomic uint64_t old_gen_count;          /* generations in chain */
-    _Atomic uint64_t old_gen_buckets_bytes;
+    _Atomic uint64_t old_gen_count;          /* cumulative published old generations */
+    _Atomic uint64_t old_gen_buckets_bytes;  /* cumulative source bucket/meta bytes */
     _Atomic uint64_t bfs_abandoned_shards;
     _Atomic uint64_t retired_record_count;
     _Atomic uint64_t reclaimed_record_count;
@@ -640,10 +656,11 @@ struct htc_table {
 
     /* Grow serialization */
     htc_spinlock_t     grow_lock;
+    _Atomic bool       migration_pending;
 
     /* Current placement seed for this table instance.
      * Updated on pathology-triggered grow. */
-    uint64_t           seed;
+    _Atomic uint64_t   seed;
 
     /* Monotonically increasing incarnation ID — prevents front-cache
      * false hits when a freed table's address is reused by malloc. */
@@ -652,6 +669,9 @@ struct htc_table {
     /* Optional AMQ filter for negative lookup acceleration (§25) */
     htc_amq_filter_t   amq_filter;
     int                have_amq_filter;
+    _Atomic uint32_t   amq_active_inserts;
+    _Atomic uint64_t   amq_version;
+    _Atomic bool       amq_trusted;
 
 #ifdef HTC_STATS
     htc_stats_t        stats;
@@ -872,8 +892,20 @@ static inline void htc_unlock_shards(htc_shard_t *shards,
 
 uint32_t      htc_arena_alloc(htc_arena_t *a, uint64_t identity_hash,
                                uint64_t placement_hash, uint64_t value);
+/* Returns zero when the uint32_t index space or size_t byte count is full. */
+static inline uint32_t htc_arena_next_free_capacity(uint32_t current) {
+    size_t limit = SIZE_MAX / sizeof(uint32_t);
+    if (limit > UINT32_MAX) limit = UINT32_MAX;
+    if ((size_t)current >= limit) return 0;
+    size_t next = current ? (size_t)current * 2 : 64;
+    if (next > limit) next = limit;
+    return (uint32_t)next;
+}
 void          htc_arena_free(htc_arena_t *a, uint32_t idx);
 htc_record_t *htc_arena_ptr(htc_arena_t *a, uint32_t idx);
+/* Caller excludes all operations, including epoch collection. The table must
+ * use the default malloc allocator (as every htc_kv_t does). */
+size_t htc_owned_bytes_quiescent(const htc_table_t *t);
 
 /* ─── Front cache inline operations (Phase 8) ───────────── */
 static inline bool htc_front_cache_lookup(const htc_front_cache_t *c,
@@ -894,12 +926,12 @@ static inline bool htc_front_cache_lookup(const htc_front_cache_t *c,
             if (generation == c->entries[i].generation
                 && atomic_load_explicit(&r->identity_hash,
                                         HTC_MO_ACQUIRE) == hash
-                && atomic_load_explicit(&r->flags, HTC_MO_ACQUIRE) == 0) {
+                && htc_record_visible(r)) {
                 *out_value = atomic_load_explicit(&r->user_value, HTC_MO_ACQUIRE);
                 /* Double-check flags after value load: a concurrent delete
                  * may have set flags between the first flags check and the
                  * value load. (Battery 12 Q5) */
-                if (atomic_load_explicit(&r->flags, HTC_MO_ACQUIRE) != 0
+                if (!htc_record_visible(r)
                     || atomic_load_explicit(&r->generation,
                                             HTC_MO_ACQUIRE) != generation)
                     continue;
@@ -1054,8 +1086,12 @@ void htc_epoch_advance(htc_epoch_ctl_t *ep);
 /* Thread detach: release epoch slot and clear front cache. (Battery 8 Q3) */
 void htc_thread_detach(void);
 
-/* Migration (Phase 6) */
+/* Internal incremental-growth controls. Normal insertion supplies a bounded
+ * two-source-bucket/one-nonempty-stash migration budget. The chunk helper is
+ * best-effort and is retained for tests/maintenance, not public growth. */
 bool htc_resize_start(htc_table_t *t, uint32_t new_num_buckets);
+void htc_migrate_help(htc_table_t *t, uint32_t bucket_budget,
+                      uint32_t stash_budget);
 void htc_migrate_chunk(htc_table_t *t, uint32_t chunk_id);
 void htc_ensure_chunk_migrated(htc_table_t *t, uint32_t bucket_id);
 void htc_resize_finish(htc_table_t *t);

@@ -57,7 +57,8 @@ int main(void) {
   assert(htc_bucket_scan(&bucket, &meta, &arena, identity_hash, tag,
                          HTC_SCAN_SECONDARY) == 0);
 
-  atomic_store_explicit(&block.recs[0].flags, 1u, memory_order_relaxed);
+  atomic_store_explicit(&block.recs[0].flags, HTC_RECORD_DELETED,
+                        memory_order_relaxed);
   assert(htc_bucket_scan(&bucket, &meta, &arena, identity_hash, tag,
                          HTC_SCAN_SECONDARY) == -1);
   return 0;

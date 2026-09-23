@@ -326,6 +326,33 @@ target_link_libraries(test_htc_kv_stress draugr m pthread)
 add_test(NAME htc_kv_stress COMMAND test_htc_kv_stress)
 set_tests_properties(htc_kv_stress PROPERTIES LABELS "htc")
 
+add_executable(test_htc_epoch_cutoff test_htc_epoch_cutoff.c
+    ${CMAKE_SOURCE_DIR}/src/htc.c)
+target_compile_definitions(test_htc_epoch_cutoff PRIVATE
+    DRAUGR_HTC_TEST_EPOCH_CUTOFF)
+target_compile_options(test_htc_epoch_cutoff PRIVATE -UNDEBUG)
+if(DRAUGR_USE_MALLOC)
+    target_compile_definitions(test_htc_epoch_cutoff PRIVATE DRAUGR_USE_MALLOC)
+endif()
+draugr_apply_sanitizer(test_htc_epoch_cutoff)
+target_link_libraries(test_htc_epoch_cutoff draugr m pthread)
+add_test(NAME htc_epoch_cutoff COMMAND test_htc_epoch_cutoff)
+set_tests_properties(htc_epoch_cutoff PROPERTIES LABELS "htc;unit-fast")
+
+add_executable(test_htc_read_view_pause test_htc_read_view_pause.c
+    ${CMAKE_SOURCE_DIR}/src/htc.c)
+target_compile_definitions(test_htc_read_view_pause PRIVATE
+    DRAUGR_HTC_TEST_READ_TX_HOOK)
+target_compile_options(test_htc_read_view_pause PRIVATE -UNDEBUG)
+if(DRAUGR_USE_MALLOC)
+    target_compile_definitions(test_htc_read_view_pause PRIVATE DRAUGR_USE_MALLOC)
+endif()
+draugr_apply_sanitizer(test_htc_read_view_pause)
+target_link_libraries(test_htc_read_view_pause draugr m pthread)
+add_test(NAME htc_read_view_pause COMMAND test_htc_read_view_pause)
+set_tests_properties(htc_read_view_pause PROPERTIES
+    LABELS "htc;unit-fast" TIMEOUT 10)
+
 add_executable(test_htc_concurrency test_htc_concurrency.c)
 target_compile_options(test_htc_concurrency PRIVATE -UNDEBUG)
 if(DRAUGR_USE_MALLOC)
@@ -411,6 +438,8 @@ set_tests_properties(amq_property PROPERTIES LABELS "filters;property-fast")
 # HTc filter interface test — not a filter unit test, belongs with htc
 dr_add_test(htc_filter SRCS test_htc_filter.c)
 set_tests_properties(htc_filter PROPERTIES LABELS "htc")
+dr_add_test(htc_correctness_regressions SRCS test_htc_correctness_regressions.c)
+set_tests_properties(htc_correctness_regressions PROPERTIES LABELS "htc;unit-fast")
 
 # ─── Fast/Large variants for fuzz and property ──────────────────────
 # Fuzz fast: fixed seed (42), short run (10000 ops)
@@ -658,10 +687,11 @@ add_test(NAME cbmc_htc_concurrent
 set_tests_properties(cbmc_htc_concurrent PROPERTIES LABELS "htc;verification")
 
 # Production-linked refinement slices. The primitive proof uses production
-# container sizes. The public proof executes the real insert/find/duplicate
-# entry points with explicitly smaller CBMC-only finite containers so that it
-# remains a routine verification job rather than the monolithic quarantined
-# constructor/grow/reclamation proof.
+# container sizes. The public proof checks lookup through committed immutable
+# read images. The insertion slice uses deterministic CBMC heap objects so it
+# can execute the production direct-insert, duplicate, and find sequence;
+# allocator failure and retirement remain separate native obligations. A
+# negative control confirms that the successful sequence is reachable.
 add_test(NAME cbmc_htc_production_primitives
     COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
             -D__CBMC__ -DDRAUGR_USE_MALLOC
@@ -678,7 +708,31 @@ add_test(NAME cbmc_htc_public
             ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_public.c
             ${CMAKE_SOURCE_DIR}/src/htc.c --function main
 )
-set_tests_properties(cbmc_htc_production_primitives cbmc_htc_public PROPERTIES
+add_test(NAME cbmc_htc_read_view
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHTC_CBMC_SMALL_BOUNDS -DDRAUGR_USE_MALLOC
+            --unwind 3 --unwinding-assertions --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_read_view.c --function main
+)
+add_test(NAME cbmc_htc_insert
+    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHTC_CBMC_SMALL_BOUNDS -DDRAUGR_USE_MALLOC
+            --unwind 9 --unwinding-assertions --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_insert.c --function main
+)
+add_test(NAME cbmc_htc_insert_reachability
+    COMMAND ${CBMC_RUNNER} --expect-failure --expect-property
+            htc_insert_success_reachable "${CBMC_EXECUTABLE}"
+            -D__CBMC__ -DHTC_CBMC_SMALL_BOUNDS
+            -DHTC_CBMC_INSERT_REACHABILITY -DDRAUGR_USE_MALLOC
+            --unwind 9 --unwinding-assertions --bounds-check --pointer-check
+            -I${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_SOURCE_DIR}/tests/cbmc_htc_insert.c --function main
+)
+set_tests_properties(cbmc_htc_production_primitives cbmc_htc_public
+    cbmc_htc_read_view cbmc_htc_insert cbmc_htc_insert_reachability PROPERTIES
     LABELS "htc;verification" TIMEOUT 120 RUN_SERIAL TRUE
     ENVIRONMENT "CBMC_MEMORY_KB=3145728")
 
