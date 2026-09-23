@@ -1,8 +1,7 @@
 # Incremental ordered Zombie rebuilding
 
-The two preceding bug fixes stand alone: safe probing and cache replacement
-do not rely on incremental maintenance. Zombie maintenance is nevertheless
-mandatory so deletion churn cannot leave a physically saturated directory.
+Zombie maintenance is mandatory so deletion churn cannot leave a physically
+saturated directory.
 Explicit repacking still seeds primitive tombstones.
 
 The implementation follows the ordered, in-place interval design in Section 4
@@ -61,16 +60,37 @@ The reusable `bench_ht_churn` benchmark runs the reported hot/scan workload:
 ```sh
 ./build-benchmark/benchmarks/bench_ht_churn 1000000 64
 ./build-benchmark/benchmarks/bench_ht_churn 1000000 64 collision
+./build-benchmark/benchmarks/bench_ht_churn 200000 1024 sparse
+./build-benchmark/benchmarks/bench_ht_churn 200000 1024 sparse-collision
 ```
 
 The optional `collision` mode maps every key to one non-reserved hash so the
 same deterministic trace also measures the correctness-required linear-scan
-path. The default mode retains the distributed-hash workload.
+path. The default mode retains the distributed-hash workload. Both use
+`ht_cache`; `sparse` instead churns 32 live records in a large standalone
+`ht_bare` directory to measure empty-interval scanning. `sparse-collision`
+uses the same sparse directory with every record mapped to one hash.
 
 Output columns are operations, capacity, CPU nanoseconds, wall nanoseconds,
-misses, decision digest, and retained directory bytes. Compare
-interleaved runs on one pinned core; misses and decision digests must agree.
-Timing is cache-processing cost for this trace, not application benefit.
+misses, decision digest, and total retained bare-table bytes (header,
+directory, spill, and any overflow). Sparse mode reports zero misses and uses
+a different digest trace, so compare results only within a mode. Compare
+interleaved runs on one pinned core; misses, digests, and bytes must agree.
+Timing is operation cost for these traces, not application benefit.
+
+A general four-empty fast path saved about 70–72% in sparse churn, but slowed
+1024-capacity collision churn by 10%; it was not retained. The selected path
+dispatches only when the directory has at least 1024 slots, at most 1/16 live
+main records, and at most 1/8 physically occupied main slots. Its four-empty
+batch uses one combined hash-field check and leaves the dense scalar state
+transition unchanged. It performs no extra rebuilding or persistent tracking.
+Five warmup and twenty alternating-order, CPU-0-pinned pairs (100,000
+operations each) against the scalar build showed 73.3% and 76.1% less CPU time
+for sparse churn at capacities 1024 and 4096. Normal and collision churn at
+capacities 512, 1024, and 4096 varied between 3.1% faster and 1.1% slower;
+sparse-collision churn was 66.3% and 69.7% faster. Misses, digests, and
+retained bytes matched in every pair. These timings are workload-specific,
+not asymptotic guarantees.
 
 ### Development-host comparison (2026-09-08)
 

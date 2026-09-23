@@ -10,8 +10,8 @@
  *   10-14: Stress tests (spill hash=1, mixed spill+main, collision churn, bulk ops, inc)
  *   15-19: More stress (with_hash, clear+reuse, delete all, single-key churn, updates)
  *   20-24: More stress (last byte, high load, resize+tombs, iter+modify, find_all+churn)
- *   25-28: Backshift improvements (tombstone count, absorption, abort, dynamic cap)
- *   29-32: Push-forward delete (long chain, prophylactic, churn, consistency)
+ *   25-28: Deletion and Zombie-maintenance reachability checks
+ *   29-32: Long-chain deletion, primitive barriers, and churn
  *   33:    ht_inc with non-int64 value sizes
  *   34:    Deterministic interleaved inc/remove
  *   35:    Colliding alternating insert/delete
@@ -1135,11 +1135,11 @@ static int test_find_all_after_churn(void) {
 }
 
 // ============================================================================
-// 56. Tombstone count accuracy after backshift
+// 56. Tombstone count accuracy after deletion
 // ============================================================================
 
 static int test_tombstone_count_accuracy(void) {
-    printf("Test: tombstone count accuracy after backshift...\n");
+    printf("Test: tombstone count accuracy after deletion...\n");
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.85};
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
 
@@ -1239,16 +1239,14 @@ static int test_zombie_maintains_delete_chain(void) {
 }
 
 // ============================================================================
-// 58. Backshift aborts when ideal-position constraint is violated
+// 58. Mixed hash families remain reachable after deletion
 // ============================================================================
 
-static int test_backshift_ideal_position_abort(void) {
-    printf("Test: backshift ideal-position abort...\n");
+static int test_mixed_hash_family_delete(void) {
+    printf("Test: mixed hash-family deletion reachability...\n");
 
     // Use two distinct hash values so entries from different hash families
-    // interleave.  We want a scenario where a delete-tombstone sits between
-    // entries from different families, and shifting would move an entry past
-    // its ideal position.
+    // interleave. A delete-tombstone may sit between their entries.
     //
     // We can't fully control slot layout, but we can verify that after a
     // complex sequence of inserts and deletes, all entries remain findable
@@ -1295,11 +1293,11 @@ static int test_backshift_ideal_position_abort(void) {
 }
 
 // ============================================================================
-// 59. Dynamic cap adapts to load factor
+// 59. High-load deletion remains reachable
 // ============================================================================
 
-static int test_dynamic_cap_high_load(void) {
-    printf("Test: dynamic cap at high load factor...\n");
+static int test_high_load_deletion(void) {
+    printf("Test: high-load deletion reachability...\n");
     ht_config_t cfg = { .initial_capacity = 256, .max_load_factor = 0.92,
 .min_load_factor = 0 };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
@@ -1316,8 +1314,7 @@ static int test_dynamic_cap_high_load(void) {
     ht_stats(t, &st);
     assert(st.size == (size_t)n);
 
-    // Delete from the end (tail of probe chains) — backshift should fire
-    // for many of these, especially with the higher dynamic cap at 90% load.
+    // Delete near the end of the probe chains.
     for (int i = n - 20; i < n; i++) {
         char key[32]; snprintf(key, sizeof(key), "dk%d", i);
         ht_remove(t, key, strlen(key));
@@ -1326,9 +1323,8 @@ static int test_dynamic_cap_high_load(void) {
     ht_stats(t, &st);
     assert(st.size == (size_t)(n - 20));
 
-    // With dynamic cap at high load (compute_x ≈ 10, cap ≈ 20),
-    // backshift should handle chains up to ~16 slots. Tombstone count
-    // should be less than 20 (some were eliminated by backshift).
+    // Maintenance may reclaim tombstones, but cannot create more than the
+    // number of deletions here.
     assert(st.tombstone_cnt <= 20);
 
     // All remaining keys must be findable
@@ -2643,11 +2639,11 @@ static int test_with_hash_colliding_find_all(void) {
 }
 
 // ============================================================================
-// 71. Backward shift ideal-position abort scenario
+// 71. Mixed-hash deletion reachability scenario
 // ============================================================================
 
-static int test_backshift_abort_scenario(void) {
-    printf("Test: backshift ideal-position abort scenario...\n");
+static int test_mixed_hash_delete_reachability(void) {
+    printf("Test: mixed-hash deletion reachability scenario...\n");
 
     ht_config_t cfg = { .initial_capacity = 32, .max_load_factor = 0.9,
 .min_load_factor = 0 };
@@ -2933,8 +2929,8 @@ int run_ht_edge_cases_b_tests(void) {
     // Backshift improvements (original 56-59)
     fails += test_tombstone_count_accuracy();
     fails += test_zombie_maintains_delete_chain();
-    fails += test_backshift_ideal_position_abort();
-    fails += test_dynamic_cap_high_load();
+    fails += test_mixed_hash_family_delete();
+    fails += test_high_load_deletion();
 
     // Push-forward delete (original 60-63)
     fails += test_push_forward_long_chain();
@@ -2977,8 +2973,8 @@ int run_ht_edge_cases_b_tests(void) {
     fails += test_with_hash_lifecycle();
     fails += test_with_hash_colliding_find_all();
 
-    // New tests (71-72): backward shift abort
-    fails += test_backshift_abort_scenario();
+    // Mixed-hash deletion reachability regressions (71-72)
+    fails += test_mixed_hash_delete_reachability();
 
     // Overflow stash tests (73-76): complex interactions
     fails += test_overflow_tomb_before_resize();

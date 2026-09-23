@@ -14,8 +14,9 @@
  *   positions during rebuilds to break up primary clustering.
  *   (Bender, Kuszmaul, Kuszmaul, FOCS 2021)
  * - Zombie hashing: de-amortized tombstone redistribution via incremental
- *   interval rebuilds. One interval of c_b*x slots is rebuilt per insert,
- *   cleaning excess tombstones and maintaining primitive positions.
+ *   interval rebuilds. Main-lane inserts rebuild at least one interval of
+ *   c_b*x slots; a saturated directory may need an extra interval to recover
+ *   an empty slot. Spill-only inserts do not advance maintenance.
  *   (Chesetti, Shi, Phillips, Pandey, SIGMOD 2025)
  */
 
@@ -48,7 +49,7 @@ typedef bool (*ht_eq_fn)(const void *key_a, size_t len_a,
                          const void *key_b, size_t len_b, void *user_ctx);
 
 typedef struct {
-    size_t initial_capacity;   // Power of two (default 64)
+    size_t initial_capacity;   // Rounded up to a supported power of two (default 64)
     double max_load_factor;    // Main-directory grow threshold (default 0.75)
     double min_load_factor;    // Main-directory shrink threshold; 0 or >= max/2 disables
     size_t max_probe_dist;     // Soft threshold for trying overflow stash (0 disables, default 255)
@@ -88,7 +89,8 @@ void ht_bare_find_all(const ht_bare_t *t, uint64_t hash,
  * min_load_factor, a standalone bare table below that main-directory load
  * becomes eligible to shrink only after an internal deletion credit, reset at
  * every directory rebuild, is exhausted. This defers O(capacity) maintenance
- * enough to keep automatic resize cost O(1) amortized. Even a final deletion
+ * enough to keep automatic resize cost O(1) amortized for a fixed load-factor
+ * configuration. Even a final deletion
  * can leave an empty directory at its old capacity until sufficient credit
  * accrues: eagerly returning to the floor could force a large regrowth on
  * every alternating insert/remove pair at a low maximum load factor. Explicit
@@ -99,7 +101,8 @@ void ht_bare_find_all(const ht_bare_t *t, uint64_t hash,
  * O(capacity) directory work. Once credited, total emptiness permits a direct
  * floor replacement; live spill membership requires the ordinary shrink
  * checks. This prevents
- * auxiliary churn from defeating the automatic O(1)-amortized resize bound.
+ * auxiliary churn from defeating the automatic O(1)-amortized resize bound
+ * for a fixed load-factor configuration.
  * An external spill allocation contracts after a spill removal reaches
  * one-quarter occupancy, to roughly
  * twice its live length (minimum eight), independently of the directory.
@@ -174,10 +177,11 @@ ht_table_t *ht_create(const ht_config_t *cfg,
                        ht_hash_fn hash_fn, ht_eq_fn eq_fn,
                        void *user_ctx);
 
-// ht_create_with_arena: allocate a table backed by the given arena.
-// Internal kv storage is allocated via explicitly aligned arena allocations
-// and individually returned on removal, destroy, and clear. The caller-owned
-// arena is never cleared by the table and may safely be shared.
+// ht_create_with_arena: allocate key/value storage from the given arena.
+// Table, directory, and entry metadata use the ordinary allocator. Key/value
+// allocations request alignment explicitly and are individually returned on
+// removal, destroy, and clear. The caller-owned arena is never cleared by the
+// table and may safely be shared.
 ht_table_t *ht_create_with_arena(const ht_config_t *cfg,
                                     ht_hash_fn hash_fn, ht_eq_fn eq_fn,
                                     void *user_ctx, struct arena *arena);
@@ -310,7 +314,8 @@ bool ht_remove_kv_one_with_hash(ht_table_t *t, uint64_t hash,
  * once deletion credit is exhausted. Until then, an empty table may retain
  * capacity: an eager reset could force large regrowth on every alternating
  * insert/remove pair. If spill records remain, shrinking stays credit-gated
- * as well. A table already below 64 is not grown. Invalid
+ * as well. Automatic shrinking does not grow a table initially below 64;
+ * ordinary insertion can still grow it. Invalid
  * shrink hysteresis and a zero minimum disable automatic shrinking. Hashes
  * whose lower 48 bits are 0 or 1 use independent spill storage and do not earn
  * shrink credit or trigger main-directory growth or shrinking. After a spill

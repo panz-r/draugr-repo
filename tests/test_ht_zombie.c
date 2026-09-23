@@ -72,8 +72,8 @@ static void churn(size_t capacity, size_t probe_limit, bool collisions,
     ht_bare_destroy(table);
 }
 
-static void pushing_boundary(void) {
-    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = 0.5};
+static void pushing_boundary(size_t capacity) {
+    ht_config_t cfg = {.initial_capacity = capacity, .max_load_factor = 0.5};
     ht_bare_t *table = ht_bare_create(&cfg, NULL);
     assert(table);
     /* Home 2 occupies slots 2..31; the next run starts at slot 32 with
@@ -87,6 +87,9 @@ static void pushing_boundary(void) {
     table->hash_pd[32] = hpd_pack(20, 12);
     table->vals[32] = 42;
     table->size = 1;
+    if (capacity >= 1024)
+        assert(table->size <= capacity / 16 &&
+               table->size + table->tombstone_cnt <= capacity / 8);
     bare_zombie_step(table);
     assert(table->zombie_cursor == 12);
     bool pushing = false;
@@ -178,12 +181,78 @@ static void shrinking_churn(void) {
     ht_bare_destroy(table);
 }
 
+static void sparse_churn(size_t capacity) {
+    ht_config_t cfg = {.initial_capacity = capacity, .max_load_factor = .97,
+                       .min_load_factor = 0};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table && table->capacity == capacity);
+    uint64_t hashes[32];
+    bool live[32];
+    for (uint32_t i = 0; i < 32; ++i) {
+        hashes[i] = 2 + 61 * i;
+        live[i] = true;
+        assert(ht_bare_insert(table, hashes[i], i));
+    }
+    size_t previous_cursor = table->zombie_cursor;
+    bool advanced = false;
+    for (uint32_t i = 0; i < 5000; ++i) {
+        uint32_t value = i % 32;
+        assert(ht_bare_remove_val(table, hashes[value], value));
+        live[value] = false;
+        assert(ht_bare_insert(table, hashes[value], value));
+        live[value] = true;
+        assert(table->capacity == capacity);
+        assert(table->zombie_cursor < capacity);
+        if (table->zombie_cursor != previous_cursor) advanced = true;
+        previous_cursor = table->zombie_cursor;
+        if (i % 97 == 0) {
+            assert(table->size <= capacity / 16 &&
+                   table->size + table->tombstone_cnt <= capacity / 8);
+            check_state(table, hashes, live, 32);
+        }
+    }
+    assert(advanced);
+    check_state(table, hashes, live, 32);
+    ht_bare_destroy(table);
+}
+
+static void dense_collision_churn(void) {
+    const size_t capacity = 1024;
+    const uint32_t count = 128;
+    ht_config_t cfg = {.initial_capacity = capacity, .max_load_factor = .85,
+                       .min_load_factor = 0, .max_probe_dist = 0};
+    ht_bare_t *table = ht_bare_create(&cfg, NULL);
+    assert(table && table->capacity == capacity);
+    uint64_t hashes[count];
+    bool live[count];
+    for (uint32_t i = 0; i < count; ++i) {
+        hashes[i] = 2;
+        live[i] = true;
+        assert(ht_bare_insert(table, 2, i));
+    }
+    assert(table->size > capacity / 16);
+    for (uint32_t i = 0; i < 3000; ++i) {
+        uint32_t value = i % count;
+        assert(ht_bare_remove_val(table, 2, value));
+        live[value] = false;
+        assert(ht_bare_insert(table, 2, value));
+        live[value] = true;
+        if (i % 97 == 0) check_state(table, hashes, live, count);
+    }
+    check_state(table, hashes, live, count);
+    ht_bare_destroy(table);
+}
+
 int main(int argc, char **argv) {
     size_t operations = argc > 1 ? (size_t)strtoull(argv[1], NULL, 10) : 10000;
     assert(operations > 0);
     wrapped_prefix();
-    pushing_boundary();
+    pushing_boundary(128);
+    pushing_boundary(1024);
     shrinking_churn();
+    sparse_churn(1024);
+    sparse_churn(4096);
+    dense_collision_churn();
     for (size_t capacity = 4; capacity <= 512; capacity *= 2) {
         churn(capacity, 0, false, operations);
         churn(capacity, 2, true, operations);

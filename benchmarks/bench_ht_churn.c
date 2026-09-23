@@ -37,19 +37,53 @@ static bool equal_key(const void *key, size_t length, const void *entry,
     return *(const uint64_t *)key == *(const uint64_t *)entry;
 }
 
-/* Measure the fixed-capacity hot/scan trace with mandatory interval
- * maintenance. Timing includes lookup and replacement, not
- * reference-model verification. */
+/* Measure fixed-capacity churn with mandatory interval maintenance. The
+ * sparse modes keep 32 bare entries in a large directory; sparse-collision
+ * maps them to one hash. Timing includes lookup and replacement. */
 int main(int argc, char **argv) {
     uintmax_t ops = 1000000, cap = 64;
     if ((argc > 1 && !parse_unsigned(argv[1], SIZE_MAX, &ops)) ||
         (argc > 2 && !parse_unsigned(argv[2], SIZE_MAX, &cap))) return 2;
     size_t operations = (size_t)ops, capacity = (size_t)cap;
     const char *mode = argc > 3 ? argv[3] : "normal";
-    if (argc > 4 || (strcmp(mode, "normal") != 0 &&
+    bool sparse_collision = strcmp(mode, "sparse-collision") == 0;
+    bool sparse = sparse_collision || strcmp(mode, "sparse") == 0;
+    if (argc > 4 || (!sparse && strcmp(mode, "normal") != 0 &&
                      strcmp(mode, "collision") != 0) ||
         capacity < 4 || capacity > 1048576 || operations == 0)
         return 2;
+    if (sparse) {
+        ht_config_t bare_config = {.initial_capacity = capacity,
+            .max_load_factor = .97, .min_load_factor = 0};
+        ht_bare_t *bare = ht_bare_create(&bare_config, NULL);
+        if (!bare) return 1;
+        size_t live = capacity < 64 ? capacity / 2 : 32;
+        for (size_t i = 0; i < live; ++i)
+            if (!ht_bare_insert(bare, sparse_collision ? 2 : 2 + 61 * i,
+                                (uint32_t)i)) {
+                ht_bare_destroy(bare); return 1;
+            }
+        uint64_t digest = UINT64_C(1469598103934665603);
+        uint64_t wall = now(CLOCK_MONOTONIC), cpu = now(CLOCK_PROCESS_CPUTIME_ID);
+        for (size_t i = 0; i < operations; ++i) {
+            uint32_t value = (uint32_t)(i % live), found = UINT32_MAX;
+            uint64_t hash = sparse_collision ? 2 : 2 + 61 * value;
+            if (!ht_bare_find(bare, hash, &found) ||
+                (sparse_collision ? found >= live : found != value) ||
+                !ht_bare_remove_val(bare, hash, value) ||
+                !ht_bare_insert(bare, hash, value)) {
+                ht_bare_destroy(bare); return 1;
+            }
+            digest = (digest ^ hash ^ found ^ value) * UINT64_C(1099511628211);
+        }
+        cpu = now(CLOCK_PROCESS_CPUTIME_ID) - cpu;
+        wall = now(CLOCK_MONOTONIC) - wall;
+        printf("%zu,%zu,%" PRIu64 ",%" PRIu64 ",0,%" PRIu64 ",%zu\n",
+               operations, capacity, cpu, wall, digest,
+               ht_bare_resident_bytes(bare));
+        ht_bare_destroy(bare);
+        return 0;
+    }
     benchmark_context_t context = {
         .collide = strcmp(mode, "collision") == 0};
     ht_cache_config_t config = {.capacity = capacity, .entry_size = sizeof(uint64_t),

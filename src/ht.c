@@ -425,8 +425,9 @@ bool bare_spill_remove_val(ht_bare_t *t, uint64_t h48, uint32_t val) {
 }
 
 /* Spill growth doubles capacity. Contract only after the live entries fall
- * to one quarter, then leave the replacement at least half full. The gap to
- * the next grow supplies the amortized credit for copying this small lane. */
+ * to one quarter, then target at least twice the live length (with an
+ * eight-entry floor). Above the floor, the gap to the next grow supplies the
+ * amortized credit for copying this small lane. */
 static uint32_t bare_spill_shrink_target(const ht_bare_t *t) {
     if (t->spill_cap <= SPILL_INITIAL ||
         t->spill_len > t->spill_cap / 4)
@@ -780,6 +781,59 @@ static void bare_insert_primitive(ht_bare_t *t, size_t home) {
     }
 }
 
+typedef struct {
+    size_t read;
+    size_t write;
+} bare_zombie_scan_result_t;
+
+/* This loop has the scalar scan's state transition. Only a clean run with no
+ * pending writes may advance four empties together; the next logical-boundary
+ * record is still examined. Keep it out of the dense scan's hot loop. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline bare_zombie_scan_result_t bare_zombie_scan_sparse(
+        ht_bare_t *t, size_t start, size_t span, size_t read, size_t limit) {
+    size_t mask = t->capacity - 1;
+    size_t write = read;
+    for (; read < limit; ++read) {
+        size_t slot = (start + read) & mask;
+        uint64_t word = t->hash_pd[slot];
+        if (hpd_empty(word)) {
+            if (write == read && read + 4 <= span &&
+                (((t->hash_pd[slot + 1] | t->hash_pd[slot + 2] |
+                   t->hash_pd[slot + 3]) & HASH_MASK) == 0)) {
+                read += 3;
+                write = read + 1;
+                continue;
+            }
+            while (write < read) bare_empty_slot(t, (start + write++) & mask);
+            write = read + 1;
+            if (read >= span) break;
+            continue;
+        }
+        size_t distance = hpd_tomb(word)
+            ? (slot - bare_tomb_home(t, slot)) & mask
+            : hpd_distance(word, slot, t->capacity);
+        size_t relative_home = read - distance;
+        if (relative_home >= span) break;
+        if (hpd_tomb(word)) {
+            --t->tombstone_cnt;
+            continue;
+        }
+        while (write < relative_home)
+            bare_empty_slot(t, (start + write++) & mask);
+        size_t target = (start + write) & mask;
+        uint32_t value = t->vals[slot];
+        ht_entry_compact_normalize(t, &value);
+        bare_replace_slot(t, target,
+                          hpd_pack(hpd_hash(word), write - relative_home),
+                          value);
+        ++write;
+    }
+    return (bare_zombie_scan_result_t){read, write};
+}
+
 void bare_zombie_step(ht_bare_t *t) {
     if (bare_is_resizing(t) || !t->capacity) return;
     size_t spacing = bare_primitive_spacing(t);
@@ -811,33 +865,47 @@ void bare_zombie_step(ht_bare_t *t) {
     /* A run whose home is near the end of the circle may occupy the prefix
      * skipped above. Visit that prefix at its unwrapped end, not twice. */
     size_t limit = t->capacity + read;
-    for (; read < limit; ++read) {
-        size_t slot = (start + read) & mask;
-        uint64_t word = t->hash_pd[slot];
-        if (hpd_empty(word)) {
-            while (write < read) bare_empty_slot(t, (start + write++) & mask);
-            write = read + 1;
-            if (read >= span) break;
-            continue;
+    size_t main_live = bare_main_live_count(t);
+    /* Empirical dispatch only: no metadata or new rebuild work. Tombstone
+     * pressure keeps a sparse-live but physically dense run on the scalar
+     * path. Both paths obey the same unbounded physical scan. */
+    bool sparse_scan = t->capacity >= 1024 &&
+        main_live <= t->capacity / 16 &&
+        main_live + t->tombstone_cnt <= t->capacity / 8;
+    if (sparse_scan) {
+        bare_zombie_scan_result_t result = bare_zombie_scan_sparse(
+            t, start, span, read, limit);
+        read = result.read;
+        write = result.write;
+    } else {
+        for (; read < limit; ++read) {
+            size_t slot = (start + read) & mask;
+            uint64_t word = t->hash_pd[slot];
+            if (hpd_empty(word)) {
+                while (write < read) bare_empty_slot(t, (start + write++) & mask);
+                write = read + 1;
+                if (read >= span) break;
+                continue;
+            }
+            size_t distance = hpd_tomb(word)
+                ? (slot - bare_tomb_home(t, slot)) & mask
+                : hpd_distance(word, slot, t->capacity);
+            size_t relative_home = read - distance;
+            if (relative_home >= span) break;
+            if (hpd_tomb(word)) {
+                --t->tombstone_cnt;
+                continue;
+            }
+            while (write < relative_home)
+                bare_empty_slot(t, (start + write++) & mask);
+            size_t target = (start + write) & mask;
+            uint32_t value = t->vals[slot];
+            ht_entry_compact_normalize(t, &value);
+            bare_replace_slot(t, target,
+                              hpd_pack(hpd_hash(word), write - relative_home),
+                              value);
+            ++write;
         }
-        size_t distance = hpd_tomb(word)
-            ? (slot - bare_tomb_home(t, slot)) & mask
-            : hpd_distance(word, slot, t->capacity);
-        size_t relative_home = read - distance;
-        if (relative_home >= span) break;
-        if (hpd_tomb(word)) {
-            --t->tombstone_cnt;
-            continue;
-        }
-        while (write < relative_home)
-            bare_empty_slot(t, (start + write++) & mask);
-        size_t target = (start + write) & mask;
-        uint32_t value = t->vals[slot];
-        ht_entry_compact_normalize(t, &value);
-        bare_replace_slot(t, target,
-                          hpd_pack(hpd_hash(word), write - relative_home),
-                          value);
-        ++write;
     }
     /* Stop at the logical interval boundary.  Excess tombstones must remain as
      * pushing tombstones at the next boundary: dropping them or chasing them to

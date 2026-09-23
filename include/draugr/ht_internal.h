@@ -88,7 +88,6 @@ static inline size_t hpd_distance(uint64_t hpd, size_t slot, size_t capacity) {
 #define C_P_DEFAULT     3
 #define C_B_DEFAULT     6
 #define SPILL_INITIAL   8
-#define BSHIFT_CAP      16
 
 /* Zombie Hashing's ordered-table bound requires c_p >= 3 and c_b >= 2*c_p.
  * Keep this compile-time guard beside the constants: weakening their relation

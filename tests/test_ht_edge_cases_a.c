@@ -995,7 +995,7 @@ static int test_stats_consistency(void) {
     ht_remove(t, "k1", 2);
     ht_stats(t, &st);
     assert(st.size == 10);
-    assert(st.tombstone_cnt <= 2); // backshift may eliminate tombstones
+    assert(st.tombstone_cnt <= 2); // maintenance may reclaim tombstones
 
     ht_repack(t, 1.0);
     ht_stats(t, &st);
@@ -2479,14 +2479,13 @@ static int test_resize_capacity_zero_one(void) {
 }
 
 // ============================================================================
-// 62. Long chain beyond BSHIFT_CAP: delete head, verify all remaining findable
+// 62. Long colliding chain: delete head, verify all remaining findable
 // ============================================================================
 
 static int test_long_chain_delete_head(void) {
-    printf("Test: long chain (>BSHIFT_CAP) delete head...\n");
-    /* BSHIFT_CAP is 16. Insert 25 colliding keys, delete the first.
-     * Backward shift is capped at 16, so not all entries shift.
-     * The stranding prevention in insert path must keep entries reachable. */
+    printf("Test: long colliding chain delete head...\n");
+    /* Deleting the first of 25 colliding keys must leave every survivor
+     * reachable across its tombstone and subsequent maintenance. */
     ht_config_t cfg = { .initial_capacity = 128, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
     assert(t != NULL);
@@ -2548,7 +2547,7 @@ static int test_delete_with_interleaved_tombs(void) {
 
     INV_CHECK(t, "test_interleaved_tombs: after alternate deletes");
 
-    /* Now delete one of the remaining — backward shift must handle tombs */
+    /* Another deletion must preserve reachability across existing tombstones. */
     assert(ht_remove(t, "ti3", 3));
 
     INV_CHECK(t, "test_interleaved_tombs: after delete in tomb chain");
@@ -2769,11 +2768,11 @@ static int test_size_one_to_zero(void) {
 }
 
 // ============================================================================
-// 68. find_all after backward shift reduces chain
+// 68. find_all after deleting the head of a collision chain
 // ============================================================================
 
-static int test_find_all_after_backshift(void) {
-    printf("Test: find_all after backward shift reduces chain...\n");
+static int test_find_all_after_head_delete(void) {
+    printf("Test: find_all after collision-chain head deletion...\n");
     ht_config_t cfg = { .initial_capacity = 64, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
 
@@ -2785,10 +2784,10 @@ static int test_find_all_after_backshift(void) {
         assert(ht_upsert(t, k, strlen(k), &vals[i], sizeof(int)));
     }
 
-    /* Delete key 0 — triggers backward shift if chain ends at empty */
+    /* Delete key 0; the tombstone must not hide survivors. */
     ht_remove(t, "fb0", 3);
 
-    INV_CHECK(t, "test_find_all_backshift: after delete");
+    INV_CHECK(t, "test_find_all_after_head_delete: after delete");
 
     /* find_all(42) should return 7 entries */
     g_collect_count = 0;
@@ -2811,13 +2810,12 @@ static int test_find_all_after_backshift(void) {
 }
 
 // ============================================================================
-// 69. Delete at BSHIFT_CAP boundary — chain exactly BSHIFT_CAP long
+// 69. Delete the head of a 17-member collision chain
 // ============================================================================
 
 static int test_delete_at_bshift_cap_boundary(void) {
-    printf("Test: delete at BSHIFT_CAP boundary...\n");
-    /* BSHIFT_CAP=16. Insert exactly 17 colliding keys (chain len 17),
-     * delete key at position 0. Chain extends 16 past the tombstone. */
+    printf("Test: delete head of 17-member collision chain...\n");
+    /* The chain extends 16 slots beyond the deleted head. */
     ht_config_t cfg = { .initial_capacity = 128, .max_load_factor = 0.9};
     ht_table_t *t = ht_create(&cfg, fixed_hash, NULL, NULL);
     assert(t != NULL);
@@ -2839,7 +2837,7 @@ static int test_delete_at_bshift_cap_boundary(void) {
         char k[32]; snprintf(k, sizeof(k), "bc%d", i);
         const int *v = ht_find(t, k, strlen(k), NULL);
         if (v == NULL || *v != i * 11) {
-            printf("  FAIL: bc%d lost at BSHIFT_CAP boundary\n", i);
+            printf("  FAIL: bc%d lost after head deletion\n", i);
             ht_destroy(t); return 1;
         }
     }
@@ -3454,7 +3452,7 @@ int run_ht_edge_cases_a_tests(void) {
     fails += test_inc_tombstoned_key();
     fails += test_collision_churn_rapid();
     fails += test_size_one_to_zero();
-    fails += test_find_all_after_backshift();
+    fails += test_find_all_after_head_delete();
     fails += test_delete_at_bshift_cap_boundary();
     fails += test_delete_tail_find_head();
 
