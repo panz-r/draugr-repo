@@ -241,7 +241,10 @@ a different digest trace, so compare results only within a mode. Compare
 interleaved runs on one pinned core; misses, digests, and bytes must agree.
 Timing is operation cost for these traces, not application benefit.
 
-Extended modes accept optional occupancy, seed and stash threshold. Their CSV
+Extended modes accept optional occupancy, seed and stash threshold. The
+hover modes use all 64 seed bits to select the start of a consecutive
+key sequence. Seeds below 2^24 retain their original traces.
+The spill modes deliberately use reserved hashes. Extended CSV output
 starts with mode, operations, capacity, occupancy, seed, stash threshold, CPU
 nanoseconds, wall nanoseconds and digest. The work-instrumented sibling appends
 named counters. Use `bench_ht_churn_hover` for uninstrumented extended-mode

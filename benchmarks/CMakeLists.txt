@@ -3,6 +3,16 @@ include("${CMAKE_SOURCE_DIR}/cmake/Benchmark.cmake")
 
 # Columns: operations,capacity,cpu_ns,wall_ns,misses,digest,bare_resident_bytes
 dr_add_benchmark(bench_ht_churn SRCS bench_ht_churn.c LINK_OPTS "-lpthread")
+# Combining extended modes with the original driver regressed collision timing
+# ~30% through LTO reachability. Separate executables reuse the same source.
+dr_add_benchmark(bench_ht_churn_hover SRCS bench_ht_churn.c
+    COMPILE_OPTS -DDRAUGR_HT_EXTENDED_BENCH LINK_OPTS "-lpthread")
+dr_add_benchmark(bench_ht_churn_work SRCS bench_ht_churn.c
+    ${PROJECT_SOURCE_DIR}/src/ht.c
+    COMPILE_OPTS -DDRAUGR_HT_WORK_COUNTERS LINK_OPTS "-lpthread")
+if(DRAUGR_USE_MALLOC)
+    target_compile_definitions(bench_ht_churn_work PRIVATE DRAUGR_USE_MALLOC)
+endif()
 
 # ── HTC benchmark ──
 dr_add_benchmark(bench_htc
@@ -11,6 +21,10 @@ dr_add_benchmark(bench_htc
 )
 
 if(BUILD_TESTS)
+    add_test(NAME ht_churn_protocol
+        COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:bench_ht_churn_hover>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/check_ht_churn.cmake)
+    set_tests_properties(ht_churn_protocol PROPERTIES LABELS "ht;unit-fast")
     add_test(NAME htc_benchmark_protocol
         COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:bench_htc>
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_htc_benchmark.cmake)
