@@ -5,7 +5,7 @@
  * and ht_cache_internal.h for white-box testing of the draugr hash table.
  *
  * Tests Priority 1 (NONE coverage):
- *   bare_compute_x, Zombie logical-interval maintenance
+ *   bare_compute_current_occupancy, Zombie logical-interval maintenance
  *
  * Tests Priority 2 (PARTIAL coverage):
  *   next_pow2, lru_add_head, lru_remove,
@@ -127,22 +127,37 @@ static void test_next_pow2(void) {
 }
 
 // ============================================================================
-// bare_compute_x tests
+// bare_compute_current_occupancy tests
 // ============================================================================
 
-static void test_bare_compute_x(void) {
-    printf("Test: bare_compute_x formula...\n");
+static void test_max_load_normalization(void) {
+    const double inputs[] = {NAN, -INFINITY, -1, -0.0, 0, .01, .75, .97, .98, INFINITY};
+    const double expected[] = {.75, .75, .75, .75, .75, .01, .75, .97, .97, .97};
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+        ht_config_t cfg = {.initial_capacity = 64, .max_load_factor = inputs[i]};
+        ht_bare_t *b = ht_bare_create(&cfg, NULL);
+        ht_table_t *t = ht_create(&cfg, simple_hash, NULL, NULL);
+        assert(b && t);
+        assert(b->max_load_factor == expected[i]);
+        assert(t->bare.max_load_factor == expected[i]);
+        ht_bare_destroy(b);
+        ht_destroy(t);
+    }
+}
+
+static void test_bare_compute_current_occupancy(void) {
+    printf("Test: bare_compute_current_occupancy formula...\n");
     ht_config_t cfg = { .initial_capacity = 64 };
     ht_bare_t *t = ht_bare_create(&cfg, NULL);
     assert(t != NULL);
 
     // Empty table: load_factor = 0 → x = 1.0
-    double x = bare_compute_x(t);
+    double x = bare_compute_current_occupancy(t);
     assert(x == 1.0);
 
     // Insert 1 entry: load ≈ 0.0156 → x ≈ 1.016
     ht_bare_insert(t, 10, 0);
-    x = bare_compute_x(t);
+    x = bare_compute_current_occupancy(t);
     fprintf(stderr, "  DEBUG 1: size=%zu, cap=%zu, x=%.6f\n",
             (size_t)t->size, (size_t)t->capacity, x);
     assert(x > 1.0 && x < 2.0);
@@ -151,7 +166,7 @@ static void test_bare_compute_x(void) {
     for (int i = 1; i < 32; i++) {
         ht_bare_insert(t, i + 100, i);
     }
-    x = bare_compute_x(t);
+    x = bare_compute_current_occupancy(t);
     fprintf(stderr, "  DEBUG 2: size=%zu, cap=%zu, x=%.6f\n",
             (size_t)t->size, (size_t)t->capacity, x);
     assert(x == 2.0);
@@ -161,7 +176,7 @@ static void test_bare_compute_x(void) {
     for (int i = 32; i < 47; i++) {
         ht_bare_insert(t, i + 100, i);
     }
-    x = bare_compute_x(t);
+    x = bare_compute_current_occupancy(t);
     fprintf(stderr, "  DEBUG 3: size=%zu, cap=%zu, x=%.6f\n",
             (size_t)t->size, (size_t)t->capacity, x);
     assert(x > 3.0); // Should be significantly larger than normal
@@ -511,6 +526,10 @@ static void test_bare_spill_grow_insert(void) {
     assert(ok);
     assert(t->spill_len == 9);
     assert(t->spill_cap > 8); /* Should have grown */
+    for (size_t i = t->spill_len; i < t->spill_cap; ++i) {
+        assert(bare_spill_hash_pd(t)[i] == HASH_EMPTY);
+        assert(bare_spill_vals(t)[i] == VAL_NONE);
+    }
 
     // Verify all entries are findable (count via spill_len)
     assert(t->spill_len == 9);
@@ -521,6 +540,16 @@ static void test_bare_spill_grow_insert(void) {
     assert(ctx.count == 9); // All 9 entries have hash=0
 
     ht_bare_destroy(t);
+    /* Internal zero-capacity growth uses the same zeroed-allocation contract. */
+    ht_bare_t zero = {.flags = HT_BARE_FLAG_STANDALONE};
+    for (unsigned growth = 0; growth < 4; ++growth) {
+        assert(bare_spill_grow(&zero));
+        for (size_t i = 0; i < zero.spill_cap; ++i) {
+            assert(bare_spill_hash_pd(&zero)[i] == HASH_EMPTY);
+            assert(bare_spill_vals(&zero)[i] == VAL_NONE);
+        }
+    }
+    free(zero.spill_block);
     printf("  PASS\n");
 }
 
@@ -541,8 +570,8 @@ static void test_grow_arena_comprehensive(void) {
 
         char key[16];
         snprintf(key, sizeof(key), "key%d", i);
-        bool inserted = ht_upsert(t, key, strlen(key), val, val_size);
-        assert(inserted);
+        ht_insert_result_t inserted = ht_upsert(t, key, strlen(key), val, val_size);
+        assert(inserted == HT_INSERT_OK);
 
         free(val);
     }
@@ -628,7 +657,7 @@ static void test_spill_lane_at_capacity(void) {
         char key[16];
         snprintf(key, sizeof(key), "key%d", i);
         int val = i * 10;
-        assert(ht_upsert(t, key, strlen(key), &val, sizeof(val)));
+        assert(ht_upsert(t, key, strlen(key), &val, sizeof(val)) == HT_INSERT_OK);
     }
 
     ht_stats_t st;
@@ -639,7 +668,7 @@ static void test_spill_lane_at_capacity(void) {
     char key[16];
     snprintf(key, sizeof(key), "key%d", 99);
     int val = 999;
-    assert(ht_upsert(t, key, strlen(key), &val, sizeof(val)));
+    assert(ht_upsert(t, key, strlen(key), &val, sizeof(val)) == HT_INSERT_OK);
 
     ht_stats(t, &st);
     assert(st.size == 9);
@@ -1991,6 +2020,62 @@ static void test_empty_spill_reclaim_with_live_main_entries(void) {
     printf("  PASS\n");
 }
 
+static void test_saturation_rebuild_seeds_primitives(void) {
+    ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = .75};
+    for (unsigned high = 0; high < 2; ++high) {
+        ht_table_t *table = high ? ht_create(&cfg, fnv1a_hash, NULL, NULL) : NULL;
+        assert(!high || table);
+        ht_bare_t *b = high ? &table->bare : ht_bare_create(&cfg, NULL);
+        assert(b);
+        if (high) {
+            for (uint32_t i = 0; i < 95; ++i)
+                assert(ht_insert_with_hash(table, 128, &i, sizeof(i), &i,
+                                           sizeof(i)) == HT_INSERT_OK);
+        }
+        /* Valid full circle, with the next interval entirely occupied by a
+         * preceding run. The preliminary tick cannot recover an empty slot.
+         * Pending live load still fits, so this must be saturation, not growth. */
+        for (size_t i = 0; i < 95; ++i) {
+            b->hash_pd[i] = hpd_pack(128, i);
+            b->vals[i] = (uint32_t)i;
+        }
+        for (size_t i = 95; i < 128; ++i) bare_set_tomb(b, i, 0);
+        b->size = 95; b->tombstone_cnt = 33; b->zombie_cursor = 64;
+        assert(high ? !ht_check_invariants(table) : !ht_bare_check_invariants(b));
+        uint8_t *old_block = bare_main_block(b);
+        uint32_t pending = 95;
+        if (high)
+            assert(ht_insert_with_hash(table, 128, &pending, sizeof(pending),
+                &pending, sizeof(pending)) == HT_INSERT_OK);
+        else assert(ht_bare_insert(b, 128, pending));
+        assert(bare_main_block(b) != old_block && b->capacity == 128 && b->size == 96);
+        assert(b->size + b->tombstone_cnt < b->capacity);
+        bool seen[96] = {false};
+        bool homes[128] = {false};
+        for (size_t i = 0; i < b->capacity; ++i) {
+            if (hpd_tomb(b->hash_pd[i])) homes[bare_tomb_home(b, i)] = true;
+            if (!hpd_live(b->hash_pd[i])) continue;
+            uint32_t value = b->vals[i];
+            assert(value < 96 && !seen[value]);
+            seen[value] = true;
+        }
+        for (size_t i = 0; i < 96; ++i) assert(seen[i]);
+        /* The post-insertion [0,24) tick may consume the boundary tomb at 24
+         * when inserting its local primitives. Later primitive homes must
+         * survive; the two local primitives alone cannot satisfy this test. */
+        for (size_t home = 36; home < 128; home += 12) assert(homes[home]);
+        if (high) {
+            for (uint32_t i = 0; i < 96; ++i) {
+                const uint32_t *value = ht_find_with_hash(table, 128, &i,
+                                                          sizeof(i), NULL);
+                assert(value && *value == i);
+            }
+        }
+        assert(high ? !ht_check_invariants(table) : !ht_bare_check_invariants(b));
+        if (high) ht_destroy(table); else ht_bare_destroy(b);
+    }
+}
+
 static void saturate_directory_with_tombstones(ht_bare_t *bare) {
     assert(bare->size == 0 && bare->tombstone_cnt == 0);
     for (size_t i = 0; i < bare->capacity; ++i)
@@ -2145,6 +2230,46 @@ static void test_single_pass_high_level_mutations(void) {
         ht_destroy(table);
     }
     printf("  PASS\n");
+}
+
+static void test_spill_only_entry_compaction(void) {
+    /* Metadata reclaim must depend on metadata size, not a million empty
+     * main slots. Refill during reclamation to exercise the rewind hook. */
+    for (unsigned refill = 0; refill < 2; ++refill) {
+        ht_config_t cfg = {.initial_capacity = 1u << 20,
+            .max_load_factor = .75, .min_load_factor = 0};
+        ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+        assert(table);
+        for (uint32_t key = 0; key < 256; ++key)
+            assert(ht_insert_with_hash(table, 0, &key, sizeof(key),
+                &key, sizeof(key)) == HT_INSERT_OK);
+        for (uint32_t key = 1; key < 256; ++key) {
+            assert(ht_remove_kv_one_with_hash(table, 0, &key, sizeof(key),
+                &key, sizeof(key)));
+            if (refill && key == 200) {
+                assert(table->entry_compact);
+                uint32_t main_key = 999;
+                assert(ht_insert_with_hash(table, 7, &main_key, sizeof(main_key),
+                    &main_key, sizeof(main_key)) == HT_INSERT_OK);
+                const uint32_t *main_value = ht_find_with_hash(table, 7,
+                    &main_key, sizeof(main_key), NULL);
+                assert(main_value && *main_value == main_key);
+                assert(ht_remove_with_hash(table, 7, &main_key,
+                    sizeof(main_key)) == 1);
+            }
+        }
+        uint32_t key = 0;
+        for (unsigned tick = 0; tick < 256; ++tick)
+            assert(ht_upsert_with_hash(table, 0, &key, sizeof(key),
+                &key, sizeof(key)) == HT_INSERT_UPDATE);
+        assert(table->entries_in_block && !table->entry_compact);
+        assert(table->bare.capacity == (1u << 20));
+        const uint32_t *value = ht_find_with_hash(table, 0, &key,
+            sizeof(key), NULL);
+        assert(value && *value == key);
+        assert(ht_check_invariants(table) == NULL);
+        ht_destroy(table);
+    }
 }
 
 static void test_quiescent_entry_compaction_contract(void) {
@@ -2325,6 +2450,138 @@ static void test_dump_all_lanes_and_full_hash(void) {
     printf("  PASS\n");
 }
 
+static void test_tombstone_order_validation(void) {
+    ht_config_t cfg = {.initial_capacity = 16, .max_load_factor = .75};
+    ht_bare_t *b = ht_bare_create(&cfg, NULL);
+    assert(b);
+    /* In-range home, but reaching this tomb would cross an empty slot. */
+    bare_set_tomb(b, 3, 4);
+    b->tombstone_cnt = 1;
+    const char *error = ht_bare_check_invariants(b);
+    assert(error && strstr(error, "tombstone") && strstr(error, "EMPTY"));
+    ht_bare_clear(b);
+    /* Every home is reachable, but the tomb precedes an earlier live home. */
+    b->hash_pd[2] = hpd_pack(2, 0); b->vals[2] = 2;
+    bare_set_tomb(b, 3, 3);
+    b->hash_pd[4] = hpd_pack(2, 2); b->vals[4] = 4;
+    b->size = 2; b->tombstone_cnt = 1;
+    error = ht_bare_check_invariants(b);
+    assert(error && strstr(error, "decreasing logical home"));
+    bare_set_tomb(b, 3, 2);
+    assert(!ht_bare_check_invariants(b)); /* Equal homes are valid. */
+    ht_bare_clear(b);
+    bare_set_tomb(b, 14, 14);
+    bare_set_tomb(b, 15, 14);
+    b->hash_pd[0] = hpd_pack(14, 2); b->vals[0] = 42;
+    b->size = 1; b->tombstone_cnt = 2;
+    assert(!ht_bare_check_invariants(b));
+    bare_set_tomb(b, 15, 15);
+    error = ht_bare_check_invariants(b);
+    assert(error && strstr(error, "decreasing logical home"));
+    ht_bare_clear(b);
+    /* A full circular lane still needs an ordering check across its seam. */
+    for (size_t i = 0; i < b->capacity; ++i) bare_set_tomb(b, i, i);
+    b->tombstone_cnt = b->capacity;
+    assert(!ht_bare_check_invariants(b));
+    bare_set_tomb(b, 0, 15);
+    bare_set_tomb(b, 1, 14);
+    assert(ht_bare_check_invariants(b));
+    ht_bare_destroy(b);
+}
+
+static void test_metadata_return_to_embedded(void) {
+    ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .75};
+    ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(t);
+    /* Spill growth externalizes records before directory growth creates a
+     * larger embedded reserve. The next mutation must reclaim without remap. */
+    for (uint32_t key = 0; key < 5; ++key)
+        assert(ht_insert_with_hash(t, 0, &key, 4, &key, 4) == HT_INSERT_OK);
+    assert(!t->entries_in_block && t->entry_cap == 8);
+    uint32_t key = 0;
+    const void *payload = ht_find_with_hash(t, 0, &key, 4, NULL);
+    uint32_t original_index = bare_spill_vals(&t->bare)[0];
+    for (key = 5; key < 12; ++key)
+        assert(ht_insert_with_hash(t, key + 2, &key, 4, &key, 4) == HT_INSERT_OK);
+    assert(t->entries_in_block && !t->entry_compact);
+    assert(bare_spill_vals(&t->bare)[0] == original_index);
+    key = 0;
+    assert(ht_find_with_hash(t, 0, &key, 4, NULL) == payload);
+    key = 1;
+    assert(ht_remove_with_hash(t, 0, &key, 4) == 1);
+    uint32_t free_index = t->entry_free_head;
+    key = 99;
+    assert(ht_insert_with_hash(t, 0, &key, 4, &key, 4) == HT_INSERT_OK);
+    assert(bare_spill_vals(&t->bare)[t->bare.spill_len - 1] == free_index);
+    assert(!ht_check_invariants(t));
+    ht_destroy(t);
+}
+
+static void test_embedded_return_cancels_compaction(void) {
+    ht_config_t cfg = {.initial_capacity = 32, .max_load_factor = .75};
+    ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(t);
+    for (uint32_t key = 0; key < 64; ++key)
+        assert(ht_insert_with_hash(t, key < 16 ? key + 2 : 0,
+            &key, 4, &key, 4) == HT_INSERT_OK);
+    for (uint32_t key = 16; key < 64; ++key)
+        assert(ht_remove_with_hash(t, 0, &key, 4) == 1);
+    assert(t->entry_cap == 64 && t->entry_compact);
+    for (uint32_t key = 64; key < 72; ++key)
+        assert(ht_insert_with_hash(t, key + 2, &key, 4, &key, 4) == HT_INSERT_OK);
+    assert(t->entry_compact && t->bare.capacity == 32);
+    uint32_t key = 72;
+    assert(ht_insert_with_hash(t, key + 2, &key, 4, &key, 4) == HT_INSERT_OK);
+    assert(t->bare.capacity == 64 && t->entries_in_block && !t->entry_compact);
+    assert(!ht_check_invariants(t));
+    for (key = 0; key < 73; ++key) {
+        const uint32_t *value = ht_find_with_hash(t, key + 2, &key, 4, NULL);
+        if (key < 16 || key >= 64) assert(value && *value == key);
+        else assert(!value);
+    }
+    ht_destroy(t);
+}
+
+static void test_compaction_tail_diagnostics(void) {
+    for (unsigned high_partition = 0; high_partition < 2; ++high_partition) {
+        ht_config_t cfg = {.initial_capacity = 4096, .max_load_factor = .75};
+        ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+        assert(table);
+        uint32_t count = high_partition ? 256 : 129;
+        for (uint32_t key = 0; key < count; ++key)
+            assert(ht_insert_with_hash(table, 0, &key, sizeof(key),
+                                      &key, sizeof(key)) == HT_INSERT_OK);
+        for (uint32_t key = 0; key < count - 64; ++key)
+            assert(ht_remove_with_hash(table, 0, &key, sizeof(key)) == 1);
+        struct ht_entry_compact_state *state = table->entry_compact;
+        assert(state && !ht_check_invariants(table));
+        uint32_t heads[2] = {state->low_free_head, state->high_free_head};
+        uint32_t *tails[2] = {&state->low_free_tail, &state->high_free_tail};
+        assert(heads[high_partition] != VAL_NONE);
+        assert(heads[!high_partition] == VAL_NONE);
+        for (unsigned partition = 0; partition < 2; ++partition) {
+            uint32_t saved = *tails[partition];
+            uint32_t wrong[] = {VAL_NONE, table->entry_count,
+                table->entry_count - 1, heads[partition], 0};
+            for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); ++i) {
+                if (wrong[i] == saved) continue;
+                *tails[partition] = wrong[i];
+                /* Only run the diagnostic on malformed state; restore it
+                 * before any ordinary operation can use a cached endpoint. */
+                const char *error = ht_check_invariants(table);
+                *tails[partition] = saved;
+                assert(error && strstr(error, "tail"));
+                assert(!ht_check_invariants(table));
+            }
+        }
+        /* Cancellation must still preserve/free every entry after validation. */
+        ht_clear(table);
+        assert(!table->entry_compact && ht_size(table) == 0);
+        assert(!ht_check_invariants(table));
+        ht_destroy(table);
+    }
+}
+
 static void test_extended_invariant_diagnostics(void) {
     printf("Test: extended invariant diagnostics...\n");
     ht_bare_t *bare = ht_bare_create(NULL, NULL);
@@ -2357,7 +2614,11 @@ static void test_extended_invariant_diagnostics(void) {
 int run_ht_internal_tests(void) {
     printf("=== Internal API Tests ===\n\n");
 
+    test_compaction_tail_diagnostics();
     test_bare_overflow_growth();
+    test_tombstone_order_validation();
+    test_metadata_return_to_embedded();
+    test_embedded_return_cancels_compaction();
     test_bare_overflow_tombstone_preparation();
     test_shrink_countdown();
     test_spill_live_shrink_credit();
@@ -2382,16 +2643,19 @@ int run_ht_internal_tests(void) {
     test_spill_capacity_accounting_and_explicit_repacking();
     test_empty_spill_reclaim_with_live_main_entries();
     test_saturation_tick_avoids_directory_rebuild();
+    test_saturation_rebuild_seeds_primitives();
     test_collision_independent_rebuild();
     test_single_pass_high_level_mutations();
     test_quiescent_entry_compaction_contract();
+    test_spill_only_entry_compaction();
     test_incremental_entry_compaction();
     test_entry_compaction_regrowth_cancels();
     test_entry_compaction_aux_cursor_contraction();
     test_dump_all_lanes_and_full_hash();
     test_extended_invariant_diagnostics();
     test_next_pow2();
-    test_bare_compute_x();
+    test_bare_compute_current_occupancy();
+    test_max_load_normalization();
     test_bare_spill_remove_val();
     test_bare_place_prophylactic_tombstones();
     test_lru_add_head();

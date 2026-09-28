@@ -11,10 +11,7 @@
 
 #define INV_CHECK(t, label) do { \
     const char *_inv_err = ht_check_invariants(t); \
-    if (_inv_err) { \
-        printf("  INVARIANT BROKEN at %s: %s\n", (label), _inv_err); \
-        return; \
-    } \
+    test_ht_require_valid(_inv_err, (label)); \
 } while (0)
 
 /**
@@ -296,11 +293,11 @@ static void test_random_workload(void) {
 static void test_zombie_cleanup(void) {
     printf("Test: zombie cleanup...\n");
     
-    // Maintenance has a fixed bounded work budget per mutation.
+    // Fixed logical intervals have expected O(x) work; physical scans may span a lap.
     ht_config_t cfg = {
         .initial_capacity = 16,
         .max_load_factor = 0.75,
-        .min_load_factor = 0.1,  // Disable auto-shrink for this test
+        .min_load_factor = 0.1,  // Enable credit-gated shrinking below 10% load
 
     };
     ht_table_t *t = ht_create(&cfg, fnv1a_hash, NULL, NULL);
@@ -1062,12 +1059,12 @@ static void test_zombie_on_empty(void) {
 
     /* Insert one to trigger a zombie step, then remove it */
     int v = 1;
-    assert(ht_upsert(t, "k", 1, &v, sizeof(int)));
+    assert(ht_upsert(t, "k", 1, &v, sizeof(int)) == HT_INSERT_OK);
     assert(ht_remove(t, "k", 1));
 
     /* Insert another — zombie step fires on empty table */
     v = 2;
-    assert(ht_upsert(t, "k", 1, &v, sizeof(int)));
+    assert(ht_upsert(t, "k", 1, &v, sizeof(int)) == HT_INSERT_OK);
 
     INV_CHECK(t, "test_zombie_on_empty: after zombie on empty");
 
@@ -1147,7 +1144,7 @@ static void test_compact_all_deleted_reuse(void) {
     for (int i = 0; i < 15; i++) {
         char k[32]; snprintf(k, sizeof(k), "nw%d", i);
         int v = i * 7;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "test_compact_all_deleted: after reuse");
@@ -1194,7 +1191,7 @@ static void test_compact_then_collision_insert(void) {
     for (int i = 0; i < 20; i++) {
         char k[32]; snprintf(k, sizeof(k), "cx%d", i);
         int v = i * 11;
-        assert(ht_upsert_with_hash(t, 42, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert_with_hash(t, 42, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "test_compact_collision: after collision insert");

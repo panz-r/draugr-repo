@@ -11,6 +11,36 @@
 #include "property_utils.h"
 #include "draugr/ht_cache.h"
 #include "draugr/ht_cache_internal.h"
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void test_property_invariant_failure_handler(void) {
+    alloc_mock_reset();
+    ht_table_t *t = ht_create(NULL, simple_hash, NULL, NULL);
+    assert(t);
+    property_ht_require_valid(ht_check_invariants(t));
+    for (unsigned unavailable = 0; unavailable < 2; ++unavailable) {
+        fflush(NULL);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            if (unavailable)
+                alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
+            else t->bare.size = t->bare.capacity + 1;
+            const char *err = ht_check_invariants(t);
+            /* Returning normally must fail the death test, including if the
+             * fixture stops provoking a checker error. */
+            if (!err) _Exit(EXIT_SUCCESS);
+            property_ht_require_valid(err);
+            _Exit(EXIT_SUCCESS);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+    ht_destroy(t);
+}
 
 static const char *check_table_invariants(ht_table_t *t);
 
@@ -223,7 +253,51 @@ static void test_high_insert_growth_oom_is_logically_atomic(void) {
     alloc_mock_end_accounting();
 }
 
-static void test_saturation_maintenance_precedes_failed_rebuild(void) {
+static void test_bare_seeded_saturation_rebuild_oom(void) {
+    for (int fail = 1; fail <= 3; ++fail) {
+        alloc_mock_reset();
+        alloc_mock_begin_accounting();
+        ht_config_t cfg = {.initial_capacity = 128, .max_load_factor = .75};
+        ht_bare_t *b = ht_bare_create(&cfg, NULL);
+        assert(b);
+        for (size_t i = 0; i < 95; ++i) {
+            b->hash_pd[i] = hpd_pack(128, i);
+            b->vals[i] = (uint32_t)i;
+        }
+        for (size_t i = 95; i < 128; ++i) bare_set_tomb(b, i, 0);
+        b->size = 95; b->tombstone_cnt = 33; b->zombie_cursor = 64;
+        assert(!ht_bare_check_invariants(b));
+        uint8_t *old_block = bare_main_block(b);
+        uint64_t epoch = b->mutation_epoch;
+        ht_work_reset();
+        alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + fail);
+        bool inserted = ht_bare_insert(b, 128, 95);
+        if (fail <= 2) {
+            /* Replacement directory and counting plan are both required.
+             * The preliminary tick may change cursor/epoch, not membership. */
+            assert(!inserted && alloc_mock_get_fail_count() == 1);
+            assert(bare_main_block(b) == old_block && b->capacity == 128);
+            assert(b->size == 95 && b->mutation_epoch == epoch + 1);
+            assert(ht_work_read().rebuild_visits == 0);
+        } else {
+            assert(inserted && alloc_mock_get_fail_count() == 0);
+        }
+        alloc_mock_set_alloc_num_to_fail(-1);
+        assert(!ht_bare_check_invariants(b));
+        for (size_t i = 0; !inserted && i < 95; ++i) {
+            assert(b->hash_pd[i] == hpd_pack(128, i));
+            assert(b->vals[i] == i);
+        }
+        if (!inserted) assert(ht_bare_insert(b, 128, 95));
+        assert(b->size == 96 && b->capacity == 128 && b->tombstone_cnt > 2);
+        assert(b->size + b->tombstone_cnt < b->capacity);
+        assert(!ht_bare_check_invariants(b));
+        ht_bare_destroy(b);
+        alloc_mock_end_accounting();
+    }
+}
+
+static void check_saturation_maintenance_before_failure(int failure) {
     alloc_mock_reset();
     alloc_mock_begin_accounting();
     ht_config_t cfg = {.initial_capacity = 32, .max_load_factor = .75,
@@ -262,10 +336,12 @@ static void test_saturation_maintenance_precedes_failed_rebuild(void) {
     uint8_t *table_block = ht_table_block(table);
     uint64_t epoch = bare->mutation_epoch;
     uint32_t pending = 23;
-    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 2);
+    ht_work_reset();
+    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + failure);
     assert(ht_insert_with_hash(table, 26, &pending, sizeof(pending), &pending,
                                sizeof(pending)) == HT_INSERT_FAILED);
     assert(alloc_mock_get_fail_count() == 1);
+    assert(ht_work_read().rebuild_visits == 0);
     assert(ht_size(table) == 23 && bare->capacity == 32 &&
            ht_table_block(table) == table_block);
     assert(bare->mutation_epoch == epoch + 1 && bare->zombie_cursor == 26);
@@ -281,6 +357,125 @@ static void test_saturation_maintenance_precedes_failed_rebuild(void) {
     alloc_mock_set_alloc_num_to_fail(-1);
     ht_destroy(table);
     alloc_mock_end_accounting();
+}
+
+static void test_saturation_maintenance_precedes_failed_rebuild(void) {
+    for (int failure = 2; failure <= 3; ++failure)
+        check_saturation_maintenance_before_failure(failure);
+}
+
+/* Rebuild sizing must tolerate repatriating the entire optional stash. Test
+ * each required allocation and the optional allocation in both public layers. */
+static void test_conservative_rebuild_capacity(void) {
+    /* Exercise the capacity ceiling without allocating a huge directory. */
+    for (unsigned high = 0; high < 2; ++high) {
+        alloc_mock_reset();
+        alloc_mock_begin_accounting();
+        ht_config_t cfg = {.initial_capacity = 4,
+            .max_load_factor = .5 / (double)HT_BARE_MAX_CAPACITY};
+        ht_table_t *table = high ? ht_create(&cfg, simple_hash, NULL, NULL) : NULL;
+        assert(!high || table);
+        ht_bare_t *b = high ? &table->bare : ht_bare_create(&cfg, NULL);
+        assert(b);
+        int allocations = alloc_mock_get_count();
+        if (high)
+            assert(ht_insert_with_hash(table, 2, "k", 1, "v", 1) == HT_INSERT_FAILED);
+        else assert(!ht_bare_insert(b, 2, 7));
+        assert(b->size == 0 && b->capacity == 4);
+        assert(alloc_mock_get_count() == allocations + (int)high);
+        assert(alloc_mock_get_fail_count() == 0);
+        assert(high ? check_table_invariants(table) == NULL :
+                      ht_bare_check_invariants(b) == NULL);
+        if (high) ht_destroy(table); else ht_bare_destroy(b);
+        alloc_mock_end_accounting();
+    }
+    for (unsigned high = 0; high < 2; ++high) {
+        for (unsigned saturated = 0; saturated < 2; ++saturated) {
+            for (int failure = 0; failure <= (high ? 4 : 3); ++failure) {
+                alloc_mock_reset();
+                alloc_mock_begin_accounting();
+                ht_config_t cfg = {.initial_capacity = 32,
+                    .max_load_factor = .75, .max_probe_dist = 1};
+                ht_table_t *table = high ? ht_create(&cfg, simple_hash, NULL, NULL) : NULL;
+                assert(!high || table);
+                ht_bare_t *b = high ? &table->bare : ht_bare_create(&cfg, NULL);
+                assert(b);
+                uint32_t count = saturated ? 55 : 56;
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (high)
+                        assert(ht_insert_with_hash(table, 32, &i, sizeof(i),
+                                                   &i, sizeof(i)) == HT_INSERT_OK);
+                    else assert(ht_bare_insert(b, 32, i));
+                }
+                assert(b->capacity == 32 && b->overflow_len == 32);
+                if (saturated) {
+                    /* Valid full physical directory, with a maintenance cursor
+                     * that cannot reclaim enough pushing tombstones this tick. */
+                    uint32_t values[32];
+                    size_t n = 0;
+                    for (size_t i = 0; i < 32; ++i)
+                        if (hpd_live(b->hash_pd[i])) values[n++] = b->vals[i];
+                    assert(n == 23);
+                    for (size_t i = 0; i < n; ++i)
+                        bare_replace_slot(b, i, hpd_pack(32, i), values[i]);
+                    for (size_t i = n; i < 32; ++i) bare_set_tomb(b, i, 0);
+                    b->tombstone_cnt = 9;
+                    b->zombie_cursor = 16;
+                }
+                assert(high ? check_table_invariants(table) == NULL :
+                              ht_bare_check_invariants(b) == NULL);
+                int optional = high ? 4 : 3;
+                if (failure)
+                    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + failure);
+                bool inserted = high ?
+                    ht_insert_with_hash(table, 32, &count, sizeof(count),
+                                        &count, sizeof(count)) == HT_INSERT_OK :
+                    ht_bare_insert(b, 32, count);
+                assert(alloc_mock_get_fail_count() == (failure != 0));
+                assert(inserted == (failure == 0 || failure == optional));
+                assert(b->capacity == (inserted ? 128 : 32));
+                assert(b->size == count + inserted);
+                assert(high ? check_table_invariants(table) == NULL :
+                              ht_bare_check_invariants(b) == NULL);
+                alloc_mock_set_alloc_num_to_fail(-1);
+                if (!inserted) {
+                    if (high)
+                        assert(ht_insert_with_hash(table, 32, &count, sizeof(count),
+                                                   &count, sizeof(count)) == HT_INSERT_OK);
+                    else assert(ht_bare_insert(b, 32, count));
+                }
+                ++count;
+                /* A failed saturation attempt may advance maintenance enough
+                 * that the retry no longer needs to rebuild. */
+                assert(b->capacity == 128 || (saturated && !inserted));
+                assert((double)(b->size - b->overflow_len - b->spill_len) /
+                       b->capacity <= b->max_load_factor);
+                if (inserted) {
+                    assert(b->tombstone_cnt > 0);
+                    if (high)
+                        assert(ht_insert_with_hash(table, 32, &count, sizeof(count),
+                                                   &count, sizeof(count)) == HT_INSERT_OK);
+                    else assert(ht_bare_insert(b, 32, count));
+                    ++count;
+                    assert(b->capacity == 128);
+                }
+                if (high) {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        size_t len = 0;
+                        const void *value = ht_find_with_hash(table, 32, &i, sizeof(i), &len);
+                        assert(value && len == sizeof(i) && !memcmp(value, &i, len));
+                    }
+                    ht_destroy(table);
+                } else {
+                    for (uint32_t i = 0; i < count; ++i)
+                        assert(ht_bare_remove_val(b, 32, i));
+                    assert(b->size == 0);
+                    ht_bare_destroy(b);
+                }
+                alloc_mock_end_accounting();
+            }
+        }
+    }
 }
 
 static void test_lazy_overflow_stash_oom_fallback(void) {
@@ -345,6 +540,73 @@ static void test_bare_overflow_growth_oom(void) {
     }
 }
 
+static void test_growth_retry_work(void) {
+    for (unsigned high = 0; high < 2; ++high) {
+        for (uint32_t cap = 4096; cap <= 16384; cap *= 2) {
+            for (int failure = 1; failure <= 2; ++failure) {
+                alloc_mock_reset();
+                alloc_mock_begin_accounting();
+                ht_config_t cfg = {.initial_capacity = cap, .max_load_factor = .75};
+                ht_table_t *t = high ? ht_create(&cfg, simple_hash, NULL, NULL) : NULL;
+                assert(!high || t);
+                ht_bare_t *b = high ? &t->bare : ht_bare_create(&cfg, NULL);
+                assert(b);
+                uint32_t count = cap * 3 / 4;
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (high)
+                        assert(ht_insert_with_hash(t, i + 2, &i, sizeof(i),
+                                                   &i, sizeof(i)) == HT_INSERT_OK);
+                    else assert(ht_bare_insert(b, i + 2, i));
+                }
+                size_t bytes = alloc_mock_get_live_bytes();
+                uint32_t credit = b->shrink_countdown;
+                uint64_t epoch = b->mutation_epoch;
+                uint8_t *block = bare_main_block(b);
+                ht_work_reset();
+                for (uint32_t attempt = 0; attempt < cap / 16; ++attempt) {
+                    /* High-level insertion allocates its payload first. */
+                    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() +
+                                                      failure + (high ? 1 : 0));
+                    if (high)
+                        assert(ht_insert_with_hash(t, count + 2, &count, sizeof(count),
+                                                   &count, sizeof(count)) == HT_INSERT_FAILED);
+                    else assert(!ht_bare_insert(b, count + 2, count));
+                    assert(b->size == count && b->capacity == cap);
+                    assert(bare_main_block(b) == block && b->mutation_epoch == epoch);
+                    assert(b->shrink_countdown == credit);
+                    assert(alloc_mock_get_live_bytes() == bytes);
+                    assert(ht_work_read().rebuild_visits == 0);
+                }
+                assert(alloc_mock_get_fail_count() == (int)(cap / 16));
+                alloc_mock_set_alloc_num_to_fail(-1);
+                if (high) {
+                    assert(check_table_invariants(t) == NULL);
+                    assert(ht_insert_with_hash(t, count + 2, &count, sizeof(count),
+                                               &count, sizeof(count)) == HT_INSERT_OK);
+                } else {
+                    assert(ht_bare_check_invariants(b) == NULL);
+                    assert(ht_bare_insert(b, count + 2, count));
+                }
+                assert(b->capacity == 2 * cap && b->size == count + 1);
+                for (uint32_t i = 0; i <= count; ++i) {
+                    if (high) {
+                        size_t len;
+                        const void *v = ht_find_with_hash(t, i + 2, &i, sizeof(i), &len);
+                        assert(v && len == sizeof(i) && memcmp(v, &i, len) == 0);
+                    } else {
+                        uint32_t v;
+                        assert(ht_bare_find(b, i + 2, &v) && v == i);
+                    }
+                }
+                assert(high ? check_table_invariants(t) == NULL :
+                              ht_bare_check_invariants(b) == NULL);
+                if (high) ht_destroy(t); else ht_bare_destroy(b);
+                alloc_mock_end_accounting();
+            }
+        }
+    }
+}
+
 static void test_bare_shrink_oom(void) {
     alloc_mock_reset();
     alloc_mock_begin_accounting();
@@ -378,6 +640,112 @@ static void test_bare_shrink_oom(void) {
            ht_bare_check_invariants(t) == NULL);
     ht_bare_destroy(t);
     alloc_mock_end_accounting();
+}
+
+/* Keep enough entries alive to avoid the constant-size empty reset. Repeated
+ * late failures must be separated by C/4 removals, not merely C/4 attempts. */
+static void test_shrink_retry_work(void) {
+    for (unsigned high = 0; high < 2; ++high) {
+        for (uint32_t cap = 4096; cap <= 16384; cap *= 2) {
+            alloc_mock_reset();
+            alloc_mock_begin_accounting();
+            ht_config_t cfg = {.initial_capacity = cap,
+                .max_load_factor = .75, .min_load_factor = .25};
+            ht_table_t *table = high ? ht_create(&cfg, simple_hash, NULL, NULL) : NULL;
+            assert(!high || table);
+            ht_bare_t *b = high ? &table->bare : ht_bare_create(&cfg, NULL);
+            assert(b);
+            for (uint32_t i = 0; i < cap / 2; ++i) {
+                if (high)
+                    assert(ht_insert_with_hash(table, i + 2, &i, sizeof(i),
+                                               &i, sizeof(i)) == HT_INSERT_OK);
+                else assert(ht_bare_insert(b, i + 2, i));
+            }
+            for (uint32_t i = 0; i < cap / 4; ++i) {
+                if (high) assert(ht_remove_with_hash(table, i + 2, &i, sizeof(i)) == 1);
+                else assert(ht_bare_remove_val(b, i + 2, i));
+            }
+            assert(b->capacity == cap && b->shrink_countdown == 0);
+            uint32_t key = cap / 4;
+            uint64_t total_work = 0;
+            uint8_t *block = bare_main_block(b);
+            ht_work_reset();
+            alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
+            if (high) assert(ht_remove_with_hash(table, key + 2, &key, sizeof(key)) == 1);
+            else assert(ht_bare_remove_val(b, key + 2, key));
+            assert(alloc_mock_get_fail_count() == 1);
+            assert(b->capacity == cap && b->shrink_countdown == 0);
+            assert(ht_work_read().rebuild_visits == 0);
+            alloc_mock_set_alloc_num_to_fail(-1);
+            if (high)
+                assert(ht_insert_with_hash(table, key + 2, &key, sizeof(key),
+                                           &key, sizeof(key)) == HT_INSERT_OK);
+            else assert(ht_bare_insert(b, key + 2, key));
+            for (unsigned cycle = 0; cycle < 3; ++cycle) {
+                uint32_t removed = cycle == 1 ? 32 : 1;
+                for (uint32_t i = 1; i < removed; ++i) {
+                    if (high)
+                        assert(ht_insert_with_hash(table, key + 2, &key, sizeof(key),
+                                                   &key, sizeof(key)) == HT_INSERT_OK);
+                    else assert(ht_bare_insert(b, key + 2, key));
+                }
+                ht_work_reset();
+                size_t bytes = alloc_mock_get_live_bytes();
+                int failures = alloc_mock_get_fail_count();
+                alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 2);
+                if (high) assert(ht_remove_with_hash(table, key + 2, &key, sizeof(key)) == removed);
+                else assert(ht_bare_remove(b, key + 2) == removed);
+                assert(alloc_mock_get_fail_count() == failures + 1);
+                assert(b->capacity == cap && bare_main_block(b) == block);
+                assert(b->shrink_countdown == cap / 4);
+                /* The destination alone was initialized; the plan failed. */
+                assert(ht_work_read().rebuild_visits == cap / 2);
+                total_work += ht_work_read().rebuild_visits;
+                assert(alloc_mock_get_live_bytes() == bytes -
+                    (high ? removed * (ht_entry_key_storage(sizeof(key)) + sizeof(key)) : 0));
+                alloc_mock_set_alloc_num_to_fail(-1);
+                if (high) assert(check_table_invariants(table) == NULL);
+                else assert(ht_bare_check_invariants(b) == NULL);
+                for (uint32_t i = key + 1; i < cap / 2; ++i) {
+                    if (high) {
+                        size_t len = 0;
+                        const void *v = ht_find_with_hash(table, i + 2, &i, sizeof(i), &len);
+                        assert(v && len == sizeof(i) && memcmp(v, &i, len) == 0);
+                    } else {
+                        uint32_t value;
+                        assert(ht_bare_find(b, i + 2, &value) && value == i);
+                    }
+                }
+                /* Reinsert/remove the same key: insertion earns no credit.
+                 * Keep one credit for the next deliberately failed attempt. */
+                ht_work_reset();
+                for (uint32_t j = 0; j < cap / 4; ++j) {
+                    if (high)
+                        assert(ht_insert_with_hash(table, key + 2, &key, sizeof(key),
+                                                   &key, sizeof(key)) == HT_INSERT_OK);
+                    else assert(ht_bare_insert(b, key + 2, key));
+                    if (j + 1 == cap / 4) break;
+                    if (high) assert(ht_remove_with_hash(table, key + 2, &key, sizeof(key)) == 1);
+                    else assert(ht_bare_remove_val(b, key + 2, key));
+                }
+                assert(b->shrink_countdown == 1 && b->capacity == cap);
+                assert(ht_work_read().rebuild_visits == 0);
+            }
+            assert(total_work <= 2 * (uint64_t)cap);
+            alloc_mock_set_alloc_num_to_fail(-1);
+            if (high) assert(ht_remove_with_hash(table, key + 2, &key, sizeof(key)) == 1);
+            else assert(ht_bare_remove_val(b, key + 2, key));
+            assert(b->capacity == cap / 2);
+            if (high) {
+                assert(check_table_invariants(table) == NULL);
+                ht_destroy(table);
+            } else {
+                assert(ht_bare_check_invariants(b) == NULL);
+                ht_bare_destroy(b);
+            }
+            alloc_mock_end_accounting();
+        }
+    }
 }
 
 static void test_empty_directory_reclaim_oom(void) {
@@ -442,6 +810,37 @@ static void test_empty_directory_reclaim_oom(void) {
                                sizeof(value)) == HT_INSERT_OK);
     assert(ht_remove_with_hash(table, 3, "again", 5) == 1);
     assert(table->bare.capacity == 64 && check_table_invariants(table) == NULL);
+    ht_destroy(table);
+    alloc_mock_end_accounting();
+
+    /* Failed floor replacement still reclaims external metadata, but that
+     * auxiliary cleanup must not suppress the ordinary deletion tick. */
+    alloc_mock_reset();
+    alloc_mock_begin_accounting();
+    table = ht_create(&cfg, simple_hash, NULL, NULL);
+    assert(table);
+    for (unsigned i = 0; i < 65; ++i)
+        assert(ht_insert_with_hash(table, 42, "empty", 5, &value,
+                                   sizeof(value)) == HT_INSERT_OK);
+    assert(!table->entries_in_block);
+    table_block = ht_table_block(table);
+    ht_work_reset();
+    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
+    assert(ht_remove_with_hash(table, 42, "empty", 5) == 65);
+    assert(alloc_mock_get_fail_count() == 1 && table->bare.size == 0 &&
+           table->bare.capacity == 128 && ht_table_block(table) == table_block &&
+           table->bare.shrink_countdown == 0 && table->entries_in_block &&
+           !table->entry_compact);
+    assert(ht_work_read().zombie_steps == 1 &&
+           ht_work_read().rebuild_visits == 0);
+    alloc_mock_set_alloc_num_to_fail(-1);
+    assert(check_table_invariants(table) == NULL);
+    assert(ht_insert_with_hash(table, 42, "again", 5, &value,
+                               sizeof(value)) == HT_INSERT_OK);
+    ht_work_reset();
+    assert(ht_remove_with_hash(table, 42, "again", 5) == 1);
+    assert(table->bare.capacity == 64 && ht_work_read().zombie_steps == 0);
+    assert(check_table_invariants(table) == NULL);
     ht_destroy(table);
     alloc_mock_end_accounting();
 }
@@ -663,6 +1062,100 @@ static void test_bare_create_oom(void) {
     ht_bare_destroy(bare);
 }
 
+static void test_empty_main_repack_oom(void) {
+    for (unsigned high = 0; high < 2; ++high) {
+        int required = high ? 3 : 2; /* Directory, spill, high-level entry array. */
+        for (int fail = 1; fail <= required + 1; ++fail) {
+            alloc_mock_reset();
+            alloc_mock_begin_accounting();
+            ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .75};
+            ht_table_t *t = high ? ht_create(&cfg, simple_hash, NULL, NULL) : NULL;
+            assert(!high || t);
+            ht_bare_t *b = high ? &t->bare : ht_bare_create(&cfg, NULL);
+            assert(b);
+            for (uint32_t key = 0; key < 96; ++key) {
+                if (high) assert(ht_insert_with_hash(t, 0, &key, 4, &key, 4) == HT_INSERT_OK);
+                else assert(ht_bare_insert(b, 0, key));
+            }
+            int allocations = alloc_mock_get_count();
+            size_t bytes = alloc_mock_get_live_bytes();
+            uint64_t epoch = b->mutation_epoch;
+            uint64_t *directory = b->hash_pd;
+            uint32_t credit = b->shrink_countdown;
+            alloc_mock_set_alloc_num_to_fail(allocations + fail);
+            bool ok = high ? ht_repack(t, .75) : ht_bare_repack(b, .75);
+            assert(ok == (fail > required));
+            assert(alloc_mock_get_count() == allocations + (ok ? required : fail));
+            if (!ok) {
+                assert(b->hash_pd == directory && b->capacity == 4 &&
+                       b->mutation_epoch == epoch && b->shrink_countdown == credit);
+                assert(alloc_mock_get_live_bytes() == bytes);
+            } else assert(b->capacity == 128 && b->tombstone_cnt == 11);
+            alloc_mock_set_alloc_num_to_fail(-1);
+            assert(b->size == 96 && b->spill_len == 96 && !b->overflow_len);
+            assert(high ? !check_table_invariants(t) : !ht_bare_check_invariants(b));
+            if (high) ht_destroy(t); else ht_bare_destroy(b);
+            assert(alloc_mock_get_live_allocations() == 0);
+            alloc_mock_end_accounting();
+        }
+    }
+    for (unsigned lanes = 0; lanes < 3; ++lanes) {
+        bool completed = false;
+        for (int fail = 1; fail <= 8 && !completed; ++fail) {
+            alloc_mock_reset();
+            alloc_mock_begin_accounting();
+            ht_config_t cfg = {.initial_capacity = 4096,
+                .max_load_factor = .75, .max_probe_dist = 1};
+            ht_bare_t *b = ht_bare_create(&cfg, NULL);
+            assert(b);
+            if (lanes != 1) assert(ht_bare_insert(b, 0, 100));
+            if (lanes != 0) {
+                for (uint32_t v = 0; v < 8; ++v)
+                    assert(ht_bare_insert(b, 2, v));
+                for (;;) {
+                    size_t slot = 0;
+                    while (slot < b->capacity && !hpd_live(b->hash_pd[slot]))
+                        ++slot;
+                    if (slot == b->capacity) break;
+                    assert(ht_bare_remove_val(b, 2, b->vals[slot]));
+                }
+                assert(b->overflow_len && b->tombstone_cnt);
+            }
+            bool before[101] = {false}, after[101] = {false};
+            ht_iter_t iter = ht_bare_iter_begin(b);
+            uint64_t hash;
+            uint32_t value;
+            while (ht_bare_iter_next(b, &iter, &hash, &value)) {
+                assert(value <= 100);
+                before[value] = true;
+            }
+            uint64_t *directory = b->hash_pd;
+            uint64_t epoch = b->mutation_epoch;
+            size_t size = b->size, tombs = b->tombstone_cnt;
+            alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + fail);
+            completed = ht_bare_repack(b, .75);
+            if (!completed) {
+                assert(alloc_mock_get_fail_count() == 1);
+                assert(b->hash_pd == directory && b->capacity == 4096 &&
+                       b->mutation_epoch == epoch && b->tombstone_cnt == tombs);
+            }
+            /* Validation is never part of the injected-allocation window. */
+            alloc_mock_set_alloc_num_to_fail(-1);
+            assert(b->size == size && ht_bare_check_invariants(b) == NULL);
+            iter = ht_bare_iter_begin(b);
+            while (ht_bare_iter_next(b, &iter, &hash, &value)) {
+                assert(value <= 100 && !after[value]);
+                assert(hash == (value == 100 ? 0 : 2));
+                after[value] = true;
+            }
+            assert(memcmp(before, after, sizeof(before)) == 0);
+            ht_bare_destroy(b);
+            alloc_mock_end_accounting();
+        }
+        assert(completed);
+    }
+}
+
 static void test_bare_repack_oom(void) {
     alloc_mock_reset();
     alloc_mock_set_max_alloc_calls(100);
@@ -715,19 +1208,16 @@ static void test_upsert_oom(void) {
 
     char key[16] = {0};
     char val[32] = {0};
-    bool r = ht_upsert(ht, key, sizeof(key), val, sizeof(val));
-    assert(r);
+    ht_insert_result_t r = ht_upsert(ht, key, sizeof(key), val, sizeof(val));
+    assert(r == HT_INSERT_OK);
     verify_table_state(ht);
 
-    alloc_mock_set_max_alloc_size(1000000);
+    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
     memset(key, 1, sizeof(key));
-    r = ht_upsert(ht, key, sizeof(key), val, 1000000);
-    if (!r) {
-        verify_table_state(ht);
-        printf("  ht_upsert OOM at size threshold: PASS\n");
-    } else {
-        printf("  ht_upsert large value succeeded (no OOM)\n");
-    }
+    r = ht_upsert(ht, key, sizeof(key), val, sizeof(val));
+    assert(r == HT_INSERT_FAILED && alloc_mock_get_fail_count() == 1);
+    verify_table_state(ht);
+    printf("  ht_upsert OOM at next allocation: PASS\n");
     ht_destroy(ht);
 }
 
@@ -748,12 +1238,9 @@ static void test_repack_reserve_oom(void) {
 
     alloc_mock_set_max_alloc_calls(1);
     bool ok = test_ht_repack_capacity(ht, 128);
-    if (!ok) {
-        verify_table_state(ht);
-        printf("  ht_repack OOM at limit=1: PASS\n");
-    } else {
-        printf("  ht_repack at limit=1 succeeded\n");
-    }
+    assert(!ok && alloc_mock_get_fail_count() == 1);
+    verify_table_state(ht);
+    printf("  ht_repack OOM at limit=1: PASS\n");
     ht_destroy(ht);
 }
 
@@ -828,33 +1315,30 @@ static void test_insert_then_oom_preserves_state(void) {
     for (int i = 0; i < 5; i++) {
         memset(keys[i], i, sizeof(keys[i]));
         memset(vals[i], i * 10, sizeof(vals[i]));
-        bool ok = ht_upsert(ht, keys[i], sizeof(keys[i]), vals[i], sizeof(vals[i]));
-        assert(ok);
+        ht_insert_result_t ok = ht_upsert(ht, keys[i], sizeof(keys[i]), vals[i], sizeof(vals[i]));
+        assert(ok != HT_INSERT_FAILED);
     }
 
     verify_table_state(ht);
     size_t size_before = ht_size(ht);
     assert(size_before == 5);
 
-    alloc_mock_set_max_alloc_size(1000000);
+    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
     uint8_t fail_key[8] = {0xFF};
     char fail_val[100000];
     memset(fail_val, 'x', sizeof(fail_val));
-    bool ok = ht_upsert(ht, fail_key, sizeof(fail_key), fail_val, sizeof(fail_val));
-    if (!ok) {
-        verify_table_state(ht);
-        assert(ht_size(ht) == size_before);
-        for (int i = 0; i < 5; i++) {
-            size_t vlen = 0;
-            const void *v = ht_find(ht, keys[i], sizeof(keys[i]), &vlen);
-            assert(v != NULL);
-            assert(vlen == sizeof(vals[i]));
-            assert(memcmp(v, vals[i], sizeof(vals[i])) == 0);
-        }
-        printf("  insert→OOM→verify preserves state: PASS\n");
-    } else {
-        printf("  insert→large→succeeded (no OOM triggered)\n");
+    ht_insert_result_t ok = ht_upsert(ht, fail_key, sizeof(fail_key), fail_val, sizeof(fail_val));
+    assert(ok == HT_INSERT_FAILED && alloc_mock_get_fail_count() == 1);
+    verify_table_state(ht);
+    assert(ht_size(ht) == size_before);
+    for (int i = 0; i < 5; i++) {
+        size_t vlen = 0;
+        const void *v = ht_find(ht, keys[i], sizeof(keys[i]), &vlen);
+        assert(v != NULL);
+        assert(vlen == sizeof(vals[i]));
+        assert(memcmp(v, vals[i], sizeof(vals[i])) == 0);
     }
+    printf("  insert→OOM→verify preserves state: PASS\n");
     ht_destroy(ht);
 }
 
@@ -868,8 +1352,8 @@ static void test_repack_oom_preserves_state(void) {
         char k[8], v[8];
         memset(k, i, sizeof(k));
         memset(v, i * 7, sizeof(v));
-        bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-        assert(ok);
+        ht_insert_result_t ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+        assert(ok != HT_INSERT_FAILED);
     }
 
     verify_table_state(ht);
@@ -878,13 +1362,10 @@ static void test_repack_oom_preserves_state(void) {
 
     alloc_mock_set_max_alloc_calls(1);
     bool ok = test_ht_repack_capacity(ht, 256);
-    if (!ok) {
-        verify_table_state(ht);
-        assert(ht_size(ht) == size_before);
-        printf("  resize→OOM→verify preserves state: PASS\n");
-    } else {
-        printf("  resize at limit=1 succeeded\n");
-    }
+    assert(!ok && alloc_mock_get_fail_count() == 1);
+    verify_table_state(ht);
+    assert(ht_size(ht) == size_before);
+    printf("  resize→OOM→verify preserves state: PASS\n");
     ht_destroy(ht);
 }
 
@@ -914,8 +1395,8 @@ static void test_remove_then_insert_oom(void) {
     alloc_mock_set_max_alloc_calls(1);
     char k[8] = {3};
     char v[8] = {3};
-    bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-    (void)ok;
+    ht_insert_result_t ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+    assert(ok == HT_INSERT_FAILED && alloc_mock_get_fail_count() == 1);
     verify_table_state(ht);
     printf("  remove→insert→OOM→verify: PASS\n");
     ht_destroy(ht);
@@ -928,19 +1409,22 @@ static void test_remove_allows_insert_after_oom(void) {
     assert(ht != NULL);
 
     char k[8] = {0}, v[8] = {0};
-    bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-    assert(ok);
+    ht_insert_result_t ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+    assert(ok != HT_INSERT_FAILED);
     verify_table_state(ht);
 
     alloc_mock_set_max_alloc_calls(1);
-    ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-    if (!ok) {
+    char replacement[128] = {7};
+    ok = ht_upsert(ht, k, sizeof(k), replacement, sizeof(replacement));
+    assert(ok == HT_INSERT_FAILED && alloc_mock_get_fail_count() == 1);
+    if (ok == HT_INSERT_FAILED) {
         verify_table_state(ht);
     }
 
     alloc_mock_reset();
     alloc_mock_set_max_alloc_calls(100);
-    ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+    ok = ht_upsert(ht, k, sizeof(k), replacement, sizeof(replacement));
+    assert(ok == HT_INSERT_UPDATE);
     verify_table_state(ht);
     printf("  insert→OOM→insert again→OK: PASS\n");
     ht_destroy(ht);
@@ -950,39 +1434,6 @@ static void test_remove_allows_insert_after_oom(void) {
 // Spill Lane Tests
 // ============================================================================
 
-static void test_bare_spill_insert_oom(void) {
-    ht_config_t cfg = {
-        .initial_capacity = 4,
-        .max_load_factor = 0.5f,
-        .min_load_factor = 0.0f};
-
-    for (int trial = 0; trial < 20; trial++) {
-        alloc_mock_reset();
-        alloc_mock_set_max_alloc_calls(200);
-        ht_bare_t *bare = ht_bare_create(&cfg, NULL);
-        assert(bare != NULL);
-
-        for (uint32_t i = 0; i < 8; i++) {
-            uint64_t h = simple_hash(&i, sizeof(i), NULL);
-            ht_bare_insert(bare, h, i);
-        }
-
-        verify_bare_state(bare);
-
-        int count_before = alloc_mock_get_count();
-        alloc_mock_reset();
-        alloc_mock_set_alloc_num_to_fail(count_before + 1);
-        bool ok = ht_bare_insert(bare, simple_hash(&(uint32_t){100}, sizeof(uint32_t), NULL), 100);
-        if (!ok) {
-            verify_bare_state(bare);
-            printf("  bare_spill_insert OOM at trial %d: PASS\n", trial);
-            ht_bare_destroy(bare);
-            return;
-        }
-        ht_bare_destroy(bare);
-    }
-    printf("  bare_spill_insert: could not trigger OOM (info only)\n");
-}
 
 static void test_bare_spill_grow_partial_failure(void) {
     ht_config_t cfg = {
@@ -990,30 +1441,40 @@ static void test_bare_spill_grow_partial_failure(void) {
         .max_load_factor = 0.5f,
         .min_load_factor = 0.0f};
 
-    for (int trial = 0; trial < 20; trial++) {
+    for (uint32_t count = 8; count <= 64; count *= 2) {
         alloc_mock_reset();
-        alloc_mock_set_max_alloc_calls(200);
+        alloc_mock_begin_accounting();
         ht_bare_t *bare = ht_bare_create(&cfg, NULL);
         assert(bare != NULL);
 
-        for (uint32_t i = 0; i < 8; i++) {
-            uint64_t h = simple_hash(&i, sizeof(i), NULL);
-            ht_bare_insert(bare, h, i);
+        for (uint32_t i = 0; i < count; ++i)
+            assert(ht_bare_insert(bare, i % 2, i));
+        assert(bare->spill_len == count && bare->spill_cap == count);
+        uint8_t *block = bare->spill_block;
+        uint64_t epoch = bare->mutation_epoch;
+        alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
+        assert(!ht_bare_insert(bare, 0, count));
+        assert(alloc_mock_get_fail_count() == 1);
+        assert(bare->spill_block == block && bare->spill_cap == count &&
+               bare->spill_len == count && bare->size == count &&
+               bare->mutation_epoch == epoch);
+        alloc_mock_set_alloc_num_to_fail(-1);
+        assert(!ht_bare_check_invariants(bare));
+        assert(ht_bare_insert(bare, 0, count));
+        assert(bare->spill_cap == 2 * count && bare->size == count + 1);
+        for (uint32_t i = 0; i <= count; ++i) {
+            assert(hpd_hash(bare_spill_hash_pd(bare)[i]) == i % 2);
+            assert(bare_spill_vals(bare)[i] == i);
         }
-
-        int count_before = alloc_mock_get_count();
-        alloc_mock_reset();
-        alloc_mock_set_alloc_num_to_fail(count_before + 1);
-        bool ok = ht_bare_insert(bare, simple_hash(&(uint32_t){100}, sizeof(uint32_t), NULL), 100);
-        if (!ok) {
-            verify_bare_state(bare);
-            printf("  bare_spill_grow partial failure at trial %d: PASS\n", trial);
-            ht_bare_destroy(bare);
-            return;
+        for (size_t i = bare->spill_len; i < bare->spill_cap; ++i) {
+            assert(bare_spill_hash_pd(bare)[i] == HASH_EMPTY);
+            assert(bare_spill_vals(bare)[i] == VAL_NONE);
         }
+        assert(!ht_bare_check_invariants(bare));
         ht_bare_destroy(bare);
+        alloc_mock_end_accounting();
     }
-    printf("  bare_spill_grow partial failure: could not trigger OOM (info only)\n");
+    printf("  bare_spill_grow transactional OOM and retry: PASS\n");
 }
 
 // ============================================================================
@@ -1032,8 +1493,8 @@ static void test_arena_grow_oom_during_insert(void) {
 
     char key[8] = {0};
     char val_small[16] = {0};
-    bool ok = ht_upsert(ht, key, sizeof(key), val_small, sizeof(val_small));
-    assert(ok);
+    ht_insert_result_t ok = ht_upsert(ht, key, sizeof(key), val_small, sizeof(val_small));
+    assert(ok != HT_INSERT_FAILED);
     verify_table_state(ht);
 
     alloc_mock_set_max_alloc_size(256 * 256);
@@ -1041,13 +1502,10 @@ static void test_arena_grow_oom_during_insert(void) {
     char val_large[256 * 256];
     memset(val_large, 'x', sizeof(val_large));
     ok = ht_upsert(ht, key2, sizeof(key2), val_large, sizeof(val_large));
+    assert(ok == HT_INSERT_FAILED && alloc_mock_get_fail_count() == 1);
 
-    if (!ok) {
-        verify_table_state(ht);
-        printf("  arena_grow OOM during insert: PASS\n");
-    } else {
-        printf("  arena_grow insert succeeded (threshold not restrictive)\n");
-    }
+    verify_table_state(ht);
+    printf("  arena_grow OOM during insert: PASS\n");
     ht_destroy(ht);
 }
 
@@ -1069,8 +1527,8 @@ static void test_small_initial_capacity(void) {
         char k[8], v[8];
         memset(k, i, sizeof(k));
         memset(v, i, sizeof(v));
-        bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-        assert(ok);
+        ht_insert_result_t ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+        assert(ok != HT_INSERT_FAILED);
     }
 
     verify_table_state(ht);
@@ -1092,8 +1550,8 @@ static void test_mandatory_zombie_oom(void) {
         char k[8], v[8];
         memset(k, i, sizeof(k));
         memset(v, i * 3, sizeof(v));
-        bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-        assert(ok);
+        ht_insert_result_t ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+        assert(ok != HT_INSERT_FAILED);
     }
 
     verify_table_state(ht);
@@ -1105,107 +1563,29 @@ static void test_mandatory_zombie_oom(void) {
 // Bug-Finding OOM Tests: Specific vulnerable code paths
 // ============================================================================
 
-static void test_spill_grow_partial_failure_bug(void) {
-    ht_config_t cfg = {
-        .initial_capacity = 4,
-        .max_load_factor = 0.5f,
-        .min_load_factor = 0.0f};
 
-    for (int trial = 0; trial < 30; trial++) {
-        alloc_mock_reset();
-        alloc_mock_set_max_alloc_calls(200);
-        ht_bare_t *bare = ht_bare_create(&cfg, NULL);
-        if (!bare) continue;
-
-        for (uint32_t i = 0; i < 8; i++) {
-            uint64_t h = simple_hash(&i, sizeof(i), NULL);
-            ht_bare_insert(bare, h, i);
-        }
-
-        size_t base_count = alloc_mock_get_count();
-        size_t spill_cap_before = bare->spill_cap;
-
-        alloc_mock_reset();
-        alloc_mock_set_alloc_num_to_fail(base_count + 2);
-        bool ok = ht_bare_insert(bare, simple_hash(&(uint32_t){100}, sizeof(uint32_t), NULL), 100);
-        if (!ok) {
-            if (bare->spill_cap != spill_cap_before) {
-                printf("  spill_grow BUG: spill_cap changed=%zu but insert failed\n",
-                       (size_t)bare->spill_cap);
-            } else {
-                printf("  spill_grow partial failure at trial %d: invariants ok\n", trial);
-            }
-            ht_bare_destroy(bare);
-            return;
-        }
-        ht_bare_destroy(bare);
-    }
-    printf("  spill_grow partial failure: could not trigger (info)\n");
-}
-
-static void test_orphaned_entry_on_bare_insert_fail(void) {
-    alloc_mock_reset();
-    alloc_mock_set_max_alloc_calls(100);
-    ht_table_t *ht = ht_create(NULL, simple_hash, NULL, NULL);
-    assert(ht != NULL);
-
-    for (int i = 0; i < 10; i++) {
-        char k[8], v[8];
-        memset(k, i, sizeof(k));
-        memset(v, i, sizeof(v));
-        ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-    }
-
-    size_t entry_count_before = ht->entry_count;
-
-    alloc_mock_set_max_alloc_calls(1);
-    char k[8] = {100};
-    char v[8] = {100};
-    bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-    if (!ok) {
-        if (ht->entry_count != entry_count_before) {
-            printf("  orphaned_entry BUG: entry_count=%zu expected=%zu\n", 
-                   (size_t)ht->entry_count, entry_count_before);
-        } else {
-            verify_table_state(ht);
-            printf("  orphaned_entry on bare insert fail: PASS\n");
-        }
-    } else {
-        printf("  orphaned_entry: insert succeeded at limit=1\n");
-    }
-    ht_destroy(ht);
-}
 
 static void test_resize_partial_alloc_failure(void) {
     alloc_mock_reset();
-    alloc_mock_set_max_alloc_calls(100);
+    alloc_mock_begin_accounting();
     ht_table_t *ht = ht_create(NULL, simple_hash, NULL, NULL);
-    assert(ht != NULL);
-
-    for (int i = 0; i < 10; i++) {
-        char k[8], v[8];
-        memset(k, i, sizeof(k));
-        memset(v, i, sizeof(v));
-        ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+    assert(ht);
+    for (uint32_t i = 0; i < 10; ++i)
+        assert(ht_upsert(ht, &i, sizeof(i), &i, sizeof(i)) == HT_INSERT_OK);
+    size_t capacity = ht->bare.capacity, bytes = alloc_mock_get_live_bytes();
+    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 2);
+    assert(!test_ht_repack_capacity(ht, 128));
+    assert(alloc_mock_get_fail_count() == 1);
+    assert(ht_size(ht) == 10 && ht->bare.capacity == capacity);
+    assert(alloc_mock_get_live_bytes() == bytes);
+    for (uint32_t i = 0; i < 10; ++i) {
+        size_t length = 0;
+        const void *value = ht_find(ht, &i, sizeof(i), &length);
+        assert(value && length == sizeof(i) && !memcmp(value, &i, length));
     }
-
-    size_t count_before = ht_size(ht);
-    size_t entry_cap_before = ht->entry_cap;
-
-    alloc_mock_set_max_alloc_calls(3);
-    bool ok = test_ht_repack_capacity(ht, 128);
-    if (!ok) {
-        if (ht->entry_cap != entry_cap_before) {
-            printf("  resize_partial BUG: entry_cap changed on failure\n");
-        } else {
-            verify_table_state(ht);
-            assert(ht_size(ht) == count_before);
-            printf("  resize partial alloc failure: PASS\n");
-        }
-    } else {
-        printf("  resize partial: succeeded at limit=3\n");
-    }
+    verify_table_state(ht);
     ht_destroy(ht);
+    alloc_mock_end_accounting();
 }
 
 static void test_cache_evict_bare_insert_fail(void) {
@@ -1226,180 +1606,66 @@ static void test_cache_evict_bare_insert_fail(void) {
     assert(ht_cache_size(cache) == 1);
 
     int base_count = alloc_mock_get_count();
-    alloc_mock_reset();
     alloc_mock_set_alloc_num_to_fail(base_count + 1);
 
     uint8_t entry2[32] = {1};
     ptr = ht_cache_put(cache, entry2, sizeof(entry2));
     if (!ptr) {
-        if (ht_cache_size(cache) != 1) {
-            printf("  cache_evict_bug: size=%zu expected=1\n", ht_cache_size(cache));
-        } else {
-            printf("  cache evict + bare_insert fail: state ok\n");
-        }
+        assert(ht_cache_size(cache) == 1);
+        assert(alloc_mock_get_fail_count() == 1);
     } else {
-        printf("  cache evict: succeeded (no OOM at allocation %d)\n", base_count + 1);
+        /* The cache may satisfy this insertion from preallocated storage. */
+        assert(ht_cache_size(cache) == 2);
+        assert(alloc_mock_get_fail_count() == 0);
     }
     ht_cache_destroy(cache);
 }
 
 static void test_arena_waste_on_failed_update(void) {
     alloc_mock_reset();
-    alloc_mock_set_max_alloc_calls(100);
+    alloc_mock_begin_accounting();
     ht_table_t *ht = ht_create(NULL, simple_hash, NULL, NULL);
-    assert(ht != NULL);
-
-    char k[8] = {0};
-    char v[16] = {0};
-    bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-    assert(ok);
-
-    size_t entry_count_before = ht->entry_count;
-
-    alloc_mock_set_max_alloc_size(1024);
-    char v_large[1400];
-    memset(v_large, 'x', sizeof(v_large));
-
-    ok = ht_upsert(ht, k, sizeof(k), v_large, sizeof(v_large));
-    printf(" after large upsert (ok=%d): entry_count=%zu, fail_count=%d\n",
-           ok, (size_t)ht->entry_count, alloc_mock_get_fail_count());
-
-    if (ok) {
-        printf(" arena waste: update succeeded without OOM\n");
-    } else if (alloc_mock_get_fail_count() == 0) {
-        printf(" arena waste: malloc bypasses mock (known limitation)\n");
-    } else if (ht->entry_count != entry_count_before) {
-        printf(" arena_waste: BUG - entry_count changed from %zu to %zu despite allocation failure\n",
-               entry_count_before, (size_t)ht->entry_count);
-    } else {
-        printf(" arena waste: PASS (entry_count stayed at %zu)\n",
-               (size_t)ht->entry_count);
-    }
+    assert(ht);
+    char key[8] = {0}, old[16] = {3}, replacement[1400] = {7};
+    assert(ht_upsert(ht, key, sizeof(key), old, sizeof(old)) == HT_INSERT_OK);
+    size_t bytes = alloc_mock_get_live_bytes();
+    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
+    assert(ht_upsert(ht, key, sizeof(key), replacement, sizeof(replacement)) ==
+           HT_INSERT_FAILED);
+    assert(alloc_mock_get_fail_count() == 1 && ht_size(ht) == 1);
+    assert(alloc_mock_get_live_bytes() == bytes);
+    size_t length;
+    const void *value = ht_find(ht, key, sizeof(key), &length);
+    assert(value && length == sizeof(old) && !memcmp(value, old, length));
+    verify_table_state(ht);
     ht_destroy(ht);
+    alloc_mock_end_accounting();
 }
 
 static void test_resize_reinsert_fail_returns_success(void) {
     alloc_mock_reset();
-    alloc_mock_set_max_alloc_calls(100);
+    alloc_mock_begin_accounting();
     ht_bare_t *bare = ht_bare_create(NULL, NULL);
-    assert(bare != NULL);
-
-    for (uint32_t i = 0; i < 20; i++) {
-        uint64_t h = simple_hash(&i, sizeof(i), NULL);
-        ht_bare_insert(bare, h, i);
+    assert(bare);
+    for (uint32_t i = 0; i < 20; ++i)
+        assert(ht_bare_insert(bare, i + 2, i));
+    size_t capacity = bare->capacity, bytes = alloc_mock_get_live_bytes();
+    /* The linear builder allocates a plan, not one allocation per reinsert. */
+    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 2);
+    assert(!test_ht_bare_repack_capacity(bare, 64));
+    assert(alloc_mock_get_fail_count() == 1);
+    assert(bare->size == 20 && bare->capacity == capacity);
+    assert(alloc_mock_get_live_bytes() == bytes);
+    for (uint32_t i = 0; i < 20; ++i) {
+        uint32_t value;
+        assert(ht_bare_find(bare, i + 2, &value) && value == i);
     }
-
     verify_bare_state(bare);
-    size_t size_before = bare->size;
-
-    int count_before = alloc_mock_get_count();
-    alloc_mock_reset();
-    alloc_mock_set_alloc_num_to_fail(count_before + 3);
-
-    bool ok = test_ht_bare_repack_capacity(bare, 64);
-    if (!ok) {
-        if (bare->size != size_before) {
-            printf("  reinsert_fail BUG: size=%zu expected=%zu\n",
-                   (size_t)bare->size, size_before);
-        } else {
-            verify_bare_state(bare);
-            printf("  resize reinsert partial fail: PASS\n");
-        }
-    } else {
-        printf("  resize reinsert: succeeded\n");
-    }
     ht_bare_destroy(bare);
+    alloc_mock_end_accounting();
 }
 
-static void test_spill_insert_after_partial_grow(void) {
-    ht_config_t cfg = {
-        .initial_capacity = 4,
-        .max_load_factor = 0.5f,
-        .min_load_factor = 0.0f};
 
-    for (int trial = 0; trial < 30; trial++) {
-        alloc_mock_reset();
-        alloc_mock_set_max_alloc_calls(200);
-        ht_bare_t *bare = ht_bare_create(&cfg, NULL);
-        if (!bare) continue;
-
-        for (uint32_t i = 0; i < 8; i++) {
-            uint64_t h = simple_hash(&i, sizeof(i), NULL);
-            ht_bare_insert(bare, h, i);
-        }
-
-        int count_before = alloc_mock_get_count();
-        alloc_mock_reset();
-        alloc_mock_set_alloc_num_to_fail(count_before + 2);
-
-        bool fail1 = ht_bare_insert(bare, simple_hash(&(uint32_t){50}, sizeof(uint32_t), NULL), 50);
-        
-        size_t spill_len_after = bare->spill_len;
-        size_t size_after = bare->size;
-
-        if (!fail1 && (spill_len_after > 8 || size_after > 9)) {
-            printf("  spill_insert_corruption BUG: spill_len=%zu size=%zu\n", 
-                   spill_len_after, size_after);
-            ht_bare_destroy(bare);
-            return;
-        }
-        
-        if (!fail1) {
-            ht_bare_destroy(bare);
-            continue;
-        }
-
-        alloc_mock_reset();
-        alloc_mock_set_max_alloc_calls(100);
-        
-        bool fail2 = ht_bare_insert(bare, simple_hash(&(uint32_t){60}, sizeof(uint32_t), NULL), 60);
-        
-        if (!fail2) {
-            const char *err = ht_bare_check_invariants(bare);
-            if (err) {
-                printf("  spill corruption after partial grow: %s\n", err);
-                ht_bare_destroy(bare);
-                return;
-            }
-        }
-        
-        ht_bare_destroy(bare);
-    }
-    printf("  spill insert after partial grow: PASS (no corruption)\n");
-}
-
-static void test_do_insert_hash_oom_after_alloc(void) {
-    alloc_mock_reset();
-    alloc_mock_set_max_alloc_calls(100);
-    ht_table_t *ht = ht_create(NULL, simple_hash, NULL, NULL);
-    assert(ht != NULL);
-
-    for (int i = 0; i < 50; i++) {
-        char k[8], v[8];
-        memset(k, i, sizeof(k));
-        memset(v, i, sizeof(v));
-        bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-        assert(ok);
-    }
-
-    size_t entry_count_before = ht->entry_count;
-
-    alloc_mock_set_max_alloc_calls(3);
-    uint8_t k[8] = {200};
-    uint8_t v[8] = {200};
-    bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-    if (!ok) {
-        if (ht->entry_count != entry_count_before) {
-            printf(" do_insert_partial BUG: entry_count drifted\n");
-        } else {
-            verify_table_state(ht);
-            printf(" do_insert_with_hash OOM after alloc: PASS\n");
-        }
-    } else {
-        printf(" do_insert: succeeded (need lower limit)\n");
-    }
-    ht_destroy(ht);
-}
 
 // ============================================================================
 // Cache Tests
@@ -1712,8 +1978,8 @@ static void test_arena_grow_failure_during_update(void) {
 
         char k[8] = {1};
         char v[16] = {0};
-        bool ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
-        if (!ok) { ht_destroy(ht); continue; }
+        ht_insert_result_t ok = ht_upsert(ht, k, sizeof(k), v, sizeof(v));
+        assert(ok == HT_INSERT_OK);
 
         size_t entry_before = ht->entry_count;
 
@@ -1722,8 +1988,9 @@ static void test_arena_grow_failure_during_update(void) {
         memset(v_large, 'x', sizeof(v_large));
 
         ok = ht_upsert(ht, k, sizeof(k), v_large, sizeof(v_large));
+        assert(ok == HT_INSERT_FAILED && alloc_mock_get_fail_count() == 1);
 
-        if (!ok) {
+        if (ok == HT_INSERT_FAILED) {
             if (ht->entry_count != entry_before) {
                 printf("    trial %d: entry_count=%zu expected=%zu\n",
                        trial, (size_t)ht->entry_count, entry_before);
@@ -1868,55 +2135,93 @@ static void test_upsert_replacement_oom_is_atomic(void) {
 }
 
 static void test_entry_compaction_state_oom(void) {
-    alloc_mock_reset();
-    alloc_mock_begin_accounting();
-    ht_config_t cfg = {.initial_capacity = 64, .max_load_factor = .90,
-                       .min_load_factor = 0};
-    ht_table_t *table = ht_create(&cfg, simple_hash, NULL, NULL);
-    assert(table);
-    for (uint32_t i = 0; i < 129; ++i)
-        assert(ht_insert_with_hash(table, i + 2, &i, sizeof(i), &i,
-                                   sizeof(i)) == HT_INSERT_OK);
-    assert(table->entry_cap == 256);
-    for (uint32_t i = 0; i < 64; ++i)
-        assert(ht_remove_with_hash(table, i + 2, &i, sizeof(i)) == 1);
+    for (unsigned spill = 0; spill < 2; ++spill) {
+        alloc_mock_reset();
+        alloc_mock_begin_accounting();
+        ht_config_t cfg = {.initial_capacity = spill ? 1u << 20 : 64, .max_load_factor = .90,
+                           .min_load_factor = 0};
+        ht_table_t *table = ht_create(&cfg, simple_hash, NULL, NULL);
+        assert(table);
+        for (uint32_t i = 0; i < 129; ++i)
+            assert(ht_insert_with_hash(table, spill ? 0 : i + 2, &i, sizeof(i), &i,
+                                       sizeof(i)) == HT_INSERT_OK);
+        assert(table->entry_cap == 256);
+        for (uint32_t i = 0; i < 64; ++i)
+            assert(ht_remove_with_hash(table, spill ? 0 : i + 2, &i, sizeof(i)) == 1);
 
-    uint32_t key = 64;
-    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
-    assert(ht_remove_with_hash(table, key + 2, &key, sizeof(key)) == 1);
-    assert(alloc_mock_get_fail_count() == 1);
-    assert(ht_size(table) == 64 && !table->entry_compact &&
-           table->entry_cap == 256);
-    assert(check_table_invariants(table) == NULL);
+        uint32_t key = 64;
+        /* Spill contraction is a separate allocation before starting compaction. */
+        alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + (spill ? 2 : 1));
+        assert(ht_remove_with_hash(table, spill ? 0 : key + 2, &key, sizeof(key)) == 1);
+        assert(alloc_mock_get_fail_count() == 1);
+        assert(ht_size(table) == 64 && !table->entry_compact &&
+               table->entry_cap == 256);
+        assert(check_table_invariants(table) == NULL);
 
-    alloc_mock_set_alloc_num_to_fail(-1);
-    key = 65;
-    assert(ht_upsert_with_hash(table, key + 2, &key, sizeof(key), &key,
-                               sizeof(key)) == HT_INSERT_UPDATE);
-    assert(table->entry_compact);
-    assert(check_table_invariants(table) == NULL);
-
-    /* Finish-time realloc is best-effort: its failure must not fail the
-     * mutation or discard the completed index-remapping state. */
-    int failures = alloc_mock_get_fail_count();
-    alloc_mock_set_max_alloc_size(128 * sizeof(ht_entry_t));
-    for (unsigned tick = 0;
-         tick < 200 && alloc_mock_get_fail_count() == failures; ++tick) {
-        assert(ht_upsert_with_hash(table, key + 2, &key, sizeof(key), &key,
+        alloc_mock_set_alloc_num_to_fail(-1);
+        key = 65;
+        assert(ht_upsert_with_hash(table, spill ? 0 : key + 2, &key, sizeof(key), &key,
                                    sizeof(key)) == HT_INSERT_UPDATE);
-    }
-    assert(alloc_mock_get_fail_count() > failures);
-    assert(ht_size(table) == 64 && table->entry_compact &&
-           table->entry_cap == 256);
-    assert(check_table_invariants(table) == NULL);
+        assert(table->entry_compact);
+        assert(check_table_invariants(table) == NULL);
 
-    alloc_mock_set_alloc_num_to_fail(-1);
-    assert(ht_upsert_with_hash(table, key + 2, &key, sizeof(key), &key,
-                               sizeof(key)) == HT_INSERT_UPDATE);
-    assert(!table->entry_compact && table->entry_cap == 128);
-    assert(check_table_invariants(table) == NULL);
-    ht_destroy(table);
-    alloc_mock_end_accounting();
+        /* Finish-time realloc is best-effort: its failure must not fail the
+         * mutation or discard the completed index-remapping state. */
+        int failures = alloc_mock_get_fail_count();
+        alloc_mock_set_max_alloc_size(128 * sizeof(ht_entry_t));
+        for (unsigned tick = 0;
+             tick < 200 && alloc_mock_get_fail_count() == failures; ++tick) {
+            assert(ht_upsert_with_hash(table, spill ? 0 : key + 2, &key, sizeof(key), &key,
+                                       sizeof(key)) == HT_INSERT_UPDATE);
+        }
+        assert(alloc_mock_get_fail_count() > failures);
+        assert(ht_size(table) == 64 && table->entry_compact &&
+               table->entry_cap == 256);
+        assert(check_table_invariants(table) == NULL);
+
+        alloc_mock_set_alloc_num_to_fail(-1);
+        assert(ht_upsert_with_hash(table, spill ? 0 : key + 2, &key, sizeof(key), &key,
+                                   sizeof(key)) == HT_INSERT_UPDATE);
+        assert(!table->entry_compact && table->entry_cap == 128);
+        assert(check_table_invariants(table) == NULL);
+        ht_destroy(table);
+        alloc_mock_end_accounting();
+    }
+}
+
+static void test_embedded_return_no_allocation(void) {
+    for (unsigned fail = 1; fail <= 4; ++fail) {
+        alloc_mock_reset();
+        alloc_mock_begin_accounting();
+        ht_config_t cfg = {.initial_capacity = 4, .max_load_factor = .75};
+        ht_table_t *t = ht_create(&cfg, simple_hash, NULL, NULL);
+        assert(t);
+        for (uint32_t key = 0; key < 11; ++key)
+            assert(ht_insert_with_hash(t, key < 5 ? 0 : key + 2,
+                &key, 4, &key, 4) == HT_INSERT_OK);
+        assert(!t->entries_in_block && t->bare.capacity == 8);
+        int allocations = alloc_mock_get_count();
+        alloc_mock_set_alloc_num_to_fail(allocations + (int)fail);
+        uint32_t key = 11;
+        ht_insert_result_t result = ht_insert_with_hash(t, key + 2,
+            &key, 4, &key, 4);
+        if (fail <= 3) {
+            assert(result == HT_INSERT_FAILED && ht_size(t) == 11);
+            assert(!t->entries_in_block && t->bare.capacity == 8);
+            assert(alloc_mock_get_fail_count() == 1);
+        } else {
+            /* Candidate, directory and builder plan are the only allocations;
+             * returning metadata must not allocate a compaction state. */
+            assert(result == HT_INSERT_OK && t->entries_in_block);
+            assert(t->bare.capacity == 16 && ht_size(t) == 12);
+            assert(alloc_mock_get_count() == allocations + 3);
+            assert(alloc_mock_get_fail_count() == 0);
+        }
+        alloc_mock_set_alloc_num_to_fail(-1);
+        assert(!check_table_invariants(t));
+        ht_destroy(t);
+        alloc_mock_end_accounting();
+    }
 }
 
 static void test_checker_oom_is_unavailable(void) {
@@ -1968,6 +2273,26 @@ static void test_large_directory_spill_clear_destroy(void) {
     ht_config_t cfg = {.initial_capacity = 8192,
                        .max_load_factor = .97,
                        .min_load_factor = 0};
+    ht_bare_t *bare = ht_bare_create(&cfg, NULL);
+    assert(bare);
+    for (uint32_t i = 0; i < 32; ++i) assert(ht_bare_insert(bare, 0, i));
+    uint8_t *spill = bare->spill_block;
+    alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + 1);
+    ht_work_reset();
+    ht_bare_clear(bare);
+    assert(alloc_mock_get_fail_count() == 1 && bare->size == 0);
+    assert(bare->spill_block == spill && bare->spill_cap > SPILL_INITIAL);
+    assert(ht_work_read().clear_directory_slots == 0);
+    alloc_mock_set_alloc_num_to_fail(-1);
+    assert(!ht_bare_check_invariants(bare));
+    ht_bare_clear(bare);
+    assert(bare->spill_cap == SPILL_INITIAL && bare->capacity == 8192);
+    assert(ht_bare_insert(bare, 0, 99));
+    uint32_t found;
+    assert(ht_bare_find(bare, 0, &found) && found == 99);
+    ht_bare_destroy(bare);
+    assert(alloc_mock_get_live_allocations() == 0);
+
     ht_table_t *table = ht_create(&cfg, simple_hash, NULL, NULL);
     assert(table);
     size_t baseline_bytes = alloc_mock_get_live_bytes();
@@ -2016,14 +2341,54 @@ static void test_large_directory_spill_clear_destroy(void) {
 // ============================================================================
 
 int run_ht_oom_tests(void) {
+    test_property_invariant_failure_handler();
+    /* Empty-directory misses must not allocate to reclaim retained tombstones.
+     * Keep the next allocation fault armed, and validate outside injection. */
+    for (unsigned high = 0; high < 2; ++high) {
+        alloc_mock_reset();
+        ht_config_t cfg = {.initial_capacity = 4096, .max_load_factor = .97};
+        ht_table_t *table = high ? ht_create(&cfg, simple_hash, NULL, NULL) : NULL;
+        assert(!high || table);
+        ht_bare_t *bare = high ? &table->bare : ht_bare_create(&cfg, NULL);
+        assert(bare);
+        uint32_t key = 7;
+        for (uint32_t i = 0; i < 128; ++i) {
+            if (high) assert(ht_insert_with_hash(table, 2, &key, sizeof(key),
+                                                 &i, sizeof(i)) == HT_INSERT_OK);
+            else assert(ht_bare_insert(bare, 2, i));
+        }
+        assert((high ? ht_remove_with_hash(table, 2, &key, sizeof(key)) :
+                       ht_bare_remove(bare, 2)) == 128);
+        assert(bare->size == 0 && bare->tombstone_cnt > 0);
+        ht_bare_t before = *bare;
+        int allocations = alloc_mock_get_count();
+        alloc_mock_set_alloc_num_to_fail(allocations + 1);
+        for (unsigned i = 0; i < 16; ++i) {
+            if (high) {
+                assert(!ht_find_with_hash(table, 2, &key, sizeof(key), NULL));
+                assert(!ht_remove_with_hash(table, 2, &key, sizeof(key)));
+            } else {
+                assert(!ht_bare_find(bare, 2, NULL));
+                assert(!ht_bare_remove(bare, 2));
+            }
+        }
+        assert(alloc_mock_get_count() == allocations && alloc_mock_get_fail_count() == 0);
+        assert(memcmp(&before, bare, sizeof(before)) == 0);
+        if (high) { verify_table_state(table); ht_destroy(table); }
+        else { verify_bare_state(bare); ht_bare_destroy(bare); }
+    }
+    test_conservative_rebuild_capacity();
     test_bare_spill_linear_work();
     test_high_level_duplicate_linear_work();
     test_direct_growth_and_empty_reclaim_oom();
     test_high_insert_growth_oom_is_logically_atomic();
     test_saturation_maintenance_precedes_failed_rebuild();
+    test_bare_seeded_saturation_rebuild_oom();
     test_lazy_overflow_stash_oom_fallback();
     test_bare_overflow_growth_oom();
     test_bare_shrink_oom();
+    test_growth_retry_work();
+    test_shrink_retry_work();
     test_empty_directory_reclaim_oom();
     test_spill_cleanup_oom();
     test_churn_replacement_oom();
@@ -2031,6 +2396,7 @@ int run_ht_oom_tests(void) {
     test_inc_reports_allocation_failure();
     test_upsert_replacement_oom_is_atomic();
     test_entry_compaction_state_oom();
+    test_embedded_return_no_allocation();
     test_checker_oom_is_unavailable();
     test_validation_does_not_consume_fault();
     test_large_directory_spill_clear_destroy();
@@ -2039,6 +2405,7 @@ int run_ht_oom_tests(void) {
     printf("=== Basic OOM Tests ===\n");
     test_bare_create_oom();
     test_bare_repack_oom();
+    test_empty_main_repack_oom();
     test_create_oom();
     test_upsert_oom();
     test_repack_reserve_oom();
@@ -2053,22 +2420,19 @@ int run_ht_oom_tests(void) {
     test_remove_allows_insert_after_oom();
 
     printf("\n=== Spill Lane Tests ===\n");
-    test_bare_spill_insert_oom();
+    /* One deterministic reserved-hash fixture replaces the old random-hash
+     * spill tests, which never filled the spill lane or required a fault. */
     test_bare_spill_grow_partial_failure();
     test_spill_partial_repack_oom();
-    test_spill_grow_partial_failure_bug();
-    test_spill_insert_after_partial_grow();
 
     printf("\n=== Arena Grow Tests ===\n");
     test_arena_grow_oom_during_insert();
     test_arena_waste_on_failed_update();
 
     printf("\n=== Bug-Finding Tests ===\n");
-    test_orphaned_entry_on_bare_insert_fail();
     test_resize_partial_alloc_failure();
     test_resize_reinsert_fail_returns_success();
     test_cache_evict_bare_insert_fail();
-    test_do_insert_hash_oom_after_alloc();
 
     printf("\n=== Config Edge Cases ===\n");
     test_small_initial_capacity();

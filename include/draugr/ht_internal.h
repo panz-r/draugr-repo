@@ -160,7 +160,8 @@ struct ht_bare {
     uint8_t flags;
     uint16_t flags_padding;
     /* Qualifying main/overflow removals remaining before automatic shrink may
-     * rebuild the directory.  Spill-only work never changes this credit. */
+     * rebuild the directory. A late-OOM shrink spends the credit too;
+     * spill-only work never changes it. */
     uint32_t shrink_countdown;
 
     uint32_t size;
@@ -260,6 +261,18 @@ static inline void bare_set_tomb(ht_bare_t *t, size_t slot, size_t home) {
 // High-Level Table Structure
 // ============================================================================
 
+/* Cold compaction state is exposed only in the internal header so structural
+ * diagnostics can test its cached list endpoints without duplicating layout. */
+struct ht_entry_compact_state {
+    uint32_t target_cap;
+    uint32_t low_free_head;
+    uint32_t low_free_tail;
+    uint32_t high_free_head;
+    uint32_t high_free_tail;
+    size_t lane_cursor;
+    bool rewind;
+};
+
 struct ht_table {
     ht_bare_t bare;
 
@@ -298,8 +311,29 @@ static inline const uint8_t *ht_table_block_const(const ht_table_t *t) {
 // Bare Table Internal Functions
 // ============================================================================
 
+#ifdef DRAUGR_HT_WORK_COUNTERS
+/* Single-thread test instrumentation; not part of the library ABI. Counts
+ * slot/record work, not payload bytes or allocator internals. Reset after
+ * setup and snapshot before validation to exclude diagnostic traversals. */
+typedef struct {
+    uint64_t probes, zombie_prefix, zombie_process, zombie_lookahead;
+    uint64_t zombie_writes, primitive_probes, rebuild_visits;
+    uint64_t rebuild_stash_probes; /* Examined planned-stash groups. */
+    uint64_t clear_directory_slots; /* Logical slots initialized by clear. */
+    uint64_t spill_moves, spill_copies, metadata_visits, metadata_moves;
+    /* Logical initialized records; successful realloc charges potential
+     * relocation even when the allocator can keep the allocation in place. */
+    uint64_t metadata_initializations, iterator_main_visits;
+    uint64_t zombie_steps;
+} ht_work_counters_t;
+void ht_work_reset(void);
+ht_work_counters_t ht_work_read(void);
+#endif
+
 size_t  next_pow2(size_t n);
-double  bare_compute_x(const ht_bare_t *t);
+/* Diagnostic current main-directory occupancy. This is deliberately distinct
+ * from the configured-load x used to schedule Zombie maintenance. */
+double  bare_compute_current_occupancy(const ht_bare_t *t);
 
 bool    bare_spill_grow(ht_bare_t *t);
 bool    bare_spill_insert(ht_bare_t *t, uint64_t h48, uint32_t val);

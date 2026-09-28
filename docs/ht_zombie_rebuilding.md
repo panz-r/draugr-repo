@@ -46,14 +46,173 @@ operations or a mechanically established transfer of the theorem. Identical
 placement hashes can still require linear scans, and resizing still requires
 allocation. Safety must hold even for these inputs.
 
+## Accounting obligations
+
+For capacity `C`, use the configured `x = 1/(1-max_load_factor)`, not the
+instantaneous load. Rounding the spacing up changes it by less than one;
+doubling that rounded spacing preserves the interval/primitive ratio. The
+clipped interval at wraparound and tables smaller than an interval are boundary
+cases, not permission to stop a probe before finding a live entry. The paper's
+Section 4 analysis (in particular pushing tombstones and Theorem 6) is the
+basis for the expected `O(x)` interval-work target.
+
+The implementation-specific charges are separate from that theorem:
+
+- Once main occupancy or physical saturation triggers an insertion rebuild,
+  both layers choose one final power-of-two capacity for all non-spill entries
+  plus the pending insertion, below the configured maximum load and with an
+  empty-slot reserve. Overflow does not trigger growth, but is conservatively
+  included in this target: optional stash allocation can fail and repatriate
+  every stash entry. Thus the configured `x` remains valid after rebuilding.
+  Reserved-hash spill entries are excluded. No intermediate rebuilds or new
+  reclamation credits are introduced.
+- A saturation fallback builds the directory in linear time using counting,
+  not repeated insertion. Both layers seed primitives: merely clearing all
+  tombstones would not restore the distribution used by the expected-time
+  argument. After a successful rebuild, primitives consume at
+  most about one third of the `C/x` free slots. A mutation adds only a constant
+  number of occupied slots, including primitives. Refilling this slack takes
+  `Omega(C/x)` mutations, paying `O(x)` amortized for a subsequent saturation
+  rebuild; tiny-table rounding contributes constant-sized boundary cases.
+  Failed growth/saturation rebuilds do not establish new slack or reset credits.
+  They acquire both required blocks before linear HT initialization. Bare
+  tables reserve the raw directory first, then raw planning storage; high-level
+  tables reserve raw planning storage first, then the zeroed directory block.
+  The builder clears the plan only after both allocations succeed; optional
+  stash failure falls back to the main directory. Allocator
+  internals and payload copying remain separate costs. Shrinking and explicit
+  repacking retain their existing allocation paths.
+  Scratch-first ordering in the bare path regressed successful growth at
+  capacity 16384 by 13-28% in distributed/sequential-home measurements;
+  directory-first raw reservation avoided that regression without reinstating
+  initialization before the last required allocation.
+  Shrink attempts that initialize a destination spend their deletion credits
+  even if a later allocation fails: rearming the old directory's `C/4`
+  countdown bounds repeated failed initialization by the removals paying for it.
+  Failure of the first allocation does no linear library work and permits an
+  immediate retry; constant-sized empty-directory replacement does likewise.
+- Automatic size changes reset `shrink_countdown` to `C/4`. Qualifying
+  directory removals, not spill removals, earn this credit. It pays for the
+  shrink and possible immediate regrowth even when minimum/maximum loads are
+  close or the table becomes empty. Ordinary geometric growth pays from
+  insertions. Thus resize overhead is amortized constant in table size for
+  fixed load configuration; eager empty-directory reclamation would break
+  this argument on insert/remove oscillation.
+- Spill growth doubles; contraction waits for quarter occupancy and retains
+  room for at least twice the survivors in external storage. High-level tables
+  may instead return up to eight survivors to the eight-entry embedded reserve;
+  this fixed-size exception costs O(1), including any immediate regrowth.
+  Single removal relocates at most one
+  record, while bulk filtering remains linear. Finding a matching record in
+  this lane still costs a scan; adversarial reserved hashes are not a
+  constant-time dictionary guarantee.
+- Metadata compaction budgets eight scan/partition steps per successful
+  mutation, plus bulk-removal credit. The quarter-full trigger pays for the
+  final half-size copy/reallocation. Skipping an empty main lane consumes one
+  step, retains absolute cursor coordinates, and never initiates a rebuild.
+  New high indices request rewind; relocation normalizes moved indices;
+  directory rebuilds reset the cursor. Quiescent tables may retain capacity.
+  An external array whose entire capacity fits the embedded reserve returns
+  there on the next successful mutation, preserving indices and free lists.
+  This copies at most 64 records, even when cancelling active compaction, so
+  it needs neither a quarter-full trigger nor extra resize credits.
+- Rebuild source passes and iterator initialization skip a known-empty main
+  lane; spill and overflow records are still visited. Destination construction
+  retains its normal initialization work. These shortcuts do not authorize
+  early shrinking or spend/reset resize credits. Validation deliberately scans
+  the directory instead of trusting the live count it is checking.
+- If both main and overflow membership are empty, explicit repacking needs no counting
+  plan: primitive tombstones are seeded directly at their logical homes in the
+  new empty directory. Spill copying and capacity selection are unchanged.
+  Automatic rebuilding retains its existing preflight allocation path.
+  The shortcut is isolated in a cold helper: placing it in the ordinary builder
+  regressed LTO repacks, and extending dispatch to automatic rebuilding
+  regressed churn. The retained explicit-only path improved spill-only repacks
+  by 32-52% across both layers at capacities 4096/16384/65536 in twenty paired
+  measurements after five warmups. Ordinary/mixed repack controls stayed within
+  2%; the original churn executable remained byte-identical to its baseline.
+
+Duplicate enumeration/removal, key comparison, payload copying and allocator
+costs must be charged separately from the paper's single-key dictionary
+operations. These qualifications apply to `ht_table` as well as `ht_bare`.
+
 ## Validation
 
 `ht_zombie` checks every mutation and intermediate maintenance state against
 an exact multimap, including wraparound, pushing tombstones, duplicate hashes,
 overflow fallback, mandatory maintenance, and repacking. Existing HT/HT-cache
 tests cover the high-level owner and allocation-failure paths. The focused
-CBMC harness covers both wrapped prefixes and pushing-boundary reachability;
-its twenty-second CTest limit also guards against accidental multi-lap scans.
+CBMC harness covers both wrapped prefixes and pushing-boundary reachability,
+with nondeterministic selection of concrete boundary cursors. A fully symbolic
+cursor exceeded the runner's memory limit; concrete alternatives preserve the
+original fixtures and make simplification tractable. Its twenty-second CTest
+limit is a hang guard, not a proof of scan complexity. Unwinding assertions
+remain enabled.
+
+The allocation-free bare checker validates logical-home reachability and
+ordering for both live entries and tombstones (equal homes are valid). It
+walks once from an empty slot, or twice for a full circular directory, keeping
+validation linear even for collision runs. Native regressions cover malformed
+tombstones, wrapped runs and full-circle layouts.
+
+Compile-time-only `DRAUGR_HT_WORK_COUNTERS` instrumentation checks that each
+Zombie prefix, processing phase and cleanup/write sequence advances at most
+`C` positions, and each primitive probe visits at most `C` slots. There are at
+most two primitives per step. Sparse lookahead can reread three words after a
+failed batch, so processing reads have a conservative `4*C` bound (prefix plus
+processing `5*C`), not a single combined one-lap bound. No scan truncation was
+added. The counters live outside table objects and are absent from normal
+library builds; they are single-thread test instrumentation, not a public API.
+Rebuild accounting includes each examined planned-stash group, bounded by
+`HT_OVERFLOW_STASH_CAP * entries` in the placement pass. Collisions can change
+the actual work, but not this linear bound. A per-entry exhausted-quota guard
+improved early-exhaustion repacks but regressed repeated bare repacks by about
+24% in an isolated paired run, so it was not retained.
+
+Clear accounts for each initialized directory slot separately through
+`clear_directory_slots`. When main membership and tombstone count are both
+zero, the directory needs no writes: empty-slot values are unobservable.
+Retained tombstones still require clearing. This shortcut leaves auxiliary
+cleanup, cursor/epoch changes and the shrink-credit reset intact; it neither
+reclaims directory capacity nor changes automatic maintenance scheduling.
+In five-warmup/twenty-pair pinned-core measurements, empty and spill-only
+clears at capacities 65536 and 1048576 improved 93-99.9% across both layers.
+Populated and tombstone-only clear controls regressed by less than 1%; none
+of the ten standard churn controls exceeded the 2% regression threshold.
+
+`ht_zombie` includes spill-drain relocation/copy bounds, resize-credit
+oscillation checks, native sparse scan-bound checks and a short hover matrix.
+The full opt-in matrix reuses the same source and executable:
+
+```sh
+./build-debug/tests/test_ht_zombie --work-matrix
+```
+
+It covers capacities 4096/16384/65536, loads .50/.75/.90/.95/.97, eight seeds,
+bare/high-level tables and disabled/enabled stash, with 100,000 replacement
+pairs per case. Shrinking is disabled and there are no explicit repacks.
+Setup is excluded; final exact membership and invariant validation are outside
+the measured window. Each pair includes a lookup, removal and insertion. The
+mean accounted work per basic operation must be at most `128*x`; seed-averaged
+work at fixed load must vary by at most a factor of two across capacities.
+These deliberately broad regression envelopes are not asymptotic proofs.
+
+Counters measure probes, logical Zombie processing, speculative lookahead,
+Zombie writes, primitive probes, builder traversal/initialization, spill record
+relocation/copying and metadata scan/move/initialization work. Successful
+metadata reallocations conservatively charge `min(old_capacity, new_capacity)`
+potentially relocated records, even if the allocator grows in place; failed
+reallocations charge no relocation. Initialization counts records, not bytes.
+The separate `iterator_main_visits` counter is excluded from the dictionary
+operation metric. A successful sparse batch is
+conservatively charged both logical progress and lookahead; these are work
+units, not hardware load-instruction counts. Payload bytes and allocator
+internals are excluded. Initialization and validation are kept outside the
+measurement window by resetting/snapshotting counters; initialization caused
+by measured mutations is included. Cardinality-cycle tests bound cumulative
+metadata growth, compaction and directory work, while empty-main tests compare
+iteration/repacking at capacities 4096 and 1048576 with identical auxiliary
+contents.
 
 The reusable `bench_ht_churn` benchmark runs the reported hot/scan workload:
 
@@ -62,6 +221,10 @@ The reusable `bench_ht_churn` benchmark runs the reported hot/scan workload:
 ./build-benchmark/benchmarks/bench_ht_churn 1000000 64 collision
 ./build-benchmark/benchmarks/bench_ht_churn 200000 1024 sparse
 ./build-benchmark/benchmarks/bench_ht_churn 200000 1024 sparse-collision
+./build-benchmark/benchmarks/bench_ht_churn_work 100000 16384 hover-bare .97 1 0
+./build-benchmark/benchmarks/bench_ht_churn_work 100000 16384 hover-table .97 1 8
+./build-benchmark/benchmarks/bench_ht_churn_work 4096 4096 spill-drain
+./build-benchmark/benchmarks/bench_ht_churn_hover 1048576 64 spill-grow
 ```
 
 The optional `collision` mode maps every key to one non-reserved hash so the
@@ -77,6 +240,24 @@ directory, spill, and any overflow). Sparse mode reports zero misses and uses
 a different digest trace, so compare results only within a mode. Compare
 interleaved runs on one pinned core; misses, digests, and bytes must agree.
 Timing is operation cost for these traces, not application benefit.
+
+Extended modes accept optional occupancy, seed and stash threshold. Their CSV
+starts with mode, operations, capacity, occupancy, seed, stash threshold, CPU
+nanoseconds, wall nanoseconds and digest. The work-instrumented sibling appends
+named counters. Use `bench_ht_churn_hover` for uninstrumented extended-mode
+timing; counter updates intentionally perturb timing. These sibling executables
+reuse the existing source. Combining all modes into the original executable
+changed LTO reachability and regressed collision timing by about 30%, so the
+original driver remains isolated. Original-mode output is unchanged.
+
+`spill-grow` times insertion into an initially empty bare spill lane, including
+its geometric allocations and copies. Inputs are prepared before timing;
+record-by-record packed-lane validation follows timing and stays linear.
+Removing redundant spill hash zeroing improved this workload by 7.1–9.0%
+at 65536, 1048576 and 4194304 insertions, but regressed sparse-collision churn
+by 2–3% in the LTO build. A three-way comparison against baseline and the
+same fixes with zeroing restored isolated that trade-off; the zeroing removal
+was not retained. Both allocation modes already guarantee zeroed hash storage.
 
 A general four-empty fast path saved about 70–72% in sparse churn, but slowed
 1024-capacity collision churn by 10%; it was not retained. The selected path
@@ -110,6 +291,29 @@ a maintenance trade-off, not a universal speedup. The new wrapped-prefix
 CBMC regression finished in approximately 0.6 seconds on this host.
 
 ### Qualification status
+
+The 2026-09-27 audit changes passed the 480-case work matrix (48 million
+replacement pairs), including the expanded metadata accounting: maximum
+accounted work was `16.37*x` per basic operation,
+maximum fixed-load capacity-mean ratio was 1.194, and no hover case rebuilt its
+directory. Draining 4096 identical bare spill entries moved 4095 records and
+copied 2044 records during contraction, with no directory work. The focused
+Debug/CBMC tests, ASan, malloc-ASan, UBSan and allocation-failure tests passed.
+
+Against the pre-change executable, five warmup plus twenty alternating-order
+CPU-0-pinned pairs of 100,000 operations covered normal/collision capacities
+512/1024/4096 and sparse/sparse-collision capacities 1024/4096. Median CPU-time
+ratios for this follow-up ranged from 0.9936 to 1.0082 against the executable
+saved before these five fixes; digests, misses and retained bytes matched.
+
+The subsequent saturation/removal follow-up retained primitive seeding and
+single-visit bulk removal, but rejected the spill-zeroing optimization above.
+The same ten-case paired churn protocol against its own pre-change executable
+ranged from 1.28% faster to 1.11% slower, with matching digests, misses and
+retained bytes. A 16-match removal fixture used 18 probes instead of 34;
+wrapped, mixed-hash and overflow fixtures separately enforce single visits.
+This preserves the existing sparse optimization and stays within the 2%
+regression tolerance. Instrumented binaries were not used for timing.
 
 The shared-table debug and release suites, UBSan, both allocator ASan paths,
 allocation-failure tests, and bounded CBMC regressions passed. Extended Zombie

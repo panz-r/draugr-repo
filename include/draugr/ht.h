@@ -18,6 +18,9 @@
  *   c_b*x slots; a saturated directory may need an extra interval to recover
  *   an empty slot. Spill-only inserts do not advance maintenance.
  *   (Chesetti, Shi, Phillips, Pandey, SIGMOD 2025)
+ *
+ * Traversal and duplicate-match order are unspecified in both layers and
+ * may change after any mutation, including removal from a packed lane.
  */
 
 #include <stddef.h>
@@ -50,7 +53,10 @@ typedef bool (*ht_eq_fn)(const void *key_a, size_t len_a,
 
 typedef struct {
     size_t initial_capacity;   // Rounded up to a supported power of two (default 64)
-    double max_load_factor;    // Main-directory grow threshold (default 0.75)
+    /* Main-directory grow threshold: nonpositive/NaN becomes 0.75; values
+     * above 0.97 (including +infinity) become 0.97. Growth, Zombie spacing,
+     * and shrink eligibility use this normalized maximum. */
+    double max_load_factor;
     double min_load_factor;    // Main-directory shrink threshold; 0 or >= max/2 disables
     size_t max_probe_dist;     // Soft threshold for trying overflow stash (0 disables, default 255)
 } ht_config_t;
@@ -81,6 +87,9 @@ void ht_bare_clear(ht_bare_t *t);
 /* Bytes retained by a standalone bare table, excluding allocator overhead. */
 size_t ht_bare_resident_bytes(const ht_bare_t *t);
 
+/* Automatic insertion rebuilds reserve for all non-spill membership plus the
+ * pending entry at max_load_factor, including optional overflow repatriation.
+ * Overflow/spill occupancy alone does not trigger directory growth. */
 bool ht_bare_insert(ht_bare_t *t, uint64_t hash, uint32_t val);
 bool ht_bare_find(const ht_bare_t *t, uint64_t hash, uint32_t *out_val);
 void ht_bare_find_all(const ht_bare_t *t, uint64_t hash,
@@ -153,7 +162,9 @@ bool ht_bare_iter_next(ht_bare_t *t, ht_iter_t *iter,
 // first run in-place Zombie maintenance, which can change tombstone statistics,
 // layout, cursor, and mutation epoch and therefore invalidate active iterators
 // even if a later allocation fails. Private entry metadata may temporarily
-// retain reserved capacity. External metadata begins incremental index
+// retain reserved capacity. External metadata fitting the fixed embedded
+// reserve returns there on the next successful mutation without remapping.
+// Larger external metadata begins incremental index
 // compaction at quarter occupancy. Successful later mutations perform bounded
 // progress until every authoritative lane reference has been visited, then the
 // allocation contracts to half capacity. A quiescent nonempty table may retain
@@ -187,7 +198,7 @@ ht_table_t *ht_create_with_arena(const ht_config_t *cfg,
                                     void *user_ctx, struct arena *arena);
 
 // ht_destroy: free all internal storage and the table itself.
-// With arena mode, each live entry's kv storage is returned via arena_free.
+// With arena mode, each live entry's kv storage is returned via arena_free_aligned.
 void ht_destroy(ht_table_t *t);
 
 // ht_clear: remove all entries, keeping the table usable.

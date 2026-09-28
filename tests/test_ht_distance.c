@@ -87,7 +87,7 @@ static void reachability_layouts(void) {
     table->size = 3;
     table->tombstone_cnt = 0;
     error = ht_bare_check_invariants(table);
-    assert(error && strstr(error, "early termination"));
+    assert(error && strstr(error, "decreasing logical home"));
     ht_bare_destroy(table);
 
     config.initial_capacity = 4;
@@ -109,7 +109,7 @@ static void reachability_layouts(void) {
     table->size = 4;
     table->tombstone_cnt = 0;
     error = ht_bare_check_invariants(table);
-    assert(error && strstr(error, "early termination"));
+    assert(error && strstr(error, "decreasing logical home"));
     ht_bare_destroy(table);
 
     table = ht_bare_create(&config, NULL);

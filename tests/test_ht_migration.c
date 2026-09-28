@@ -1227,7 +1227,7 @@ static int test_migration_resize_exact_fit(void) {
 
     /* Insert one more without violating the rebuilt load bound. */
     int extra = 999;
-    assert(ht_upsert(t, "extra", 5, &extra, sizeof(int)));
+    assert(ht_upsert(t, "extra", 5, &extra, sizeof(int)) == HT_INSERT_OK);
 
     ht_stats(t, &st);
     assert(st.capacity == 16);
@@ -1364,9 +1364,9 @@ static int test_migration_tiny_wrap(void) {
 
     /* Insert 3 keys */
     int v1 = 10, v2 = 20, v3 = 30;
-    assert(ht_upsert(t, "a", 1, &v1, sizeof(int)));
-    assert(ht_upsert(t, "b", 1, &v2, sizeof(int)));
-    assert(ht_upsert(t, "c", 1, &v3, sizeof(int)));
+    assert(ht_upsert(t, "a", 1, &v1, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert(t, "b", 1, &v2, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert(t, "c", 1, &v3, sizeof(int)) == HT_INSERT_OK);
 
     INV_CHECK(t, "test_tiny_wrap: after 3 inserts");
 
@@ -1382,7 +1382,7 @@ static int test_migration_tiny_wrap(void) {
 
     /* Reinsert at deleted position */
     int v4 = 40;
-    assert(ht_upsert(t, "b", 1, &v4, sizeof(int)));
+    assert(ht_upsert(t, "b", 1, &v4, sizeof(int)) == HT_INSERT_OK);
 
     INV_CHECK(t, "test_tiny_wrap: after reinsert");
 

@@ -8,10 +8,12 @@
  *
  *   2. High-level table (ht_table_t): key → value
  *      Wraps ht_bare_t, adds hash function, key comparison, arena storage.
- *      Current public API (ht_insert, ht_find, etc.) unchanged.
+ *      Public ht_* operations manage the embedded bare directory.
  *
  * SoA probe layout (both layers):
- *   hash_pd[i] — uint64_t: lower 48 bits = hash, upper 16 bits = probe_dist
+ *   hash_pd[i] — uint64_t: lower 48 bits = hash, upper 16 bits = encoded distance
+ *      UINT16_MAX escapes to the exact distance derived from hash and slot;
+ *      it is not a displacement limit.
  *   vals[i]    — uint32_t: live value, or low 32 bits of a tombstone's home
  *
  * Sentinels:
@@ -20,7 +22,8 @@
  *   hash_pd lower 48 bits >= 2  →  live entry
  *
  * Hash values 0 and 1 (lower 48 bits) are reserved.  Entries whose hash
- * falls in this range go to a small "spill lane" instead of the main table.
+ * falls in this range go to a dynamically sized "spill lane" instead of the
+ * main table. Unlike the overflow stash, this lane has no fixed small cap.
  */
 
 #include "draugr/ht_internal.h"
@@ -30,6 +33,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+
+#ifdef DRAUGR_HT_WORK_COUNTERS
+static ht_work_counters_t ht_work;
+void ht_work_reset(void) { memset(&ht_work, 0, sizeof(ht_work)); }
+ht_work_counters_t ht_work_read(void) { return ht_work; }
+#define HT_WORK(field, amount) (ht_work.field += (amount))
+#else
+#define HT_WORK(field, amount) ((void)0)
+#endif
 
 // ============================================================================
 // Constants
@@ -52,16 +64,6 @@ static bool ht_maybe_shrink_spill(ht_table_t *t);
 static bool ht_reset_empty_directory(ht_table_t *t);
 static bool bare_maybe_shrink_spill(ht_bare_t *t);
 static bool bare_reset_empty_directory(ht_bare_t *t);
-
-struct ht_entry_compact_state {
-    uint32_t target_cap;
-    uint32_t low_free_head;
-    uint32_t low_free_tail;
-    uint32_t high_free_head;
-    uint32_t high_free_tail;
-    size_t lane_cursor;
-    bool rewind;
-};
 
 enum { HT_ENTRY_COMPACT_WORK = 8 };
 
@@ -106,6 +108,21 @@ static void *ht_owned_calloc(void *allocator, size_t count, size_t size,
     (void)alignment;
 #endif
     return calloc(count, size);
+}
+
+/* Preflight scratch without linear clearing before other required allocations
+ * succeed. Arena storage still needs explicitly requested typed alignment. */
+static uint32_t *bare_alloc_build_plan(void *allocator, size_t capacity) {
+    size_t bytes;
+    if (!checked_mul_size(capacity, sizeof(uint32_t), &bytes) || !bytes)
+        return NULL;
+#ifndef DRAUGR_USE_MALLOC
+    if (allocator)
+        return arena_alloc_aligned(allocator, bytes, _Alignof(uint32_t));
+#else
+    (void)allocator;
+#endif
+    return malloc(bytes);
 }
 
 static void ht_owned_free(void *allocator, void *ptr) {
@@ -194,7 +211,40 @@ static uint8_t *bare_alloc_main_block(void *allocator, size_t capacity) {
     if (sz == 0) return NULL;
     uint8_t *block = ht_owned_calloc(allocator, 1, sz, _Alignof(uint64_t));
     if (!block) return NULL;
+    /* Charge initialization even if a later builder allocation fails. */
+    HT_WORK(rebuild_visits, capacity);
     memset(block + capacity * sizeof(uint64_t), 0xFF, capacity * sizeof(uint32_t));
+    return block;
+}
+
+/* Reserve both allocations before initializing either. Scratch-first regressed
+ * bare growth 13-28% at capacity 16384; retaining directory-first order avoided
+ * it. Neither required allocation failure may pay linear initialization.
+ * Keep this allocation-only path cold: inlining also regressed LTO churn. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+static uint8_t *bare_preflight_main_block(void *allocator, size_t capacity,
+                                         uint32_t **plan) {
+    size_t bytes = bare_main_block_size(capacity);
+    if (!bytes) return NULL;
+    uint8_t *block;
+#ifndef DRAUGR_USE_MALLOC
+    if (allocator)
+        block = arena_alloc_aligned(allocator, bytes, _Alignof(uint64_t));
+    else
+#endif
+        block = malloc(bytes);
+    if (!block) return NULL;
+    *plan = bare_alloc_build_plan(allocator, capacity);
+    if (!*plan) {
+        ht_owned_free(allocator, block);
+        return NULL;
+    }
+    memset(block, 0, capacity * sizeof(uint64_t));
+    memset(block + capacity * sizeof(uint64_t), 0xff,
+           capacity * sizeof(uint32_t));
+    HT_WORK(rebuild_visits, capacity);
     return block;
 }
 
@@ -279,7 +329,9 @@ static void ht_entry_compact_normalize(ht_bare_t *bare, uint32_t *value) {
         return;
     }
     t->entries[low] = t->entries[high];
+    HT_WORK(metadata_moves, 1);
     memset(&t->entries[high], 0, sizeof(t->entries[high]));
+    HT_WORK(metadata_initializations, 1);
     entry_free_list_push(t, &state->high_free_head,
                          &state->high_free_tail, high);
     *value = low;
@@ -297,7 +349,7 @@ static size_t bare_nonspill_count(const ht_bare_t *t) {
     return (size_t)t->size - t->spill_len;
 }
 
-double bare_compute_x(const ht_bare_t *t) {
+double bare_compute_current_occupancy(const ht_bare_t *t) {
     double lf = (double)bare_main_live_count(t) / (double)t->capacity;
     if (lf >= 1.0) return (double)t->capacity;
     if (lf < 0.01) return 1.0;
@@ -322,7 +374,11 @@ bool bare_spill_grow(ht_bare_t *t) {
                                          _Alignof(uint64_t));
     if (!new_block) return false;
 
+  /* ht_owned_calloc already zeroes hashes. Removing the explicit hash clears
+   * sped spill growth 7-9%, but regressed sparse-collision churn 2-3% with LTO;
+   * retain them until that code-generation trade-off can be avoided. */
   if (old_cap > 0) {
+    HT_WORK(spill_copies, old_cap);
     uint64_t *old_hash_pd = (uint64_t*)t->spill_block;
     uint32_t *old_vals = (uint32_t*)(t->spill_block + old_cap * sizeof(uint64_t));
 
@@ -361,6 +417,7 @@ bool bare_spill_insert(ht_bare_t *t, uint64_t h48, uint32_t val) {
 
 bool bare_spill_find(const ht_bare_t *t, uint64_t h48, uint32_t *out_val) {
     for (size_t i = 0; i < t->spill_len; i++) {
+        HT_WORK(probes, 1);
         if (hpd_hash(bare_spill_hash_pd_const(t)[i]) == h48) {
             if (out_val) *out_val = bare_spill_vals_const(t)[i];
             return true;
@@ -373,6 +430,7 @@ void bare_spill_find_all(const ht_bare_t *t, uint64_t h48,
                          ht_bare_callback cb, void *user_ctx) {
     uint64_t epoch = t->mutation_epoch;
     for (size_t i = 0; i < t->spill_len; i++) {
+        HT_WORK(probes, 1);
         if (hpd_hash(bare_spill_hash_pd_const(t)[i]) == h48) {
             if (!cb(bare_spill_vals_const(t)[i], user_ctx) ||
                 t->mutation_epoch != epoch)
@@ -385,8 +443,10 @@ size_t bare_spill_remove(ht_bare_t *t, uint64_t h48) {
     size_t write = 0;
     size_t old_len = t->spill_len;
     for (size_t read = 0; read < old_len; ++read) {
+        HT_WORK(probes, 1);
         if (hpd_hash(bare_spill_hash_pd(t)[read]) == h48) continue;
         if (write != read) {
+            HT_WORK(spill_moves, 1);
             bare_spill_hash_pd(t)[write] = bare_spill_hash_pd(t)[read];
             uint32_t value = bare_spill_vals(t)[read];
             ht_entry_compact_normalize(t, &value);
@@ -404,20 +464,29 @@ size_t bare_spill_remove(ht_bare_t *t, uint64_t h48) {
     return removed;
 }
 
+/* Packed lanes have no stable order. Moving only the tail keeps removal
+ * relocation O(1); shifting a suffix makes draining equal hashes quadratic.
+ * Normalize before the caller recycles the victim's metadata index. */
+static void bare_spill_erase_at(ht_bare_t *t, size_t index) {
+    size_t last = --t->spill_len;
+    if (index != last) {
+        HT_WORK(spill_moves, 1);
+        bare_spill_hash_pd(t)[index] = bare_spill_hash_pd(t)[last];
+        uint32_t value = bare_spill_vals(t)[last];
+        ht_entry_compact_normalize(t, &value);
+        bare_spill_vals(t)[index] = value;
+    }
+    bare_spill_hash_pd(t)[last] = HASH_EMPTY;
+    bare_spill_vals(t)[last] = VAL_NONE;
+    --t->size;
+}
+
 bool bare_spill_remove_val(ht_bare_t *t, uint64_t h48, uint32_t val) {
     for (size_t i = 0; i < t->spill_len; i++) {
+        HT_WORK(probes, 1);
         if (hpd_hash(bare_spill_hash_pd(t)[i]) == h48 &&
             bare_spill_vals(t)[i] == val) {
-            memmove(&bare_spill_hash_pd(t)[i], &bare_spill_hash_pd(t)[i + 1],
-                    (t->spill_len - i - 1) * sizeof(uint64_t));
-            memmove(&bare_spill_vals(t)[i], &bare_spill_vals(t)[i + 1],
-                    (t->spill_len - i - 1) * sizeof(uint32_t));
-            t->spill_len--;
-            for (size_t j = i; j < t->spill_len; ++j)
-                ht_entry_compact_normalize(t, &bare_spill_vals(t)[j]);
-            bare_spill_hash_pd(t)[t->spill_len] = HASH_EMPTY;
-            bare_spill_vals(t)[t->spill_len] = VAL_NONE;
-            t->size--;
+            bare_spill_erase_at(t, i);
             return true;
         }
     }
@@ -427,7 +496,7 @@ bool bare_spill_remove_val(ht_bare_t *t, uint64_t h48, uint32_t val) {
 /* Spill growth doubles capacity. Contract only after the live entries fall
  * to one quarter, then target at least twice the live length (with an
  * eight-entry floor). Above the floor, the gap to the next grow supplies the
- * amortized credit for copying this small lane. */
+ * amortized credit for copying the dynamically sized spill lane. */
 static uint32_t bare_spill_shrink_target(const ht_bare_t *t) {
     if (t->spill_cap <= SPILL_INITIAL ||
         t->spill_len > t->spill_cap / 4)
@@ -456,6 +525,7 @@ static bool bare_repack_spill_external(ht_bare_t *t, uint32_t target) {
     memset(values, 0xff, (size_t)target * sizeof(*values));
     memcpy(block, bare_spill_hash_pd(t),
            (size_t)t->spill_len * sizeof(uint64_t));
+    HT_WORK(spill_copies, t->spill_len);
     memcpy(values, bare_spill_vals(t),
            (size_t)t->spill_len * sizeof(*values));
 
@@ -528,6 +598,7 @@ static bool overflow_stash_insert(ht_bare_t *t, uint64_t h48, uint32_t val) {
 static bool overflow_stash_remove_val(ht_bare_t *t, uint64_t h48,
                                       uint32_t val) {
     for (size_t i = 0; i < t->overflow_len; i++) {
+        HT_WORK(probes, 1);
         if (hpd_hash(overflow_hash_pd(t)[i]) != h48 ||
             overflow_vals(t)[i] != val)
             continue;
@@ -548,6 +619,7 @@ static bool overflow_stash_remove_val(ht_bare_t *t, uint64_t h48,
 static size_t overflow_stash_remove(ht_bare_t *t, uint64_t h48) {
     size_t w = 0;
     for (size_t i = 0; i < t->overflow_len; i++) {
+        HT_WORK(probes, 1);
         if (hpd_hash(overflow_hash_pd(t)[i]) == h48) {
             t->size--;
             continue;
@@ -571,18 +643,27 @@ static bool bare_rebuild(ht_bare_t *t, double target_occupancy,
 static bool bare_rebuild_directory(ht_bare_t *t, size_t capacity,
                                    bool seed_tombs);
 
-/* Automatic rebuilds must allow every overflow entry to return to the main
- * table, as well as the pending insertion and an empty-slot reserve. */
-static bool bare_insert_capacity(const ht_bare_t *t, size_t minimum,
-                                 size_t *capacity) {
+/* Only call after an existing growth/saturation trigger. Overflow does not
+ * trigger growth, but a rebuild may repatriate every overflow entry if its
+ * optional stash allocation fails. Reserve for those entries and the pending
+ * insertion at the configured load, not just below physical saturation. */
+static bool bare_insert_rebuild_capacity(const ht_bare_t *t,
+                                         size_t *capacity) {
     size_t entries = bare_nonspill_count(t);
     if (entries > SIZE_MAX - 2) return false;
     size_t required = entries + 2;
-    if (required < minimum) required = minimum;
+    if (required < t->capacity) required = t->capacity;
     size_t rounded = next_pow2(required);
     if (rounded < required || (rounded & (rounded - 1)) != 0 ||
         !bare_capacity_supported(rounded) || bare_main_block_size(rounded) == 0)
         return false;
+    /* Choose one final target before allocating; intermediate rebuilds would
+     * waste linear work at low loads. Existing shrink credits are unchanged. */
+    while ((double)(entries + 1) / (double)rounded > t->max_load_factor) {
+        if (rounded > (size_t)HT_BARE_MAX_CAPACITY / 2) return false;
+        rounded *= 2;
+    }
+    if (bare_main_block_size(rounded) == 0) return false;
     *capacity = rounded;
     return true;
 }
@@ -605,23 +686,6 @@ static bool bare_repack_capacity(const ht_bare_t *t, double requested_target,
         return false;
     *out_capacity = capacity;
     return true;
-}
-
-/* Choose the final capacity before allocating.  Low, valid load factors may
- * require several doublings; rebuilding at each intermediate capacity turns
- * one insertion into avoidable repeated linear work. */
-static bool bare_growth_capacity(const ht_bare_t *t, size_t pending_main,
-                                 size_t *out_capacity) {
-    size_t capacity = t->capacity;
-    for (;;) {
-        if (!bare_insert_capacity(t, capacity, &capacity)) return false;
-        if ((double)pending_main / (double)capacity <= t->max_load_factor) {
-            *out_capacity = capacity;
-            return true;
-        }
-        if (capacity > (size_t)HT_BARE_MAX_CAPACITY / 2) return false;
-        capacity *= 2;
-    }
 }
 
 /* A capacity-proportional number of directory deletions pays for a rebuild
@@ -661,9 +725,13 @@ static bool bare_prepare_insert(ht_bare_t *t) {
     }
 
     if (bare_is_resizing(t) || !bare_is_standalone(t)) return false;
+    /* Seed primitives to restore the Graveyard/Zombie distribution, while
+     * leaving Omega(C/x) empty slots. Only O(1) new
+     * occupied slots arise per mutation, paying O(x) amortized for this O(C)
+     * saturation fallback; it is not charged to shrink_countdown. */
     size_t capacity;
-    if (!bare_insert_capacity(t, t->capacity, &capacity)) return false;
-    return bare_rebuild_directory(t, capacity, false);
+    if (!bare_insert_rebuild_capacity(t, &capacity)) return false;
+    return bare_rebuild_directory(t, capacity, true);
 }
 
 static bool bare_rh_insert_core(ht_bare_t *t, uint64_t hash, uint32_t value,
@@ -674,6 +742,7 @@ static bool bare_rh_insert_core(ht_bare_t *t, uint64_t hash, uint32_t value,
     size_t slot = hash & mask;
     size_t distance = 0;
     for (size_t steps = 0; steps < t->capacity; ++steps) {
+        HT_WORK(probes, 1);
         /* max_probe_dist is only a soft placement hint for the fixed stash.
          * Stash exhaustion falls back to the main lane, and lookup correctness
          * must never assume that all main entries obey this threshold. */
@@ -719,9 +788,10 @@ bool bare_rh_insert_bounded(ht_bare_t *t, uint64_t hash, uint32_t value) {
 // ============================================================================
 
 static size_t bare_primitive_spacing(const ht_bare_t *t) {
-    /* Freeze x at the configured maximum load between rebuilds.  Actual load
-     * can only be lower, so c_p*x with c_p=3 remains a conservative primitive
-     * spacing for the Graveyard/Zombie expected O(x) analysis. */
+    /* Freeze x at the configured maximum load between rebuilds. Rebuild
+     * sizing includes overflow even if its optional stash allocation fails,
+     * preserving this load ceiling and the c_p*x (c_p=3) primitive spacing
+     * used by the Graveyard/Zombie expected O(x) analysis. */
     double load = t->max_load_factor;
     if (!(load > 0.0 && load < 1.0)) load = 0.75;
     double spacing = ceil(C_P_DEFAULT / (1.0 - load));
@@ -732,6 +802,7 @@ static size_t bare_primitive_spacing(const ht_bare_t *t) {
 }
 
 static void bare_empty_slot(ht_bare_t *t, size_t slot) {
+    HT_WORK(zombie_writes, 1);
     bare_replace_slot(t, slot, HASH_EMPTY, VAL_NONE);
 }
 
@@ -739,6 +810,9 @@ static void bare_empty_slot(ht_bare_t *t, size_t slot) {
  * A displaced live entry stays in the main table; this maintenance operation
  * never changes size, payload ownership, or the overflow lane. */
 static void bare_insert_primitive(ht_bare_t *t, size_t home) {
+#if defined(DRAUGR_HT_WORK_COUNTERS) && !defined(NDEBUG)
+    uint64_t probes_before = ht_work.primitive_probes;
+#endif
     size_t used = t->size - t->spill_len - t->overflow_len + t->tombstone_cnt;
     if (used >= t->capacity - 1) return; /* Keep insertion's empty-slot reserve. */
     size_t mask = t->capacity - 1;
@@ -748,6 +822,10 @@ static void bare_insert_primitive(ht_bare_t *t, size_t home) {
     uint32_t value = 0;
     bool primitive = true;
     for (size_t steps = 0; steps < t->capacity; ++steps) {
+        HT_WORK(primitive_probes, 1);
+#if defined(DRAUGR_HT_WORK_COUNTERS) && !defined(NDEBUG)
+        assert(ht_work.primitive_probes - probes_before <= t->capacity);
+#endif
         uint64_t word = t->hash_pd[slot];
         if (hpd_empty(word) ||
             (hpd_tomb(word) &&
@@ -797,12 +875,15 @@ static inline bare_zombie_scan_result_t bare_zombie_scan_sparse(
     size_t mask = t->capacity - 1;
     size_t write = read;
     for (; read < limit; ++read) {
+        HT_WORK(zombie_process, 1);
         size_t slot = (start + read) & mask;
         uint64_t word = t->hash_pd[slot];
         if (hpd_empty(word)) {
             if (write == read && read + 4 <= span &&
-                (((t->hash_pd[slot + 1] | t->hash_pd[slot + 2] |
+                (HT_WORK(zombie_lookahead, 3),
+                 ((t->hash_pd[slot + 1] | t->hash_pd[slot + 2] |
                    t->hash_pd[slot + 3]) & HASH_MASK) == 0)) {
+                HT_WORK(zombie_process, 3);
                 read += 3;
                 write = read + 1;
                 continue;
@@ -829,6 +910,7 @@ static inline bare_zombie_scan_result_t bare_zombie_scan_sparse(
         bare_replace_slot(t, target,
                           hpd_pack(hpd_hash(word), write - relative_home),
                           value);
+        HT_WORK(zombie_writes, 1);
         ++write;
     }
     return (bare_zombie_scan_result_t){read, write};
@@ -836,6 +918,10 @@ static inline bare_zombie_scan_result_t bare_zombie_scan_sparse(
 
 void bare_zombie_step(ht_bare_t *t) {
     if (bare_is_resizing(t) || !t->capacity) return;
+#if defined(DRAUGR_HT_WORK_COUNTERS) && !defined(NDEBUG)
+    ht_work_counters_t before = ht_work;
+#endif
+    HT_WORK(zombie_steps, 1);
     size_t spacing = bare_primitive_spacing(t);
     /* Rebuild one logical c_b*x interval, with c_b/c_p=2.  Physical work may
      * cross that boundary to find an ordered run or its pushing tombstones;
@@ -852,6 +938,7 @@ void bare_zombie_step(ht_bare_t *t) {
     /* Find the first record with logical home at or after start, preserving
      * preceding runs that happen to occupy this interval's physical slots. */
     while (read < t->capacity) {
+        HT_WORK(zombie_prefix, 1);
         size_t slot = (start + read) & mask;
         uint64_t word = t->hash_pd[slot];
         if (hpd_empty(word)) break;
@@ -868,7 +955,7 @@ void bare_zombie_step(ht_bare_t *t) {
     size_t main_live = bare_main_live_count(t);
     /* Empirical dispatch only: no metadata or new rebuild work. Tombstone
      * pressure keeps a sparse-live but physically dense run on the scalar
-     * path. Both paths obey the same unbounded physical scan. */
+     * path. Both paths may scan one full physical lap per phase. */
     bool sparse_scan = t->capacity >= 1024 &&
         main_live <= t->capacity / 16 &&
         main_live + t->tombstone_cnt <= t->capacity / 8;
@@ -879,6 +966,7 @@ void bare_zombie_step(ht_bare_t *t) {
         write = result.write;
     } else {
         for (; read < limit; ++read) {
+            HT_WORK(zombie_process, 1);
             size_t slot = (start + read) & mask;
             uint64_t word = t->hash_pd[slot];
             if (hpd_empty(word)) {
@@ -904,6 +992,7 @@ void bare_zombie_step(ht_bare_t *t) {
             bare_replace_slot(t, target,
                               hpd_pack(hpd_hash(word), write - relative_home),
                               value);
+            HT_WORK(zombie_writes, 1);
             ++write;
         }
     }
@@ -915,6 +1004,7 @@ void bare_zombie_step(ht_bare_t *t) {
         if (write < span) bare_empty_slot(t, slot);
         else {
             bare_set_tomb(t, slot, (start + span) & mask);
+            HT_WORK(zombie_writes, 1);
             ++t->tombstone_cnt;
         }
         ++write;
@@ -923,6 +1013,15 @@ void bare_zombie_step(ht_bare_t *t) {
     for (size_t offset = first; offset < span; offset += spacing)
         bare_insert_primitive(t, start + offset);
     t->zombie_cursor = (start + span) & mask;
+#if defined(DRAUGR_HT_WORK_COUNTERS) && !defined(NDEBUG)
+    /* Logical phase progress is bounded by one lap. Failed sparse lookahead
+     * may reread three words; never confuse speculative loads with progress. */
+    assert(ht_work.zombie_prefix - before.zombie_prefix <= t->capacity);
+    assert(ht_work.zombie_process - before.zombie_process <= t->capacity);
+    assert(ht_work.zombie_lookahead - before.zombie_lookahead <= UINT64_C(3) * t->capacity);
+    assert(ht_work.zombie_writes - before.zombie_writes <= t->capacity);
+    assert(ht_work.primitive_probes - before.primitive_probes <= UINT64_C(2) * t->capacity);
+#endif
 }
 
 // ============================================================================
@@ -1023,8 +1122,13 @@ size_t ht_bare_resident_bytes(const ht_bare_t *t) {
 
 void ht_bare_clear(ht_bare_t *t) {
     if (!t) return;
-    memset(t->hash_pd, 0, t->capacity * sizeof(uint64_t));
-    memset(t->vals, 0xFF, t->capacity * sizeof(uint32_t));
+    /* Empty-slot values are unobservable; an already empty directory needs
+     * no writes. Retained tombstones still require clearing, even at size 0. */
+    if (bare_main_live_count(t) != 0 || t->tombstone_cnt != 0) {
+        memset(t->hash_pd, 0, t->capacity * sizeof(uint64_t));
+        memset(t->vals, 0xFF, t->capacity * sizeof(uint32_t));
+        HT_WORK(clear_directory_slots, t->capacity);
+    }
     /* Spill slots at and beyond spill_len are never observable. Clearing the
      * logical length makes old contents unreachable, and later inserts
      * overwrite a slot before it can be read. Avoid writing a large external
@@ -1061,13 +1165,14 @@ bool ht_bare_insert(ht_bare_t *t, uint64_t hash, uint32_t val) {
     if (!bare_is_resizing(t) && (double)(main_live + 1) / (double)t->capacity >
         t->max_load_factor) {
         size_t capacity;
-        if (!bare_growth_capacity(t, main_live + 1, &capacity) ||
+        if (!bare_insert_rebuild_capacity(t, &capacity) ||
             !bare_rebuild_directory(t, capacity, true))
             return false;
     }
 
     // Don't preemptively resize for stash-full here — let bare_rh_insert_bounded
-    // handle it via Policy B fallback (unbounded insert). A proactive resize
+    // continue past the soft stash threshold, still scanning at most one
+    // physical lap. A proactive resize
     // would loop infinitely: reinserted overflow entries fill the stash again
     // under tight D_MAX with colliding hashes.
 
@@ -1083,6 +1188,10 @@ bool ht_bare_insert(ht_bare_t *t, uint64_t hash, uint32_t val) {
 // Bare Public API: Find
 // ============================================================================
 
+/* An empty-main precheck avoided retained-tombstone scans, but scan-limit,
+ * branch-around, and hinted 32-bit variants regressed normal churn 5-12% with
+ * LTO. Retain the scans pending a cheaper dispatch. Eager reclamation is not
+ * a substitute: it would bypass the credits paying for resize oscillation. */
 bool ht_bare_find(const ht_bare_t *t, uint64_t hash, uint32_t *out_val) {
     if (!t) return false;
 
@@ -1096,6 +1205,7 @@ bool ht_bare_find(const ht_bare_t *t, uint64_t hash, uint32_t *out_val) {
     size_t dist = 0;
 
     for (size_t steps = 0; steps < t->capacity; steps++) {
+        HT_WORK(probes, 1);
         uint64_t slot_hpd = t->hash_pd[idx];
 
         if (hpd_empty(slot_hpd)) break;
@@ -1118,6 +1228,7 @@ bool ht_bare_find(const ht_bare_t *t, uint64_t hash, uint32_t *out_val) {
     }
 
     for (size_t i = 0; i < t->overflow_len; i++) {
+        HT_WORK(probes, 1);
         if (hpd_hash(overflow_hash_pd_const(t)[i]) == h48) {
             if (out_val) *out_val = overflow_vals_const(t)[i];
             return true;
@@ -1144,6 +1255,7 @@ void ht_bare_find_all(const ht_bare_t *t, uint64_t hash,
     size_t dist = 0;
 
     for (size_t steps = 0; steps < t->capacity; steps++) {
+        HT_WORK(probes, 1);
         uint64_t slot_hpd = t->hash_pd[idx];
 
         if (hpd_empty(slot_hpd)) break;
@@ -1166,6 +1278,7 @@ void ht_bare_find_all(const ht_bare_t *t, uint64_t hash,
     }
 
     for (size_t i = 0; i < t->overflow_len; i++) {
+        HT_WORK(probes, 1);
         if (hpd_hash(overflow_hash_pd_const(t)[i]) == h48) {
             if (!cb(overflow_vals_const(t)[i], user_ctx) ||
                 t->mutation_epoch != epoch)
@@ -1263,6 +1376,7 @@ size_t ht_bare_remove(ht_bare_t *t, uint64_t hash) {
     bool main_deleted = false;
 
     while (dist < t->capacity) {
+        HT_WORK(probes, 1);
         uint64_t slot_hpd = t->hash_pd[idx];
 
         if (hpd_empty(slot_hpd)) break;
@@ -1282,7 +1396,6 @@ size_t ht_bare_remove(ht_bare_t *t, uint64_t hash) {
             removed++;
             main_removed++;
             main_deleted = true;
-            continue;
         }
 
         idx = (idx + 1) & cap_mask;
@@ -1312,6 +1425,7 @@ static bool bare_remove_val_raw(ht_bare_t *t, uint64_t hash, uint32_t val,
     size_t dist = 0;
 
     for (size_t steps = 0; steps < t->capacity; steps++) {
+        HT_WORK(probes, 1);
         uint64_t slot_hpd = t->hash_pd[idx];
 
         if (hpd_empty(slot_hpd)) break;
@@ -1352,7 +1466,7 @@ bool ht_bare_remove_val(ht_bare_t *t, uint64_t hash, uint32_t val) {
 }
 
 // ============================================================================
-// Bare Public API: Resize / Compact
+// Bare Public API: Repacking and Directory Rebuilding
 // ============================================================================
 
 typedef bool (*bare_build_value_fn)(void *ctx, uint64_t h48,
@@ -1400,6 +1514,7 @@ static bool bare_build_cut(const uint32_t *counts, size_t capacity,
     size_t backlog = 0;
     for (unsigned lap = 0; lap < 2; ++lap) {
         for (size_t home = 0; home < capacity; ++home) {
+            HT_WORK(rebuild_visits, 1);
             size_t add = counts[home] +
                 (bare_plan_has_primitive(home, spacing, primitive_count)
                      ? 1u : 0u);
@@ -1431,6 +1546,7 @@ static void bare_stash_plan_add(bare_stash_plan_t *stash_plan,
 static bool bare_stash_plan_take(bare_stash_plan_t *stash_plan,
                                  size_t stash_groups, size_t home) {
     for (size_t i = 0; i < stash_groups; ++i) {
+        HT_WORK(rebuild_stash_probes, 1);
         if (stash_plan[i].home != home || stash_plan[i].count == 0) continue;
         --stash_plan[i].count;
         return true;
@@ -1440,7 +1556,7 @@ static bool bare_stash_plan_take(bare_stash_plan_t *stash_plan,
 
 /* Plan the canonical circular layout by logical home.  This is a counting
  * construction, not repeated insertion: collisions affect final distances,
- * but never the number of builder steps.  Prophylactic tombstones are part of
+ * but not the linear work bound.  Prophylactic tombstones are part of
  * the same schedule so their creation cannot reintroduce quadratic probing. */
 static bool bare_build_plan(const ht_bare_t *src, ht_bare_t *dst,
                             bool seed_tombs, bool allow_stash,
@@ -1454,7 +1570,12 @@ static bool bare_build_plan(const ht_bare_t *src, ht_bare_t *dst,
     size_t live_count = 0;
 
     memset(plan, 0, capacity * sizeof(*plan));
-    for (size_t i = 0; i < src->capacity; ++i) {
+    HT_WORK(rebuild_visits, capacity);
+    /* An empty source main lane needs no traversal, even if it retains
+     * tombstones. This shortcut does not bypass any resize-credit gate. */
+    size_t main_limit = bare_main_live_count(src) ? src->capacity : 0;
+    for (size_t i = 0; i < main_limit; ++i) {
+        HT_WORK(rebuild_visits, 1);
         if (!hpd_live(src->hash_pd[i])) continue;
         size_t home = hpd_hash(src->hash_pd[i]) & mask;
         if (plan[home] == UINT32_MAX) return false;
@@ -1462,6 +1583,7 @@ static bool bare_build_plan(const ht_bare_t *src, ht_bare_t *dst,
         ++live_count;
     }
     for (size_t i = 0; i < src->overflow_len; ++i) {
+        HT_WORK(rebuild_visits, 1);
         uint64_t h48 = hpd_hash(overflow_hash_pd_const(src)[i]);
         size_t home = h48 & mask;
         if (h48 < 2 || plan[home] == UINT32_MAX) return false;
@@ -1483,6 +1605,7 @@ static bool bare_build_plan(const ht_bare_t *src, ht_bare_t *dst,
     size_t stash_groups = 0;
     size_t write = cut;
     for (size_t offset = 0; offset < capacity; ++offset) {
+        HT_WORK(rebuild_visits, 1);
         size_t home = (cut + offset) & mask;
         size_t logical_home = cut + offset;
         if (write < logical_home) write = logical_home;
@@ -1490,6 +1613,7 @@ static bool bare_build_plan(const ht_bare_t *src, ht_bare_t *dst,
         plan[home] = (uint32_t)(write & mask);
 
         for (uint32_t i = 0; i < count; ++i) {
+            HT_WORK(rebuild_visits, 1);
             size_t distance = write - logical_home;
             if (allow_stash && dst->max_probe_dist != 0 &&
                 distance > dst->max_probe_dist &&
@@ -1524,6 +1648,8 @@ static bool bare_build_place_one(ht_bare_t *dst, uint32_t *plan,
         return false;
 
     size_t home = h48 & (dst->capacity - 1);
+    /* An exhausted-quota guard sped up early exhaustion but regressed late
+     * exhaustion/repeated repacks (~20%); retain the fixed-cap linear scan. */
     if (bare_stash_plan_take(stash_plan, stash_groups, home)) {
         size_t i = dst->overflow_len++;
         overflow_hash_pd(dst)[i] = hpd_pack(h48, 0);
@@ -1540,18 +1666,39 @@ static bool bare_build_place_one(ht_bare_t *dst, uint32_t *plan,
     return true;
 }
 
+/* Callers supply an empty destination. With no main/overflow records,
+ * primitive homes are already their final slots: no counting scratch
+ * or capacity-sized planning passes are needed. Keep seeding intact;
+ * this shortcut changes neither rebuild triggers nor resize credits.
+ * Keep this cold: inlining the branch body regressed ordinary LTO repacks.
+ * Use only for explicit repacks; automatic-path dispatch regressed LTO churn. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+static void bare_build_empty_directory(ht_bare_t *dst, bool seed_tombs) {
+    size_t primitives = bare_planned_primitive_count(dst, 0, seed_tombs);
+    size_t spacing = bare_primitive_spacing(dst);
+    for (size_t i = 0; i < primitives; ++i) {
+        size_t home = i * spacing;
+        bare_set_tomb(dst, home, home);
+        HT_WORK(rebuild_visits, 1);
+    }
+    dst->tombstone_cnt = (uint32_t)primitives;
+}
+
 static bool bare_build_directory(const ht_bare_t *src, ht_bare_t *dst,
                                  bool seed_tombs,
                                  bare_build_value_fn transform,
-                                 void *transform_ctx) {
+                                 void *transform_ctx, uint32_t *provided_plan) {
     size_t plan_bytes;
     if (!checked_mul_size(dst->capacity, sizeof(uint32_t), &plan_bytes))
         return false;
-    /* bare_build_plan clears this again before each attempt. An uninitialized
-     * allocation trial was nevertheless slower in repack benchmarks; retain
-     * calloc so the allocator can exploit its optimized zero-page path. */
-    uint32_t *plan = ht_owned_calloc(src->allocator, 1, plan_bytes,
-                                     _Alignof(uint32_t));
+    /* The caller owns supplied scratch; bare_build_plan clears it before use.
+     * Keep calloc for other rebuilds: an uninitialized-plan trial regressed
+     * explicit repack timing. Automatic non-shrinking rebuilds supply scratch
+     * acquired before any directory initialization. */
+    uint32_t *plan = provided_plan ? provided_plan :
+        ht_owned_calloc(src->allocator, 1, plan_bytes, _Alignof(uint32_t));
     if (!plan) return false;
 
     bare_stash_plan_t stash_plan[HT_OVERFLOW_STASH_CAP] = {{0}};
@@ -1570,17 +1717,20 @@ static bool bare_build_directory(const ht_bare_t *src, ht_bare_t *dst,
                              &primitive_count);
     }
     if (!ok) {
-        ht_owned_free(src->allocator, plan);
+        if (!provided_plan) ht_owned_free(src->allocator, plan);
         return false;
     }
 
-    for (size_t i = 0; i < src->capacity && ok; ++i) {
+    size_t main_limit = bare_main_live_count(src) ? src->capacity : 0;
+    for (size_t i = 0; i < main_limit && ok; ++i) {
+        HT_WORK(rebuild_visits, 1);
         if (!hpd_live(src->hash_pd[i])) continue;
         ok = bare_build_place_one(dst, plan, stash_plan, stash_groups,
                                   transform, transform_ctx,
                                   hpd_hash(src->hash_pd[i]), src->vals[i]);
     }
     for (size_t i = 0; i < src->overflow_len && ok; ++i) {
+        HT_WORK(rebuild_visits, 1);
         ok = bare_build_place_one(dst, plan, stash_plan, stash_groups,
                                   transform, transform_ctx,
                                   hpd_hash(overflow_hash_pd_const(src)[i]),
@@ -1592,6 +1742,7 @@ static bool bare_build_directory(const ht_bare_t *src, ht_bare_t *dst,
     if (ok && primitive_count != 0) {
         size_t spacing = bare_primitive_spacing(dst);
         for (size_t i = 0; i < primitive_count; ++i) {
+            HT_WORK(rebuild_visits, 1);
             size_t home = i * spacing;
             size_t slot = plan[home];
             plan[home] = (uint32_t)((slot + 1) & (dst->capacity - 1));
@@ -1599,7 +1750,7 @@ static bool bare_build_directory(const ht_bare_t *src, ht_bare_t *dst,
             ++dst->tombstone_cnt;
         }
     }
-    ht_owned_free(src->allocator, plan);
+    if (!provided_plan) ht_owned_free(src->allocator, plan);
     return ok;
 }
 
@@ -1616,7 +1767,12 @@ static bool bare_rebuild_directory(ht_bare_t *t, size_t requested,
     size_t main_entries = t->size - t->spill_len;
     if (main_entries >= capacity) return false;
 
-    uint8_t *block = bare_alloc_main_block(t->allocator, capacity);
+    /* Growth/saturation retries have no deletion credits. Acquire both raw
+     * blocks before doing any O(C) initialization. */
+    uint32_t *plan = NULL;
+    uint8_t *block = capacity >= t->capacity ?
+        bare_preflight_main_block(t->allocator, capacity, &plan) :
+        bare_alloc_main_block(t->allocator, capacity);
     if (!block) return false;
 
     ht_bare_t next = *t;
@@ -1628,9 +1784,15 @@ static bool bare_rebuild_directory(ht_bare_t *t, size_t requested,
     next.zombie_cursor = 0;
     bare_main_block_init(&next, block, capacity);
 
-    if (!bare_build_directory(t, &next, seed_tombs,
-                              bare_identity_build_value, NULL) ||
+    bool built = bare_build_directory(t, &next, seed_tombs,
+                                      bare_identity_build_value, NULL, plan);
+    ht_owned_free(t->allocator, plan);
+    if (!built ||
         next.size != t->size) {
+        /* Initialization spent the old credits even on late OOM. Require
+         * another C/4 removals before retrying this linear shrink work.
+         * Keep this cold: eager rearming regressed LTO normal churn 3-4%. */
+        if (capacity < t->capacity) bare_reset_shrink_countdown(t);
         overflow_stash_release(&next);
         ht_owned_free(t->allocator, block);
         return false;
@@ -1712,8 +1874,10 @@ static bool bare_rebuild(ht_bare_t *t, double target_occupancy,
            next.spill_cap * sizeof(uint64_t));
     memset(bare_spill_vals(&next), 0xff,
            next.spill_cap * sizeof(uint32_t));
-    if (!bare_build_directory(t, &next, seed_tombs,
-                              bare_identity_build_value, NULL))
+    if (entries == 0)
+        bare_build_empty_directory(&next, seed_tombs);
+    else if (!bare_build_directory(t, &next, seed_tombs,
+                              bare_identity_build_value, NULL, NULL))
         goto fail;
     for (size_t i = 0; i < t->spill_len; ++i)
         if (!bare_spill_insert(&next, hpd_hash(bare_spill_hash_pd(t)[i]),
@@ -1744,8 +1908,8 @@ bool ht_bare_repack(ht_bare_t *t, double target_occupancy) {
 // ============================================================================
 
 ht_iter_t ht_bare_iter_begin(const ht_bare_t *t) {
-    ht_iter_t iter = {0};
-    (void)t;
+    /* Pay this check once per traversal, not once per returned main entry. */
+    ht_iter_t iter = {.idx = t && bare_main_live_count(t) == 0 ? t->capacity : 0};
     return iter;
 }
 
@@ -1754,6 +1918,7 @@ bool ht_bare_iter_next(ht_bare_t *t, ht_iter_t *iter,
     if (!t || !iter) return false;
 
     while (iter->idx < t->capacity) {
+        HT_WORK(iterator_main_visits, 1);
         uint64_t hpd = t->hash_pd[iter->idx];
         uint32_t val = t->vals[iter->idx];
         iter->idx++;
@@ -1900,8 +2065,9 @@ const char *ht_bare_check_invariants(const ht_bare_t *t) {
         return buf;
     }
 
-    /* Unwrapped homes before the last EMPTY are unreachable; homes before
-     * the preceding live home hit Robin Hood termination. One lap suffices
+    /* Live and tombstone homes must be reachable and ordered: Zombie steps
+     * rely on both, even when current lookups could skip an invalid tomb.
+     * Unwrapped homes before the last EMPTY are unreachable. One lap suffices
      * after an EMPTY; a full directory needs two for the circular boundary.
      * Keep this O(capacity), even for long collision runs. */
     uint64_t start = empty_slot == SIZE_MAX ? 0 : (uint64_t)empty_slot + 1;
@@ -1918,18 +2084,18 @@ const char *ht_bare_check_invariants(const ht_bare_t *t) {
             prev_home = INT64_MIN;
             continue;
         }
-        if (hpd_tomb(hpd)) continue;
-
         uint64_t h48 = hpd_hash(hpd);
-        size_t pd = hpd_distance(hpd, i, t->capacity);
-        size_t ideal = h48 & cap_mask;
+        bool tomb = hpd_tomb(hpd);
+        size_t ideal = tomb ? bare_tomb_home(t, i) : h48 & cap_mask;
+        size_t pd = tomb ? (i - ideal) & cap_mask
+                         : hpd_distance(hpd, i, t->capacity);
         int64_t home = (int64_t)pos - (int64_t)pd;
         if (empty_slot != SIZE_MAX && home < (int64_t)run_start) {
             static char buf[256];
             snprintf(buf, sizeof(buf),
-                     "slot[%zu] (hash=0x%" PRIx64 " ideal=%zu dist=%zu) unreachable: "
+                     "%s slot[%zu] (hash=0x%" PRIx64 " ideal=%zu dist=%zu) unreachable: "
                      "hit EMPTY at [%zu] while probing from ideal",
-                     i, h48, ideal, pd,
+                     tomb ? "tombstone" : "live", i, h48, ideal, pd,
                      (size_t)((run_start - 1) & cap_mask));
             return buf;
         }
@@ -1937,11 +2103,11 @@ const char *ht_bare_check_invariants(const ht_bare_t *t) {
             static char buf[256];
             size_t prev_slot = (size_t)(prev_pos & cap_mask);
             snprintf(buf, sizeof(buf),
-                     "slot[%zu] (hash=0x%" PRIx64 " ideal=%zu dist=%zu) unreachable: "
-                     "early termination at [%zu] (dist=%zu < %zu)",
-                     i, h48, ideal, pd, prev_slot,
-                     hpd_distance(t->hash_pd[prev_slot], prev_slot, t->capacity),
-                     (size_t)((int64_t)prev_pos - home));
+                     "%s slot[%zu] (home=%" PRId64 ") has decreasing logical home "
+                     "after %s slot[%zu] (home=%" PRId64 ")",
+                     tomb ? "tombstone" : "live", i, home,
+                     hpd_tomb(t->hash_pd[prev_slot]) ? "tombstone" : "live",
+                     prev_slot, prev_home);
             return buf;
         }
         prev_home = home;
@@ -2101,6 +2267,8 @@ static uint32_t alloc_entry(ht_table_t *t, uint16_t hash_hi,
                 return VAL_NONE;
             }
             memcpy(ne, t->entries, t->entry_count * sizeof(ht_entry_t));
+            HT_WORK(metadata_initializations, new_cap);
+            HT_WORK(metadata_moves, t->entry_count);
             t->entries_in_block = false;
         } else {
             ne = realloc(t->entries, bytes);
@@ -2110,6 +2278,8 @@ static uint32_t alloc_entry(ht_table_t *t, uint16_t hash_hi,
                 return VAL_NONE;
             }
             memset(ne + t->entry_cap, 0, (new_cap - t->entry_cap) * sizeof(ht_entry_t));
+            HT_WORK(metadata_initializations, new_cap - t->entry_cap);
+            HT_WORK(metadata_moves, t->entry_cap);
         }
         t->entries = ne;
         t->entry_cap = new_cap;
@@ -2428,6 +2598,7 @@ static ht_match_result_t mutate_matching_entries(
         size_t write = 0;
         size_t old_len = b->spill_len;
         for (size_t read = 0; read < old_len; ++read) {
+            HT_WORK(probes, 1);
             uint32_t eidx = bare_spill_vals(b)[read];
             bool matches = hpd_hash(bare_spill_hash_pd(b)[read]) == h48 &&
                 entry_matches_input(t, eidx, hash_hi, key, key_len,
@@ -2447,21 +2618,7 @@ static ht_match_result_t mutate_matching_entries(
             }
             if (remove) {
                 if (mutation == HT_MATCH_REMOVE_FIRST) {
-                    if (read + 1 < old_len) {
-                        memmove(&bare_spill_hash_pd(b)[read],
-                                &bare_spill_hash_pd(b)[read + 1],
-                                (old_len - read - 1) * sizeof(uint64_t));
-                        memmove(&bare_spill_vals(b)[read],
-                                &bare_spill_vals(b)[read + 1],
-                                (old_len - read - 1) * sizeof(uint32_t));
-                        for (size_t i = read; i + 1 < old_len; ++i)
-                            ht_entry_compact_normalize(
-                                b, &bare_spill_vals(b)[i]);
-                    }
-                    b->spill_len = old_len - 1;
-                    --b->size;
-                    bare_spill_hash_pd(b)[b->spill_len] = HASH_EMPTY;
-                    bare_spill_vals(b)[b->spill_len] = VAL_NONE;
+                    bare_spill_erase_at(b, read);
                     recycle_entry(t, eidx);
                     result.removed = 1;
                     return result;
@@ -2471,6 +2628,7 @@ static ht_match_result_t mutate_matching_entries(
                 continue;
             }
             if (write != read) {
+                HT_WORK(spill_moves, 1);
                 bare_spill_hash_pd(b)[write] = bare_spill_hash_pd(b)[read];
                 ht_entry_compact_normalize(b, &eidx);
                 bare_spill_vals(b)[write] = eidx;
@@ -2491,6 +2649,7 @@ static ht_match_result_t mutate_matching_entries(
         size_t main_removed = 0;
         size_t first_removed_slot = SIZE_MAX;
         for (size_t steps = 0; steps < b->capacity; ++steps) {
+            HT_WORK(probes, 1);
             uint64_t word = b->hash_pd[idx];
             if (hpd_empty(word)) break;
             if (!hpd_tomb(word)) {
@@ -2537,6 +2696,7 @@ static ht_match_result_t mutate_matching_entries(
         size_t write = 0;
         size_t old_len = b->overflow_len;
         for (size_t read = 0; read < old_len; ++read) {
+            HT_WORK(probes, 1);
             uint32_t eidx = overflow_vals(b)[read];
             bool matches = hpd_hash(overflow_hash_pd(b)[read]) == h48 &&
                 entry_matches_input(t, eidx, hash_hi, key, key_len,
@@ -2642,6 +2802,28 @@ static uint32_t ht_inline_entry_capacity(size_t directory_capacity) {
         ? (uint32_t)directory_capacity : HT_INLINE_ENTRY_CAP;
 }
 
+static bool ht_entry_return_to_block(ht_table_t *t) {
+    uint32_t inline_cap = ht_inline_entry_capacity(t->bare.capacity);
+    if (t->entries_in_block || t->entry_cap > inline_cap) return false;
+    ht_block_layout_t layout;
+    if (!ht_block_layout(t->bare.capacity, SPILL_INITIAL, inline_cap, &layout))
+        return false;
+    /* Directory growth can make the embedded reserve large enough again.
+     * Preserve indices and free-list links; no remapping or allocation is
+     * needed. At most 64 records move, so no deletion credit is required. */
+    ht_entry_compact_cancel(t);
+    ht_entry_t *embedded = (ht_entry_t *)(ht_table_block(t) + layout.entries_offset);
+    memset(embedded, 0, (size_t)inline_cap * sizeof(*embedded));
+    memcpy(embedded, t->entries, (size_t)t->entry_count * sizeof(*embedded));
+    HT_WORK(metadata_initializations, inline_cap);
+    HT_WORK(metadata_moves, t->entry_count);
+    free(t->entries);
+    t->entries = embedded;
+    t->entry_cap = inline_cap;
+    t->entries_in_block = true;
+    return true;
+}
+
 static void ht_entry_compact_maybe_start(ht_table_t *t) {
     if (t->entry_compact || t->entries_in_block || t->entry_cap <= 1 ||
         t->bare.size > t->entry_cap / 4)
@@ -2694,6 +2876,8 @@ static bool ht_entry_compact_finish(ht_table_t *t) {
                                                layout.entries_offset);
         memset(embedded, 0, (size_t)inline_cap * sizeof(*embedded));
         memcpy(embedded, t->entries, (size_t)new_count * sizeof(*embedded));
+        HT_WORK(metadata_initializations, inline_cap);
+        HT_WORK(metadata_moves, new_count);
         free(t->entries);
         t->entries = embedded;
         t->entry_cap = inline_cap;
@@ -2704,6 +2888,7 @@ static bool ht_entry_compact_finish(ht_table_t *t) {
             return false;
         ht_entry_t *entries = realloc(t->entries, bytes);
         if (!entries) return false;
+        HT_WORK(metadata_moves, target);
         t->entries = entries;
         t->entry_cap = target;
     }
@@ -2720,6 +2905,7 @@ static bool ht_entry_compact_finish(ht_table_t *t) {
  * array: the final realloc/copy is linear but O(1) amortized, while index
  * remapping itself is incremental and never initiates a directory rebuild. */
 static void ht_entry_compact_maintain(ht_table_t *t, size_t extra_work) {
+    if (ht_entry_return_to_block(t)) return;
     ht_entry_compact_maybe_start(t);
     struct ht_entry_compact_state *state = t->entry_compact;
     if (!state) return;
@@ -2737,6 +2923,7 @@ static void ht_entry_compact_maintain(ht_table_t *t, size_t extra_work) {
     }
 
     while (budget-- != 0 && t->entry_compact) {
+        HT_WORK(metadata_visits, 1);
         state = t->entry_compact;
         size_t lane_count = ht_entry_compact_lane_count(t);
         /* Removal may contract a packed auxiliary lane after this cursor has
@@ -2747,6 +2934,14 @@ static void ht_entry_compact_maintain(ht_table_t *t, size_t extra_work) {
         if (state->low_free_head == VAL_NONE &&
             t->entry_free_head != VAL_NONE) {
             (void)ht_entry_compact_partition_one(t);
+            continue;
+        }
+        if (state->lane_cursor < t->bare.capacity &&
+            bare_main_live_count(&t->bare) == 0) {
+            /* Keep lane coordinates stable, but charge one step for skipping
+             * an empty directory. Spill-only reclamation must not cost O(C).
+             * New high indices request rewind; rebuilds reset this cursor. */
+            state->lane_cursor = t->bare.capacity;
             continue;
         }
         if (state->lane_cursor < lane_count) {
@@ -2789,6 +2984,8 @@ ht_table_t *ht_create_with_arena(const ht_config_t *cfg,
 
     uint8_t *table_block = calloc(1, layout.total_size);
     if (!table_block) return NULL;
+    HT_WORK(rebuild_visits, cap);
+    HT_WORK(metadata_initializations, entry_cap);
 
     ht_table_t *t = calloc(1, sizeof(ht_table_t));
     if (!t) { free(table_block); return NULL; }
@@ -2926,6 +3123,7 @@ void ht_clear(ht_table_t *t) {
     t->entries_in_block = true;
   }
   memset(t->entries, 0, t->entry_cap * sizeof(ht_entry_t));
+  HT_WORK(metadata_initializations, t->entry_cap);
   t->entry_count = 0;
   t->entry_free_head = VAL_NONE;
 }
@@ -2997,7 +3195,7 @@ static ht_insert_result_t do_insert_with_hash(ht_table_t *t, uint64_t hash,
     if (h48 >= 2 && !bare_is_resizing(b) &&
         (double)(main_live + 1) / (double)b->capacity > b->max_load_factor) {
         size_t requested;
-        if (!bare_growth_capacity(b, main_live + 1, &requested) ||
+        if (!bare_insert_rebuild_capacity(b, &requested) ||
             !ht_rebuild_directory(t, requested, true)) {
             recycle_entry(t, eidx);
             return HT_INSERT_FAILED;
@@ -3015,7 +3213,9 @@ static ht_insert_result_t do_insert_with_hash(ht_table_t *t, uint64_t hash,
         ++b->mutation_epoch;
         main_live = b->size - b->spill_len - b->overflow_len;
         if (main_live + b->tombstone_cnt >= b->capacity) {
-            bool prepared = ht_rebuild_directory(t, b->capacity, true);
+            size_t requested;
+            bool prepared = bare_insert_rebuild_capacity(b, &requested) &&
+                ht_rebuild_directory(t, requested, true);
             if (!prepared) {
                 recycle_entry(t, eidx);
                 return HT_INSERT_FAILED;
@@ -3285,6 +3485,7 @@ static bool ht_maybe_shrink_spill(ht_table_t *t) {
         SPILL_INITIAL * sizeof(uint64_t));
     memcpy(inline_block, bare_spill_hash_pd(b),
            (size_t)b->spill_len * sizeof(uint64_t));
+    HT_WORK(spill_copies, b->spill_len);
     memset(inline_block + (size_t)b->spill_len * sizeof(uint64_t), 0,
            ((size_t)SPILL_INITIAL - b->spill_len) * sizeof(uint64_t));
     memset(inline_values, 0xff, SPILL_INITIAL * sizeof(*inline_values));
@@ -3298,24 +3499,23 @@ static bool ht_maybe_shrink_spill(ht_table_t *t) {
     return true;
 }
 
-/* When the main directory is already at its chosen capacity, release grown
- * auxiliary arrays directly if the original block is minimal.  A block that
- * embeds oversized auxiliary storage is replaced without scanning or
- * reinserting entries: the table is known to be empty. */
-static bool ht_reset_empty_aux(ht_table_t *t) {
+/* Release external auxiliary arrays and restore the fixed embedded reserves.
+ * The directory block stays in place: even total emptiness must not bypass
+ * the shrink credit that pays for a possible subsequent regrowth. */
+static void ht_reset_empty_aux(ht_table_t *t) {
     ht_bare_t *b = &t->bare;
-    if (b->size != 0) return false;
+    if (b->size != 0) return;
     ht_entry_compact_cancel(t);
     uint32_t inline_entry_cap = ht_inline_entry_capacity(b->capacity);
     if (bare_spill_is_in_block(b) && t->entries_in_block &&
         !b->overflow_block && b->spill_cap == SPILL_INITIAL &&
         t->entry_cap == inline_entry_cap)
-        return false;
+        return;
 
     ht_block_layout_t layout;
     if (!ht_block_layout(b->capacity, SPILL_INITIAL,
                          inline_entry_cap, &layout))
-        return false;
+        return;
     if (!t->entries_in_block) free(t->entries);
     if (!bare_spill_is_in_block(b)) ht_owned_free(b->allocator, b->spill_block);
     overflow_stash_release(b);
@@ -3331,8 +3531,8 @@ static bool ht_reset_empty_aux(ht_table_t *t) {
     t->entry_free_head = VAL_NONE;
     t->entries_in_block = true;
     memset(t->entries, 0, inline_entry_cap * sizeof(*t->entries));
+    HT_WORK(metadata_initializations, inline_entry_cap);
     ++b->mutation_epoch;
-    return true;
 }
 
 /* A qualifying main-lane deletion made the whole high-level table empty.
@@ -3351,6 +3551,8 @@ static bool ht_reset_empty_directory(ht_table_t *t) {
         return false;
     uint8_t *new_block = calloc(1, layout.total_size);
     if (!new_block) return false;
+    HT_WORK(rebuild_visits, capacity);
+    HT_WORK(metadata_initializations, inline_entry_cap);
 
     ht_bare_t next = *b;
     bare_main_block_init(&next, new_block, capacity);
@@ -3390,14 +3592,16 @@ static bool ht_maybe_shrink(ht_table_t *t, bool directory_mutated) {
      * the next insert regrow O(old capacity) slots, once per oscillation.
      * Spill-only changes do not earn directory credit. */
     if (b->size == 0) {
-        bool maintained = false;
+        bool rebuilt = false;
         if (directory_mutated && bare_shrink_enabled(b) &&
             b->capacity > 64 && b->shrink_countdown == 0)
-            maintained = ht_reset_empty_directory(t);
+            rebuilt = ht_reset_empty_directory(t);
         /* Auxiliary storage is independent of the directory shrink decision
          * and should always return to its embedded baseline when empty. */
-        if (ht_reset_empty_aux(t)) maintained = true;
-        return maintained;
+        ht_reset_empty_aux(t);
+        /* Auxiliary cleanup neither replaces Zombie maintenance nor resets
+         * directory credit. Only an actual rebuild suppresses the tick. */
+        return rebuilt;
     }
     size_t main_live = bare_main_live_count(b);
     if (!directory_mutated || !bare_shrink_enabled(b) || b->capacity <= 64 ||
@@ -3506,7 +3710,7 @@ bool ht_remove_kv_one(ht_table_t *t, const void *key, size_t key_len,
 }
 
 // ============================================================================
-// High-Level Public API: Resize / Compact
+// High-Level Public API: Repacking and Directory Rebuilding
 // ============================================================================
 
 static uint32_t compact_entry_capacity(size_t live, uint32_t inline_capacity) {
@@ -3535,6 +3739,7 @@ static bool ht_rebuild_value(void *opaque, uint64_t h48,
         return false;
     *new_eidx = ctx->new_entry_count++;
     ctx->new_entries[*new_eidx] = ctx->old_entries[old_eidx];
+    HT_WORK(metadata_moves, 1);
     return true;
 }
 
@@ -3555,8 +3760,20 @@ static bool ht_rebuild_directory(ht_table_t *t, size_t new_capacity,
     if (!ht_block_layout(new_capacity, SPILL_INITIAL,
                          inline_entry_cap, &layout))
         return false;
+    /* Preflight raw scratch before initializing the destination: no required
+     * allocation may fail after linear work on an uncredited growth retry. */
+    uint32_t *plan = NULL;
+    if (new_capacity >= b->capacity) {
+        plan = bare_alloc_build_plan(b->allocator, new_capacity);
+        if (!plan) return false;
+    }
     uint8_t *new_block = calloc(1, layout.total_size);
-    if (!new_block) return false;
+    if (!new_block) {
+        ht_owned_free(b->allocator, plan);
+        return false;
+    }
+    HT_WORK(rebuild_visits, new_capacity);
+    HT_WORK(metadata_initializations, inline_entry_cap);
 
     ht_bare_t next = *b;
     bare_main_block_init(&next, new_block, new_capacity);
@@ -3587,12 +3804,14 @@ static bool ht_rebuild_directory(ht_table_t *t, size_t new_capacity,
         new_entries = (ht_entry_t *)(new_block + layout.entries_offset);
         memcpy(new_entries, t->entries,
                t->entry_count * sizeof(ht_entry_t));
+        HT_WORK(metadata_moves, t->entry_count);
     }
 
     if (!bare_build_directory(b, &next, seed_tombs,
-                              bare_identity_build_value, NULL) ||
+                              bare_identity_build_value, NULL, plan) ||
         next.size != b->size)
         goto fail;
+    ht_owned_free(b->allocator, plan);
     bare_set_resizing(&next, false);
     bare_reset_shrink_countdown(&next);
 
@@ -3611,6 +3830,10 @@ static bool ht_rebuild_directory(ht_table_t *t, size_t new_capacity,
     return true;
 
 fail:
+    /* A late failure spent the deletion credits on O(C) initialization.
+     * Growth failure earns no slack; only shrinking rearms the old budget. */
+    if (new_capacity < b->capacity) bare_reset_shrink_countdown(b);
+    ht_owned_free(b->allocator, plan);
     overflow_stash_release(&next);
     free(new_block);
     return false;
@@ -3633,6 +3856,8 @@ static bool ht_rebuild(ht_table_t *t, size_t new_capacity) {
 
     uint8_t *new_block = calloc(1, layout.total_size);
     if (!new_block) return false;
+    HT_WORK(rebuild_visits, new_capacity);
+    HT_WORK(metadata_initializations, inline_entry_cap);
 
     bool new_spill_in_block = new_spill_cap <= SPILL_INITIAL;
     uint8_t *new_spill_block = new_spill_in_block
@@ -3667,6 +3892,7 @@ static bool ht_rebuild(ht_table_t *t, size_t new_capacity) {
             free(new_block);
             return false;
         }
+        HT_WORK(metadata_initializations, new_entry_cap);
     }
 
     ht_bare_t next = *b;
@@ -3689,8 +3915,12 @@ static bool ht_rebuild(ht_table_t *t, size_t new_capacity) {
         .old_entries = t->entries,
         .old_entry_count = t->entry_count,
     };
-    bool ok = bare_build_directory(b, &next, true, ht_rebuild_value,
-                                   &rebuild_entries);
+    bool ok = true;
+    if (bare_nonspill_count(b) == 0)
+        bare_build_empty_directory(&next, true);
+    else
+        ok = bare_build_directory(b, &next, true, ht_rebuild_value,
+                                  &rebuild_entries, NULL);
     for (size_t i = 0; i < b->spill_len && ok; ++i) {
         uint64_t h48 = hpd_hash(bare_spill_hash_pd(b)[i]);
         uint32_t new_eidx;
@@ -3746,9 +3976,7 @@ bool ht_repack(ht_table_t *t, double target_occupancy) {
 
 ht_iter_t ht_iter_begin(const ht_table_t *t) {
     ht_assert_not_callback_reentry(t);
-    ht_iter_t iter = {0};
-    (void)t;
-    return iter;
+    return ht_bare_iter_begin(t ? &t->bare : NULL);
 }
 
 bool ht_iter_next(ht_table_t *t, ht_iter_t *iter,
@@ -3861,8 +4089,9 @@ void ht_dump(const ht_table_t *t, uint64_t hash, size_t count) {
 
 static const char *ht_mark_free_list(const ht_table_t *t, uint32_t head,
                                      uint8_t *marks, uint32_t lower,
-                                     uint32_t upper) {
+                                     uint32_t upper, const uint32_t *tail) {
     size_t count = 0;
+    uint32_t last = VAL_NONE;
     while (head != VAL_NONE) {
         if (head >= t->entry_count) return "entry free list has an invalid index";
         if (head < lower || head >= upper)
@@ -3873,8 +4102,12 @@ static const char *ht_mark_free_list(const ht_table_t *t, uint32_t head,
             return "entry record occurs in more than one location";
         marks[head] = 2;
         if (++count > t->entry_count) return "entry free list contains a cycle";
+        last = head;
         head = t->entries[head].val_len;
     }
+    /* Reuse this traversal: cancellation trusts the cached tail when joining
+     * lists. Compare indices, never dereference an unchecked cached endpoint. */
+    if (tail && *tail != last) return "entry free list has an inconsistent tail";
     return NULL;
 }
 
@@ -3933,14 +4166,16 @@ const char *ht_check_invariants(const ht_table_t *t) {
     }
 
     const char *error = ht_mark_free_list(
-        t, t->entry_free_head, marks, 0, t->entry_count);
+        t, t->entry_free_head, marks, 0, t->entry_count, NULL);
     if (!error && t->entry_compact) {
         error = ht_mark_free_list(t, t->entry_compact->low_free_head,
-                                  marks, 0, t->entry_compact->target_cap);
+                                  marks, 0, t->entry_compact->target_cap,
+                                  &t->entry_compact->low_free_tail);
         if (!error)
             error = ht_mark_free_list(t, t->entry_compact->high_free_head,
                                       marks, t->entry_compact->target_cap,
-                                      t->entry_count);
+                                      t->entry_count,
+                                      &t->entry_compact->high_free_tail);
     }
     if (error) { free(marks); return error; }
     for (uint32_t i = 0; i < t->entry_count; ++i) {

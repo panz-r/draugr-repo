@@ -48,7 +48,13 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 dr_add_test(ht_distance SRCS test_ht_distance.c)
 dr_add_test(ht_churn SRCS test_ht_churn.c)
-dr_add_test(ht_zombie SRCS test_ht_zombie.c)
+dr_add_test(ht_zombie SRCS test_ht_zombie.c ${PROJECT_SOURCE_DIR}/src/ht.c
+    COMPILE_OPTS -DDRAUGR_HT_WORK_COUNTERS)
+if(NOT DRAUGR_USE_MALLOC)
+    target_compile_definitions(test_ht_zombie PRIVATE DRAUGR_HT_ARENA_FAULT_TESTS)
+    target_link_options(test_ht_zombie PRIVATE
+        -Wl,--wrap=arena_alloc_aligned,--wrap=arena_free_aligned)
+endif()
 set_tests_properties(ht_zombie PROPERTIES LABELS "ht;property-fast")
 set_tests_properties(ht_churn PROPERTIES LABELS "ht;unit-fast")
 set_tests_properties(ht_distance PROPERTIES LABELS "ht;unit-fast" TIMEOUT 30)
@@ -56,6 +62,7 @@ if(CBMC_EXECUTABLE)
     add_test(NAME cbmc_ht_zombie
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/cbmc_test_runner.sh
             "${CBMC_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/cbmc_ht_zombie.c
+            -DDRAUGR_HT_WORK_COUNTERS
             ${PROJECT_SOURCE_DIR}/src/ht.c -I ${PROJECT_SOURCE_DIR}/include
             --unwind 34 --bounds-check --pointer-check --unwinding-assertions)
     set_tests_properties(cbmc_ht_zombie PROPERTIES
@@ -502,7 +509,7 @@ set(HT_WRAP_SRCS
 )
 add_executable(test_ht_wrap_combined ${HT_WRAP_SRCS})
 target_include_directories(test_ht_wrap_combined PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(test_ht_wrap_combined PRIVATE DRAUGR_USE_MALLOC)
+target_compile_definitions(test_ht_wrap_combined PRIVATE DRAUGR_USE_MALLOC DRAUGR_HT_WORK_COUNTERS)
 target_compile_options(test_ht_wrap_combined PRIVATE -UNDEBUG -fno-builtin-memmove)
 draugr_apply_sanitizer(test_ht_wrap_combined)
 if(ENABLE_COVERAGE)

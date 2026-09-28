@@ -4,6 +4,16 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "draugr/ht.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+/* Non-NULL includes validation-unavailable: never claim validity on OOM. */
+static inline void test_ht_require_valid(const char *error, const char *label) {
+    if (error) {
+        fprintf(stderr, "INVARIANT CHECK FAILED at %s: %s\n", label, error);
+        abort();
+    }
+}
 
 /* Translate legacy capacity-oriented test setup into the public occupancy
  * API. Production callers should choose an occupancy directly. */

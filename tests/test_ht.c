@@ -7,10 +7,7 @@
 
 #define INV_CHECK(t, label) do { \
     const char *_inv_err = ht_check_invariants(t); \
-    if (_inv_err) { \
-        printf("  INVARIANT BROKEN at %s: %s\n", (label), _inv_err); \
-        return; \
-    } \
+    test_ht_require_valid(_inv_err, (label)); \
 } while (0)
 
 static void test_basic() {
@@ -20,8 +17,8 @@ static void test_basic() {
 
     const char *key1 = "hello";
     const char *val1 = "world";
-    bool inserted = ht_upsert(t, key1, strlen(key1), val1, strlen(val1));
-    assert(inserted == true);
+    ht_insert_result_t inserted = ht_upsert(t, key1, strlen(key1), val1, strlen(val1));
+    assert(inserted == HT_INSERT_OK);
 
     INV_CHECK(t, "test_basic: after insert");
 
@@ -45,8 +42,8 @@ static void test_update() {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     ht_upsert(t, "key", 3, "val1", 4);
-    bool inserted = ht_upsert(t, "key", 3, "val2", 4);
-    assert(inserted == false); // Should be update, not insert
+    ht_insert_result_t inserted = ht_upsert(t, "key", 3, "val2", 4);
+    assert(inserted == HT_INSERT_UPDATE); // Should be update, not insert
 
     INV_CHECK(t, "test_update: after update");
 
@@ -284,8 +281,8 @@ static void test_insert_with_hash() {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     uint64_t h = fnv1a_hash("key", 3, NULL);
-    bool inserted = ht_upsert_with_hash(t, h, "key", 3, "val", 3);
-    assert(inserted == true);
+    ht_insert_result_t inserted = ht_upsert_with_hash(t, h, "key", 3, "val", 3);
+    assert(inserted == HT_INSERT_OK);
 
     INV_CHECK(t, "test_insert_with_hash: after insert");
 
@@ -543,8 +540,8 @@ static void test_large_key(void) {
     big_key[big_len - 1] = '!';
 
     int val = 42;
-    bool inserted = ht_upsert(t, big_key, big_len, &val, sizeof(val));
-    assert(inserted);
+    ht_insert_result_t inserted = ht_upsert(t, big_key, big_len, &val, sizeof(val));
+    assert(inserted == HT_INSERT_OK);
 
     const int *found = ht_find(t, big_key, big_len, NULL);
     assert(found != NULL && *found == 42);
@@ -558,15 +555,15 @@ static void test_large_value(void) {
     printf("Testing large value (70000 bytes)...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
-    /* Bug target: val_len is stored as uint16_t (max 65535). */
+    /* Historical regression: 32-bit value lengths must not truncate at 16 bits. */
     size_t big_len = 70000;
     char *big_val = malloc(big_len);
     memset(big_val, 'V', big_len);
     big_val[0] = 'S';
     big_val[big_len - 1] = 'E';
 
-    bool inserted = ht_upsert(t, "bigkey", 6, big_val, big_len);
-    assert(inserted);
+    ht_insert_result_t inserted = ht_upsert(t, "bigkey", 6, big_val, big_len);
+    assert(inserted == HT_INSERT_OK);
 
     size_t out_len = 0;
     const char *found = ht_find(t, "bigkey", 6, &out_len);
@@ -589,8 +586,8 @@ static void test_zero_length_key(void) {
     int val_a = 10, val_b = 20;
 
     /* Insert first zero-length key */
-    bool inserted = ht_upsert(t, ptr_a, 0, &val_a, sizeof(val_a));
-    assert(inserted == true);
+    ht_insert_result_t inserted = ht_upsert(t, ptr_a, 0, &val_a, sizeof(val_a));
+    assert(inserted == HT_INSERT_OK);
 
     INV_CHECK(t, "test_zero_key: after insert");
 
@@ -602,7 +599,7 @@ static void test_zero_length_key(void) {
 
     /* Insert another zero-length key (different pointer) — should replace */
     inserted = ht_upsert(t, ptr_b, 0, &val_b, sizeof(val_b));
-    assert(inserted == false);  /* update, not insert */
+    assert(inserted == HT_INSERT_UPDATE);  /* update, not insert */
 
     /* Find should now return val_b */
     found = ht_find(t, ptr_b, 0, &out_len);
@@ -622,8 +619,8 @@ static void test_zero_length_value(void) {
     printf("Testing zero-length value...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
-    bool inserted = ht_upsert(t, "k", 1, NULL, 0);
-    assert(inserted == true);
+    ht_insert_result_t inserted = ht_upsert(t, "k", 1, NULL, 0);
+    assert(inserted == HT_INSERT_OK);
 
     INV_CHECK(t, "test_zero_val: after insert");
 
@@ -784,8 +781,8 @@ static void test_insert_many_same_first_char(void) {
     for (int i = 0; i < 200; i++) {
         char key[16]; snprintf(key, sizeof(key), "a%d", i);
         int val = i;
-        bool inserted = ht_upsert(t, key, strlen(key), &val, sizeof(val));
-        assert(inserted == true);
+        ht_insert_result_t inserted = ht_upsert(t, key, strlen(key), &val, sizeof(val));
+        assert(inserted == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "test_insert_many_same_first_char: after 200 inserts");
@@ -891,8 +888,8 @@ static void test_find_all_with_collisions(void) {
     for (int i = 0; i < 5; i++) {
         char key[16]; snprintf(key, sizeof(key), "c%d", i);
         int val = i;
-        bool inserted = ht_upsert(t, key, strlen(key), &val, sizeof(val));
-        assert(inserted == true);
+        ht_insert_result_t inserted = ht_upsert(t, key, strlen(key), &val, sizeof(val));
+        assert(inserted == HT_INSERT_OK);
     }
 
     ht_stats_t stats;
@@ -919,8 +916,8 @@ static void test_with_hash_cross_api(void) {
 
     /* Step 1: Insert via ht_insert_with_hash */
     uint64_t h = fnv1a_hash("x", 1, NULL);
-    bool inserted = ht_upsert_with_hash(t, h, "x", 1, "v1", 2);
-    assert(inserted == true);
+    ht_insert_result_t inserted = ht_upsert_with_hash(t, h, "x", 1, "v1", 2);
+    assert(inserted == HT_INSERT_OK);
 
     /* Step 2: Remove via ht_remove (normal) */
     size_t removed = ht_remove(t, "x", 1);
@@ -930,7 +927,7 @@ static void test_with_hash_cross_api(void) {
 
     /* Step 3: Insert via ht_insert (normal) */
     inserted = ht_upsert(t, "x", 1, "v2", 2);
-    assert(inserted == true);
+    assert(inserted == HT_INSERT_OK);
 
     /* Step 4: Find via ht_find_with_hash */
     size_t out_len = 0;
@@ -964,8 +961,8 @@ static void test_large_key_large_value_together(void) {
     big_val[big_len - 2] = 'E';
     big_val[big_len - 1] = 'N';
 
-    bool inserted = ht_upsert(t, big_key, big_len, big_val, big_len);
-    assert(inserted == true);
+    ht_insert_result_t inserted = ht_upsert(t, big_key, big_len, big_val, big_len);
+    assert(inserted == HT_INSERT_OK);
 
     size_t out_len = 0;
     const char *found = ht_find(t, big_key, big_len, &out_len);
@@ -991,11 +988,11 @@ static void test_insert_duplicate_with_different_value_size(void) {
     printf("Testing insert duplicate with different value size...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
-    bool inserted = ht_upsert(t, "k", 1, "short", 5);
-    assert(inserted == true);
+    ht_insert_result_t inserted = ht_upsert(t, "k", 1, "short", 5);
+    assert(inserted == HT_INSERT_OK);
 
     inserted = ht_upsert(t, "k", 1, "a much longer value here", 22);
-    assert(inserted == false); /* update */
+    assert(inserted == HT_INSERT_UPDATE); /* update */
 
     size_t out_len = 0;
     const char *found = ht_find(t, "k", 1, &out_len);
@@ -1303,9 +1300,9 @@ static void test_capacity_2_full_load(void) {
 
     /* Insert 3 entries into cap-4 table (high load) */
     int v1 = 10, v2 = 20, v3 = 30;
-    assert(ht_upsert(t, "a", 1, &v1, sizeof(int)));
-    assert(ht_upsert(t, "b", 1, &v2, sizeof(int)));
-    assert(ht_upsert(t, "c", 1, &v3, sizeof(int)));
+    assert(ht_upsert(t, "a", 1, &v1, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert(t, "b", 1, &v2, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert(t, "c", 1, &v3, sizeof(int)) == HT_INSERT_OK);
 
     INV_CHECK(t, "test_cap2_full: after 3 inserts");
 
@@ -1322,7 +1319,7 @@ static void test_capacity_2_full_load(void) {
 
     /* Reinsert */
     int v4 = 40;
-    assert(ht_upsert(t, "b", 1, &v4, sizeof(int)));
+    assert(ht_upsert(t, "b", 1, &v4, sizeof(int)) == HT_INSERT_OK);
     assert(*(int *)ht_find(t, "b", 1, NULL) == 40);
 
     INV_CHECK(t, "test_cap2_full: after delete+reinsert");
@@ -1358,7 +1355,7 @@ static void test_remove_all_verify_clean(void) {
 
     /* Reinsert — should work cleanly */
     int v = 42;
-    assert(ht_upsert(t, "fresh", 5, &v, sizeof(int)));
+    assert(ht_upsert(t, "fresh", 5, &v, sizeof(int)) == HT_INSERT_OK);
     assert(*(int *)ht_find(t, "fresh", 5, NULL) == 42);
 
     ht_destroy(t);
@@ -1376,7 +1373,7 @@ static void test_spill_remove(void) {
     for (int i = 0; i < 10; i++) {
         char k[32]; snprintf(k, sizeof(k), "sr%d", i);
         int v = i * 10;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     ht_stats_t st;
@@ -1427,10 +1424,10 @@ static void test_spill_mixed_sentinels(void) {
 
     /* Insert entries with hash=0 and hash=1 — both go to spill lane */
     int v0a = 10, v0b = 20, v1a = 30, v1b = 40;
-    assert(ht_upsert_with_hash(t, 0, "a", 1, &v0a, sizeof(int)));
-    assert(ht_upsert_with_hash(t, 0, "b", 1, &v0b, sizeof(int)));
-    assert(ht_upsert_with_hash(t, 1, "c", 1, &v1a, sizeof(int)));
-    assert(ht_upsert_with_hash(t, 1, "d", 1, &v1b, sizeof(int)));
+    assert(ht_upsert_with_hash(t, 0, "a", 1, &v0a, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert_with_hash(t, 0, "b", 1, &v0b, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert_with_hash(t, 1, "c", 1, &v1a, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert_with_hash(t, 1, "d", 1, &v1b, sizeof(int)) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -1509,7 +1506,7 @@ static void test_bulk_1000_roundtrip(void) {
     for (int i = 0; i < 1000; i++) {
         char k[32]; snprintf(k, sizeof(k), "bt%d", i);
         int v = i * 13;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "test_bulk_1000: after insert");
@@ -1533,7 +1530,7 @@ static void test_bulk_1000_roundtrip(void) {
     for (int i = 0; i < 1000; i += 2) {
         char k[32]; snprintf(k, sizeof(k), "bt%d", i);
         int v = i * 17;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "test_bulk_1000: after reinsert");
@@ -1595,7 +1592,7 @@ static void test_update_value_shrink(void) {
 
     char big_val[1000];
     memset(big_val, 'X', sizeof(big_val));
-    assert(ht_upsert(t, "k", 1, big_val, sizeof(big_val)));
+    assert(ht_upsert(t, "k", 1, big_val, sizeof(big_val)) == HT_INSERT_OK);
 
     /* Overwrite with tiny value */
     int small = 42;
@@ -1870,7 +1867,7 @@ static void test_update_value_grow(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     int small = 42;
-    assert(ht_upsert(t, "k", 1, &small, sizeof(int)));
+    assert(ht_upsert(t, "k", 1, &small, sizeof(int)) == HT_INSERT_OK);
 
     char big[500];
     memset(big, 'Q', sizeof(big));
@@ -1896,8 +1893,8 @@ static void test_insert_with_hash1(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     int v1 = 10, v2 = 20;
-    assert(ht_upsert_with_hash(t, 1, "x", 1, &v1, sizeof(int)));
-    assert(ht_upsert_with_hash(t, 1, "y", 1, &v2, sizeof(int)));
+    assert(ht_upsert_with_hash(t, 1, "x", 1, &v1, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert_with_hash(t, 1, "y", 1, &v2, sizeof(int)) == HT_INSERT_OK);
 
     INV_CHECK(t, "hash1: after inserts");
 
@@ -2059,8 +2056,8 @@ static void test_binary_key_collision(void) {
     uint8_t k2[] = {0x04, 0x05, 0x06};
     int v1 = 11, v2 = 22;
 
-    assert(ht_upsert(t, k1, 3, &v1, sizeof(int)));
-    assert(ht_upsert(t, k2, 3, &v2, sizeof(int)));
+    assert(ht_upsert(t, k1, 3, &v1, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert(t, k2, 3, &v2, sizeof(int)) == HT_INSERT_OK);
 
     INV_CHECK(t, "bin_collision: after inserts");
 
@@ -2165,14 +2162,14 @@ static void test_spill_resize_lifecycle(void) {
     for (int i = 0; i < 5; i++) {
         char k[32]; snprintf(k, sizeof(k), "sl%d", i);
         int v = i * 10;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     /* Insert main-table entries via with_hash */
     for (int i = 0; i < 20; i++) {
         char k[32]; snprintf(k, sizeof(k), "m%d", i);
         int v = i * 5;
-        assert(ht_upsert_with_hash(t, 100 + i, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert_with_hash(t, 100 + i, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "spill_resize: after mixed inserts");
@@ -2404,7 +2401,7 @@ static void test_update_value_same_size(void) {
     printf("Testing update value with same size preserves byte-exact...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
-    assert(ht_upsert(t, "k", 1, "old", 3));
+    assert(ht_upsert(t, "k", 1, "old", 3) == HT_INSERT_OK);
     assert(ht_upsert(t, "k", 1, "new", 3) == HT_INSERT_UPDATE);
 
     size_t vl = 0;
@@ -2432,7 +2429,7 @@ static void test_single_key_churn(void) {
 
     for (int i = 0; i < 50; i++) {
         int v = i * 3;
-        assert(ht_upsert(t, "churn", 5, &v, sizeof(int))); /* always true: table is empty */
+        assert(ht_upsert(t, "churn", 5, &v, sizeof(int)) == HT_INSERT_OK); /* always true: table is empty */
         assert(ht_remove(t, "churn", 5));
         assert(ht_find(t, "churn", 5, NULL) == NULL);
 
@@ -2457,7 +2454,7 @@ static void test_multiple_resizes(void) {
     for (int i = 0; i < 50; i++) {
         char k[32]; snprintf(k, sizeof(k), "mr%d", i);
         int v = i;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "multi_resize: after 50 inserts");
@@ -2516,7 +2513,7 @@ static void test_remove_with_hash_cross_api(void) {
 
     /* Insert via normal API */
     int v = 42;
-    assert(ht_upsert(t, "x", 1, &v, sizeof(int)));
+    assert(ht_upsert(t, "x", 1, &v, sizeof(int)) == HT_INSERT_OK);
 
     uint64_t h = fnv1a_hash("x", 1, NULL);
 
@@ -2587,7 +2584,7 @@ static void test_delete_all_reverse_order(void) {
 
     /* Reinsert should work cleanly */
     int v = 99;
-    assert(ht_upsert(t, "fresh", 5, &v, sizeof(int)));
+    assert(ht_upsert(t, "fresh", 5, &v, sizeof(int)) == HT_INSERT_OK);
     assert(*(int *)ht_find(t, "fresh", 5, NULL) == 99);
 
     ht_destroy(t);
@@ -2669,7 +2666,7 @@ static void test_insert_after_compact(void) {
     for (int i = 0; i < 10; i++) {
         char k[32]; snprintf(k, sizeof(k), "an%d", i);
         int v = i + 100;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "insert_after_compact: after new inserts");
@@ -2745,7 +2742,7 @@ static void test_spill_remove_all_reinsert(void) {
     for (int i = 0; i < 5; i++) {
         char k[32]; snprintf(k, sizeof(k), "sr%d", i);
         int v = i;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     /* Remove all */
@@ -2760,7 +2757,7 @@ static void test_spill_remove_all_reinsert(void) {
     for (int i = 0; i < 5; i++) {
         char k[32]; snprintf(k, sizeof(k), "sr%d", i);
         int v = i + 50;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "spill_reuse: after reinsert");
@@ -2816,7 +2813,8 @@ static void test_large_update_stress(void) {
 
     for (int i = 0; i < 1000; i++) {
         char val[16]; snprintf(val, sizeof(val), "v%04d", i);
-        assert(ht_upsert(t, "k", 1, val, strlen(val)) == (i == 0));
+        assert(ht_upsert(t, "k", 1, val, strlen(val)) ==
+               (i == 0 ? HT_INSERT_OK : HT_INSERT_UPDATE));
     }
 
     INV_CHECK(t, "large_update: after 1000 updates");
@@ -2916,7 +2914,7 @@ static void test_clear_then_compact(void) {
 
     /* Still usable */
     int v = 42;
-    assert(ht_upsert(t, "x", 1, &v, sizeof(int)));
+    assert(ht_upsert(t, "x", 1, &v, sizeof(int)) == HT_INSERT_OK);
     assert(*(int *)ht_find(t, "x", 1, NULL) == 42);
 
     ht_destroy(t);
@@ -2976,7 +2974,7 @@ static void test_null_value_guard(void) {
     assert(ht_size(t) == 0);
 
     /* NULL value with val_len == 0 — existing behavior */
-    assert(ht_upsert(t, "k2", 2, NULL, 0));
+    assert(ht_upsert(t, "k2", 2, NULL, 0) == HT_INSERT_OK);
     vl = 99;
     v = ht_find(t, "k2", 2, &vl);
     assert(v != NULL);
@@ -3010,7 +3008,7 @@ static void test_all_zero_config(void) {
     for (int i = 0; i < 10; i++) {
         char k[32]; snprintf(k, sizeof(k), "zc%d", i);
         int v = i;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "zero_cfg: after 10 inserts");
@@ -3108,7 +3106,7 @@ static void test_custom_eq_fn(void) {
     for (int i = 0; i < 10; i++) {
         char k[32]; snprintf(k, sizeof(k), "eq%d", i);
         int v = i * 3;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "custom_eq: after inserts");
@@ -3133,7 +3131,7 @@ static void test_custom_eq_fn(void) {
 
     /* Reinsert */
     int v3 = 77;
-    assert(ht_upsert(t, "eq3", 3, &v3, sizeof(int)));
+    assert(ht_upsert(t, "eq3", 3, &v3, sizeof(int)) == HT_INSERT_OK);
     assert(*(int *)ht_find(t, "eq3", 3, NULL) == 77);
 
     INV_CHECK(t, "custom_eq: after reinsert");
@@ -3237,14 +3235,14 @@ static void test_spill_compact(void) {
     for (int i = 0; i < 5; i++) {
         char k[32]; snprintf(k, sizeof(k), "sp%d", i);
         int v = i * 10;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     /* Insert 10 main-table entries via with_hash */
     for (int i = 0; i < 10; i++) {
         char k[32]; snprintf(k, sizeof(k), "mn%d", i);
         int v = i * 5;
-        assert(ht_upsert_with_hash(t, 100 + i, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert_with_hash(t, 100 + i, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     ht_stats_t st;
@@ -3379,9 +3377,9 @@ static void test_hash1_lifecycle(void) {
 
     /* Insert hash=1 spill entries */
     int v0 = 10, v1 = 20, v2 = 30;
-    assert(ht_upsert_with_hash(t, 1, "a", 1, &v0, sizeof(int)));
-    assert(ht_upsert_with_hash(t, 1, "b", 1, &v1, sizeof(int)));
-    assert(ht_upsert_with_hash(t, 1, "c", 1, &v2, sizeof(int)));
+    assert(ht_upsert_with_hash(t, 1, "a", 1, &v0, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert_with_hash(t, 1, "b", 1, &v1, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert_with_hash(t, 1, "c", 1, &v2, sizeof(int)) == HT_INSERT_OK);
 
     /* Compact with spill entries */
     ht_repack(t, 1.0);
@@ -3435,7 +3433,7 @@ static void test_large_spill_lane(void) {
     for (int i = 0; i < N; i++) {
         char k[32]; snprintf(k, sizeof(k), "ls%d", i);
         vals[i] = i * 7;
-        assert(ht_upsert(t, k, strlen(k), &vals[i], sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &vals[i], sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "large_spill: after 50 inserts");
@@ -3588,7 +3586,7 @@ static void test_compact_only_spill(void) {
     for (int i = 0; i < 8; i++) {
         char k[32]; snprintf(k, sizeof(k), "os%d", i);
         int v = i * 3;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     ht_stats_t st;
@@ -3621,7 +3619,7 @@ static void test_inc_zero_len_value(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     /* Insert with NULL value, val_len=0 */
-    assert(ht_upsert(t, "k", 1, NULL, 0));
+    assert(ht_upsert(t, "k", 1, NULL, 0) == HT_INSERT_OK);
 
     size_t vl = 99;
     const void *v = ht_find(t, "k", 1, &vl);
@@ -3652,7 +3650,7 @@ static void test_custom_eq_collision(void) {
     for (int i = 0; i < 10; i++) {
         char k[32]; snprintf(k, sizeof(k), "ce%d", i);
         vals[i] = i * 11;
-        assert(ht_upsert(t, k, strlen(k), &vals[i], sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &vals[i], sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "eq_collision: after inserts");
@@ -3684,7 +3682,7 @@ static void test_custom_eq_collision(void) {
 
     /* Reinsert removed key — eq_fn must find the tombstone slot */
     int v_new = 999;
-    assert(ht_upsert(t, "ce4", 3, &v_new, sizeof(int)));
+    assert(ht_upsert(t, "ce4", 3, &v_new, sizeof(int)) == HT_INSERT_OK);
     assert(*(int *)ht_find(t, "ce4", 3, NULL) == 999);
 
     INV_CHECK(t, "eq_collision: after reinsert");
@@ -3732,7 +3730,7 @@ static void test_binary_key_lifecycle(void) {
 
     uint8_t key[] = {'a', '\0', 'b', '\0', 'c'};
     int v1 = 42;
-    assert(ht_upsert(t, key, sizeof(key), &v1, sizeof(int)));
+    assert(ht_upsert(t, key, sizeof(key), &v1, sizeof(int)) == HT_INSERT_OK);
 
     /* Find */
     const int *v = ht_find(t, key, sizeof(key), NULL);
@@ -3758,7 +3756,7 @@ static void test_binary_key_lifecycle(void) {
 
     /* Reinsert with new value */
     int v3 = 77;
-    assert(ht_upsert(t, key, sizeof(key), &v3, sizeof(int)));
+    assert(ht_upsert(t, key, sizeof(key), &v3, sizeof(int)) == HT_INSERT_OK);
     v = ht_find(t, key, sizeof(key), NULL);
     assert(v != NULL && *v == 77);
 
@@ -3851,7 +3849,7 @@ static void test_iter_spill_only(void) {
     for (int i = 0; i < 10; i++) {
         char k[32]; snprintf(k, sizeof(k), "si%d", i);
         int v = i * 10;
-        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)));
+        assert(ht_upsert(t, k, strlen(k), &v, sizeof(int)) == HT_INSERT_OK);
     }
 
     INV_CHECK(t, "iter_spill: after inserts");
@@ -4001,8 +3999,8 @@ static void test_key_prefix_distinct(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
 
     int v1 = 1, v2 = 2;
-    assert(ht_upsert(t, "abc", 3, &v1, sizeof(int)));
-    assert(ht_upsert(t, "abcd", 4, &v2, sizeof(int)));
+    assert(ht_upsert(t, "abc", 3, &v1, sizeof(int)) == HT_INSERT_OK);
+    assert(ht_upsert(t, "abcd", 4, &v2, sizeof(int)) == HT_INSERT_OK);
 
     INV_CHECK(t, "prefix: after inserts");
 
@@ -4030,14 +4028,14 @@ static void test_insert_with_hash_matching_normal(void) {
 
     /* Insert "a" normally */
     int v1 = 10;
-    assert(ht_upsert(t, "a", 1, &v1, sizeof(int)));
+    assert(ht_upsert(t, "a", 1, &v1, sizeof(int)) == HT_INSERT_OK);
 
     /* Get "a"'s hash */
     uint64_t h = fnv1a_hash("a", 1, NULL);
 
     /* Insert "b" with the same hash — forces collision in same bucket */
     int v2 = 20;
-    assert(ht_upsert_with_hash(t, h, "b", 1, &v2, sizeof(int)));
+    assert(ht_upsert_with_hash(t, h, "b", 1, &v2, sizeof(int)) == HT_INSERT_OK);
 
     INV_CHECK(t, "with_hash_match: after inserts");
 
@@ -4083,9 +4081,9 @@ static void test_insert_multi_and_upsert_collapse(void) {
     assert(t);
 
     /* Same setup as both tests: insert same key with 3 distinct values */
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "b", 1));
-    assert(ht_insert(t, "k", 1, "c", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "b", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "c", 1) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4101,8 +4099,8 @@ static void test_insert_multi_and_upsert_collapse(void) {
 
     /* ── test_upsert_collapses_multi assertions ── */
     /* Upsert with new value — collapses to 1 */
-    bool r = ht_upsert(t, "k", 1, "z", 1);
-    assert(r == false);  /* replaced, not new */
+    ht_insert_result_t r = ht_upsert(t, "k", 1, "z", 1);
+    assert(r == HT_INSERT_UPDATE);
 
     ht_stats(t, &st);
     assert((size_t)st.size == 1);
@@ -4169,9 +4167,9 @@ static void test_unsert_basic(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
     assert(t);
 
-    assert(ht_unsert(t, "a", 1, "1", 1));
-    assert(ht_unsert(t, "b", 1, "2", 1));
-    assert(ht_unsert(t, "c", 1, "3", 1));
+    assert(ht_unsert(t, "a", 1, "1", 1) == HT_INSERT_OK);
+    assert(ht_unsert(t, "b", 1, "2", 1) == HT_INSERT_OK);
+    assert(ht_unsert(t, "c", 1, "3", 1) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4194,8 +4192,8 @@ static void test_unsert_with_hash_spill(void) {
     ht_table_t *t = ht_create(NULL, hash_zero, NULL, NULL);
     assert(t);
 
-    assert(ht_unsert_with_hash(t, 0, "k", 1, "v1", 2));
-    assert(ht_unsert_with_hash(t, 1, "k", 1, "v2", 2));
+    assert(ht_unsert_with_hash(t, 0, "k", 1, "v1", 2) == HT_INSERT_OK);
+    assert(ht_unsert_with_hash(t, 1, "k", 1, "v2", 2) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4236,7 +4234,7 @@ static void test_remove_all_multi(void) {
 
     /* Insert 5 values for key */
     for (int i = 0; i < 5; i++)
-        assert(ht_insert(t, "k", 1, &i, sizeof(int)));
+        assert(ht_insert(t, "k", 1, &i, sizeof(int)) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4260,9 +4258,9 @@ static void test_remove_kv_and_kv_one(void) {
     assert(t);
 
     /* Same setup as test_remove_kv: ("k","a"), ("k","b"), ("k","a") — 3 entries */
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "b", 1));
-    assert(ht_insert(t, "k", 1, "a", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "b", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4284,8 +4282,8 @@ static void test_remove_kv_and_kv_one(void) {
 
     /* ── test_remove_kv_one assertions ── */
     /* Insert ("k","a") twice so we have ("k","b"), ("k","a"), ("k","a") — 3 entries */
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "a", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
     ht_stats(t, &st);
     assert((size_t)st.size == 3);
 
@@ -4319,7 +4317,7 @@ static void test_find_kv_and_key_all(void) {
     /* Same key "k" with 5 distinct values */
     const char *vals[] = {"v0", "v1", "v2", "v3", "v4"};
     for (int i = 0; i < 5; i++)
-        assert(ht_insert(t, "k", 1, vals[i], 2));
+        assert(ht_insert(t, "k", 1, vals[i], 2) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4370,13 +4368,13 @@ static void test_multi_value_with_collision(void) {
     assert(t);
 
     /* Insert 3 values for key "k" */
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "b", 1));
-    assert(ht_insert(t, "k", 1, "c", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "b", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "c", 1) == HT_INSERT_OK);
 
     /* Insert other keys (same hash) */
-    assert(ht_insert(t, "x", 1, "X", 1));
-    assert(ht_insert(t, "y", 1, "Y", 1));
+    assert(ht_insert(t, "x", 1, "X", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "y", 1, "Y", 1) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4404,7 +4402,7 @@ static void test_upsert_preserves_single(void) {
     assert(t);
 
     /* upsert on key with one value updates in-place */
-    assert(ht_upsert(t, "k", 1, "a", 1));
+    assert(ht_upsert(t, "k", 1, "a", 1) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4412,8 +4410,8 @@ static void test_upsert_preserves_single(void) {
     size_t tombs_before = st.tombstone_cnt;
 
     /* upsert same key with new value */
-    bool r = ht_upsert(t, "k", 1, "b", 1);
-    assert(r == false);  /* replaced */
+    ht_insert_result_t r = ht_upsert(t, "k", 1, "b", 1);
+    assert(r == HT_INSERT_UPDATE);
 
     ht_stats(t, &st);
     assert(st.size == 1);
@@ -4463,20 +4461,20 @@ static void test_unsert_comprehensive(void) {
     assert(t);
 
     /* Same k,v twice - second should return false (dedup) */
-    assert(ht_unsert(t, "k", 1, "v1", 2));
-    assert(!ht_unsert(t, "k", 1, "v1", 2)); /* duplicate - reject */
+    assert(ht_unsert(t, "k", 1, "v1", 2) == HT_INSERT_OK);
+    assert(ht_unsert(t, "k", 1, "v1", 2) == HT_INSERT_UPDATE); /* duplicate - reject */
 
     ht_stats_t st;
     ht_stats(t, &st);
     assert(st.size == 1);
 
     /* Same key, different value - should allow (different pair) */
-    assert(ht_unsert(t, "k", 1, "v2", 2));
+    assert(ht_unsert(t, "k", 1, "v2", 2) == HT_INSERT_OK);
     ht_stats(t, &st);
     assert(st.size == 2);
 
     /* Different key, same value - should allow */
-    assert(ht_unsert(t, "k2", 2, "v1", 2));
+    assert(ht_unsert(t, "k2", 2, "v1", 2) == HT_INSERT_OK);
     ht_stats(t, &st);
     assert(st.size == 3);
 
@@ -4501,9 +4499,9 @@ static void test_find_kv_comprehensive(void) {
     assert(t);
 
     /* Insert multiple values for same key */
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "b", 1));
-    assert(ht_insert(t, "k", 1, "c", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "b", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "c", 1) == HT_INSERT_OK);
 
     /* find_kv with exact match */
     size_t vl;
@@ -4544,7 +4542,7 @@ static void test_find_key_all_comprehensive(void) {
     /* Insert 5 values for key "k" */
     const char *vals[] = {"v0", "v1", "v2", "v3", "v4"};
     for (int i = 0; i < 5; i++)
-        assert(ht_insert(t, "k", 1, vals[i], 2));
+        assert(ht_insert(t, "k", 1, vals[i], 2) == HT_INSERT_OK);
 
     /* find_key_all returns all 5 */
     val_collect_t vc = {0};
@@ -4575,9 +4573,9 @@ static void test_remove_kv_comprehensive(void) {
     assert(t);
 
     /* Insert "k" with multiple values */
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "b", 1));
-    assert(ht_insert(t, "k", 1, "a", 1)); /* duplicate value */
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "b", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK); /* duplicate value */
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4618,9 +4616,9 @@ static void test_remove_kv_one_comprehensive(void) {
     assert(t);
 
     /* Insert "k" with multiple values */
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "b", 1));
-    assert(ht_insert(t, "k", 1, "a", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "b", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
 
     ht_stats_t st;
     ht_stats(t, &st);
@@ -4693,8 +4691,8 @@ static void test_find_kv_with_hash_comprehensive(void) {
 
     uint64_t h = fnv1a_hash("k", 1, NULL);
 
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "b", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "b", 1) == HT_INSERT_OK);
 
     /* find_kv_with_hash with correct hash */
     size_t vl;
@@ -4722,8 +4720,8 @@ static void test_remove_kv_with_hash_comprehensive(void) {
 
     uint64_t h = fnv1a_hash("k", 1, NULL);
 
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "b", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "b", 1) == HT_INSERT_OK);
 
     /* remove_kv_with_hash with correct hash */
     size_t removed = ht_remove_kv_with_hash(t, h, "k", 1, "a", 1);
@@ -4757,9 +4755,9 @@ static void test_find_key_all_with_hash_comprehensive(void) {
 
     uint64_t h = fnv1a_hash("k", 1, NULL);
 
-    assert(ht_insert(t, "k", 1, "a", 1));
-    assert(ht_insert(t, "k", 1, "b", 1));
-    assert(ht_insert(t, "k", 1, "c", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "b", 1) == HT_INSERT_OK);
+    assert(ht_insert(t, "k", 1, "c", 1) == HT_INSERT_OK);
 
     /* find_key_all_with_hash with correct hash */
     val_collect_t vc = {0};
@@ -4813,7 +4811,7 @@ static void test_find_kv_key_not_found(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
     assert(t);
 
-    assert(ht_insert(t, "k", 1, "a", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
 
     /* Key exists but value doesn't */
     size_t vl;
@@ -4835,7 +4833,7 @@ static void test_remove_kv_nonexistent(void) {
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
     assert(t);
 
-    assert(ht_insert(t, "k", 1, "a", 1));
+    assert(ht_insert(t, "k", 1, "a", 1) == HT_INSERT_OK);
 
     /* Key exists but value doesn't */
     size_t removed = ht_remove_kv(t, "k", 1, "nonexistent", 5);
@@ -4857,9 +4855,9 @@ static void test_remove_kv_nonexistent(void) {
     printf("  PASS remove_kv_nonexistent\n");
 }
 
-/* ── val_len at UINT16_MAX boundary ───────────────────────────────── */
+/* ── Historical 16-bit value-length truncation boundary ───────────── */
 static void test_val_len_max_boundary(void) {
-    printf("Testing val_len at UINT16_MAX boundary...\n");
+    printf("Testing historical 16-bit value-length boundary...\n");
     ht_table_t *t = ht_create(NULL, fnv1a_hash, NULL, NULL);
     assert(t);
 
@@ -4870,8 +4868,8 @@ static void test_val_len_max_boundary(void) {
     max_val[0] = 'S';
     max_val[max_len - 1] = 'E';
 
-    bool inserted = ht_upsert(t, "key", 3, max_val, max_len);
-    assert(inserted == true);
+    ht_insert_result_t inserted = ht_upsert(t, "key", 3, max_val, max_len);
+    assert(inserted == HT_INSERT_OK);
 
     size_t out_len = 0;
     const char *found = ht_find(t, "key", 3, &out_len);
@@ -5108,7 +5106,7 @@ int run_ht_unit_tests() {
     test_resize_byte_exact();
     test_inc_accumulation();
     test_large_key();    /* Bug probe: key_len uint16_t truncation */
-    test_large_value();  /* Bug probe: val_len uint16_t truncation */
+    test_large_value();  /* Regression: values exceed the 16-bit key-length limit. */
     test_zero_length_key();
     test_zero_length_value();
     test_double_remove();

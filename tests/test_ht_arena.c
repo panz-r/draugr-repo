@@ -23,10 +23,7 @@
 
 #define INV_CHECK(t, label) do { \
     const char *_inv_err = ht_check_invariants(t); \
-    if (_inv_err) { \
-        printf("  INVARIANT BROKEN at %s: %s\n", (label), _inv_err); \
-        return; \
-    } \
+    test_ht_require_valid(_inv_err, (label)); \
 } while (0)
 
 /* ─── Test 1: Basic CRUD ──────────────────────────────────────── */
@@ -647,8 +644,17 @@ static void test_arena_explicit_alignment_and_bare_ownership(void) {
     assert((uintptr_t)bare % _Alignof(ht_bare_t) == 0);
     assert((uintptr_t)bare->hash_pd % _Alignof(uint64_t) == 0);
     assert((uintptr_t)bare_spill_hash_pd(bare) % _Alignof(uint64_t) == 0);
-    for (uint32_t i = 0; i < 32; ++i)
+    for (uint32_t i = 0; i < 65; ++i) {
         assert(ht_bare_insert(bare, i % 2, i));
+        for (size_t tail = bare->spill_len; tail < bare->spill_cap; ++tail) {
+            assert(bare_spill_hash_pd(bare)[tail] == HASH_EMPTY);
+            assert(bare_spill_vals(bare)[tail] == VAL_NONE);
+        }
+    }
+    for (uint32_t i = 0; i < 65; ++i) {
+        assert(hpd_hash(bare_spill_hash_pd(bare)[i]) == i % 2);
+        assert(bare_spill_vals(bare)[i] == i);
+    }
     assert(!bare_spill_is_in_block(bare));
     assert(arena_contains(a, bare->spill_block));
     ht_bare_destroy(bare);

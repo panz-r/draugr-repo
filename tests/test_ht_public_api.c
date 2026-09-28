@@ -148,6 +148,24 @@ static void expect_callback_reentry_abort(bool through_equality) {
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
 }
 
+static void test_invariant_failure_handler(void) {
+    test_ht_require_valid(NULL, "valid");
+    const char *errors[] = {"corrupt directory",
+        "invariant check unavailable: diagnostic allocation failed"};
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        fflush(NULL);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            test_ht_require_valid(errors[i], "expected death test");
+            _Exit(EXIT_SUCCESS);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+}
+
 static void test_callback_reentry_is_debug_diagnosed(void) {
     printf("\n  [callbacks] Same-table reentry is debug-diagnosed...\n");
     expect_callback_reentry_abort(false);
@@ -1456,6 +1474,7 @@ int run_ht_public_api_tests(void) {
     test_ht_clear_nonempty();
     test_ht_clear_with_tombstones();
 #if defined(DRAUGR_HT_CALLBACK_GUARD_TESTS)
+    test_invariant_failure_handler();
     test_callback_reentry_is_debug_diagnosed();
 #endif
 

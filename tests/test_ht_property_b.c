@@ -80,13 +80,17 @@ static void test_long_running_accumulation(void) {
             int idx = (int)(splitmix64(&sm_state) % 100);
             char newval[64];
             for (int j = 0; j < 64; j++) newval[j] = (char)(splitmix64(&sm_state) & 0xFF);
-            bool ok = ht_upsert(ht, keys[idx], 64, newval, 64);
-            if (ok) model_set(m, keys[idx], 64, newval, 64);
+            ht_insert_result_t ok = ht_upsert(ht, keys[idx], 64, newval, 64);
+            if (ok != HT_INSERT_FAILED) model_set(m, keys[idx], 64, newval, 64);
         } else if (action < 70) {
             int idx = (int)(splitmix64(&sm_state) % 100);
             size_t vlen = 0;
             const char *found = ht_find(ht, keys[idx], 64, &vlen);
-            const char *mfound = model_find_val(m, keys[idx], 64, NULL);
+            size_t model_length = 0;
+            const char *mfound = model_find_val(m, keys[idx], 64, &model_length);
+            MODEL_CHECK(!mfound || (found && vlen == model_length &&
+                memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             MODEL_CHECK((found != NULL) == (mfound != NULL));
         } else if (action < 90) {
             int idx = (int)(splitmix64(&sm_state) % 100);
@@ -101,14 +105,13 @@ static void test_long_running_accumulation(void) {
         if (op > 0 && op % 100000 == 0) {
             MODEL_CHECK(ht_size(ht) == model_size(m));
             const char *err = ht_check_invariants(ht);
-            if (err) { printf("  INVARIANT FAIL at op %d: %s\n", op, err); goto cleanup; }
+            property_ht_require_valid(err);
             printf("  op=%d size=%zu verified\n", op, ht_size(ht));
         }
     }
     
     PASS("long running accumulation: 1M ops consistent");
     
-cleanup:
     ht_destroy(ht);
     model_destroy(m);
 }
@@ -225,13 +228,17 @@ static void test_collision_stress(void) {
         if (action < 50) {
             size_t vlen = 0;
             const char *found = ht_find(ht, keys[idx], 32, &vlen);
-            const char *mfound = model_find_val(m, keys[idx], 32, NULL);
+            size_t model_length = 0;
+            const char *mfound = model_find_val(m, keys[idx], 32, &model_length);
+            MODEL_CHECK(!mfound || (found && vlen == model_length &&
+                memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             MODEL_CHECK((found != NULL) == (mfound != NULL));
         } else if (action < 80) {
             char newval[32];
             for (int j = 0; j < 32; j++) newval[j] = (char)(splitmix64(&sm_state) & 0xFF);
-            bool ok = ht_upsert(ht, keys[idx], 32, newval, 32);
-            if (ok) model_set(m, keys[idx], 32, newval, 32);
+            ht_insert_result_t ok = ht_upsert(ht, keys[idx], 32, newval, 32);
+            if (ok != HT_INSERT_FAILED) model_set(m, keys[idx], 32, newval, 32);
         } else {
             ht_remove(ht, keys[idx], 32);
             model_remove(m, keys[idx], 32);
@@ -241,7 +248,11 @@ static void test_collision_stress(void) {
     for (int i = 0; i < 500; i++) {
         size_t vlen = 0;
         const char *found = ht_find(ht, keys[i], 32, &vlen);
-        const char *mfound = model_find_val(m, keys[i], 32, NULL);
+        size_t model_length = 0;
+        const char *mfound = model_find_val(m, keys[i], 32, &model_length);
+        MODEL_CHECK(!mfound || (found && vlen == model_length &&
+            memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                   model_length : MODEL_MAX_VAL_LEN) == 0));
         MODEL_CHECK((found != NULL) == (mfound != NULL));
     }
     
@@ -449,13 +460,12 @@ static void test_iterator_during_modification_stress(void) {
         
         if (iter % 100 == 0) {
             const char *err = ht_check_invariants(ht);
-            if (err) { printf("  INVARIANT FAIL at iter %d: %s\n", iter, err); goto cleanup; }
+            property_ht_require_valid(err);
         }
     }
     
     PASS("iterator during modification stress: 1000 iterations pass");
     
-cleanup:
     ht_destroy(ht);
 }
 
@@ -555,20 +565,28 @@ static void test_edge_value_combinations(void) {
         if (choice == 0) {
             size_t vlen = 0;
             const char *f = ht_find(ht, empty_key, 0, &vlen);
-            const char *mf = model_find_val(m, empty_key, 0, NULL);
+            size_t model_length = 0;
+            const char *mf = model_find_val(m, empty_key, 0, &model_length);
+            MODEL_CHECK(!mf || (f && vlen == model_length &&
+                memcmp(f, mf, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             if ((f != NULL) != (mf != NULL)) { tests_failed++; goto cleanup; }
         } else if (choice == 1) {
             size_t vlen = 0;
             const char *f = ht_find(ht, large_key, 256, &vlen);
-            const char *mf = model_find_val(m, large_key, 256, NULL);
+            size_t model_length = 0;
+            const char *mf = model_find_val(m, large_key, 256, &model_length);
+            MODEL_CHECK(!mf || (f && vlen == model_length &&
+                memcmp(f, mf, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             if ((f != NULL) != (mf != NULL)) { tests_failed++; goto cleanup; }
         } else if (choice == 2) {
             memset(large_val, (char)(op & 0xFF), 256);
-            if (ht_upsert(ht, large_key, 256, large_val, 256))
+            if (ht_upsert(ht, large_key, 256, large_val, 256) != HT_INSERT_FAILED)
                 model_set(m, large_key, 256, large_val, 256);
         } else {
             empty_val[0] = (char)(op & 0xFF);
-            if (ht_upsert(ht, empty_key, 0, empty_val, 1))
+            if (ht_upsert(ht, empty_key, 0, empty_val, 1) != HT_INSERT_FAILED)
                 model_set(m, empty_key, 0, empty_val, 1);
         }
     }

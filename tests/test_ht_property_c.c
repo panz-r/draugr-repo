@@ -76,7 +76,11 @@ static void test_duplicate_key_handling(void) {
     
     size_t vlen = 0;
     const char *found = (const char*)ht_find(ht, key, 16, &vlen);
-    const char *mfound = model_find_val(m, key, 16, NULL);
+    size_t model_length = 0;
+    const char *mfound = model_find_val(m, key, 16, &model_length);
+    MODEL_CHECK(!mfound || (found && vlen == model_length &&
+        memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+               model_length : MODEL_MAX_VAL_LEN) == 0));
     
     MODEL_CHECK(found != NULL && mfound != NULL);
     MODEL_CHECK(vlen == 16);
@@ -124,7 +128,11 @@ static void test_many_small_values(void) {
     for (int i = 0; i < n; i++) {
         size_t vlen = 0;
         const char *found = (const char*)ht_find(ht, keys[i], 8, &vlen);
-        const char *mfound = model_find_val(m, keys[i], 8, NULL);
+        size_t model_length = 0;
+        const char *mfound = model_find_val(m, keys[i], 8, &model_length);
+        MODEL_CHECK(!mfound || (found && vlen == model_length &&
+            memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                   model_length : MODEL_MAX_VAL_LEN) == 0));
         
         MODEL_CHECK((found != NULL) == (mfound != NULL));
         if (found) {
@@ -235,8 +243,8 @@ static void test_insert_remove_find_balance(void) {
         
         if (action < 40) {
             if (present_klen[idx] == 0) {
-                bool ok = ht_upsert(ht, keys[idx], klen, vals[idx], vlen);
-                if (ok) {
+                ht_insert_result_t ok = ht_upsert(ht, keys[idx], klen, vals[idx], vlen);
+                if (ok != HT_INSERT_FAILED) {
                     model_set(m, keys[idx], klen, vals[idx], vlen);
                     present_klen[idx] = (uint8_t)klen;
                     present_count++;
@@ -247,7 +255,11 @@ static void test_insert_remove_find_balance(void) {
             find_ops++;
             size_t fvlen = 0;
             const char *found = (const char*)ht_find(ht, keys[idx], klen, &fvlen);
-            const char *mfound = model_find_val(m, keys[idx], klen, NULL);
+            size_t model_length = 0;
+            const char *mfound = model_find_val(m, keys[idx], klen, &model_length);
+            MODEL_CHECK(!mfound || (found && fvlen == model_length &&
+                memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             MODEL_CHECK((found != NULL) == (mfound != NULL));
         } else {
             if (present_klen[idx] != 0) {
@@ -359,8 +371,8 @@ static void test_spill_edge_cases(void) {
                 for (int j = 0; j < 16; j++) keys[idx][j] = (char)(idx * 17 + j);
                 for (int j = 0; j < 16; j++) vals[idx][j] = (char)(idx * 13 + j);
                 
-                bool ok = ht_upsert_with_hash(ht, 1, keys[idx], 16, vals[idx], 16);
-                if (ok) {
+                ht_insert_result_t ok = ht_upsert_with_hash(ht, 1, keys[idx], 16, vals[idx], 16);
+                if (ok != HT_INSERT_FAILED) {
                     model_set(m, keys[idx], 16, vals[idx], 16);
                     present[idx] = 1;
                 }
@@ -408,14 +420,17 @@ static void test_entry_reallocation(void) {
     int n = 5000;
     char (*keys)[16] = malloc(n * 16);
     char (*vals)[32] = malloc(n * 32);
+    assert(keys && vals);
     int unique_inserts = 0;
     
     for (int i = 0; i < n; i++) {
         for (int j = 0; j < 16; j++) keys[i][j] = (char)(i + j * 17);
+        memcpy(keys[i], &i, sizeof(i));
         for (int j = 0; j < 32; j++) vals[i][j] = (char)(i * 13 + j);
         
-        bool ok = ht_upsert(ht, keys[i], 16, vals[i], 32);
-        if (ok) unique_inserts++;
+        ht_insert_result_t ok = ht_upsert(ht, keys[i], 16, vals[i], 32);
+        MODEL_CHECK(ok == HT_INSERT_OK);
+        if (ok == HT_INSERT_OK) unique_inserts++;
         
         if (i > 0 && i % 1000 == 0) {
             size_t sz = ht_size(ht);
@@ -496,8 +511,8 @@ static void test_chaos_random(void) {
         uint32_t action = r2 & 0xFF;
         
         if (action < 50) {
-            bool ok = ht_upsert(ht, keys[idx], klen, vals[idx], vlen);
-            if (ok) {
+            ht_insert_result_t ok = ht_upsert(ht, keys[idx], klen, vals[idx], vlen);
+            if (ok != HT_INSERT_FAILED) {
                 model_set(m, keys[idx], klen, vals[idx], vlen);
                 stats[0]++;
             } else {
@@ -506,7 +521,11 @@ static void test_chaos_random(void) {
         } else if (action < 75) {
             size_t fvlen = 0;
             const char *found = (const char*)ht_find(ht, keys[idx], klen, &fvlen);
-            const char *mfound = model_find_val(m, keys[idx], klen, NULL);
+            size_t model_length = 0;
+            const char *mfound = model_find_val(m, keys[idx], klen, &model_length);
+            MODEL_CHECK(!mfound || (found && fvlen == model_length &&
+                memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             MODEL_CHECK((found != NULL) == (mfound != NULL));
             stats[1]++;
         } else if (action < 90) {
@@ -639,15 +658,19 @@ static void test_null_value_handling(void) {
         
         if (action < 50) {
             size_t vlen = 4 + (splitmix64(&sm_state) & 12);
-            bool ok = ht_upsert(ht, keys[idx], 16, vals[idx], vlen);
-            if (ok) model_set(m, keys[idx], 16, vals[idx], vlen);
+            ht_insert_result_t ok = ht_upsert(ht, keys[idx], 16, vals[idx], vlen);
+            if (ok != HT_INSERT_FAILED) model_set(m, keys[idx], 16, vals[idx], vlen);
         } else if (action < 80) {
             ht_remove(ht, keys[idx], 16);
             model_remove(m, keys[idx], 16);
         } else {
             size_t fvlen = 0;
             const char *found = (const char*)ht_find(ht, keys[idx], 16, &fvlen);
-            const char *mfound = model_find_val(m, keys[idx], 16, NULL);
+            size_t model_length = 0;
+            const char *mfound = model_find_val(m, keys[idx], 16, &model_length);
+            MODEL_CHECK(!mfound || (found && fvlen == model_length &&
+                memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             MODEL_CHECK((found != NULL) == (mfound != NULL));
         }
     }
@@ -696,8 +719,8 @@ static void test_large_value_stress(void) {
         key[0] = (char)(round & 0xFF);
         key[1] = (char)((round >> 8) & 0xFF);
         
-        bool ok = ht_upsert(ht, key, 32, val_large, val_size);
-        if (ok) model_set(m, key, 32, val_large, val_size);
+        ht_insert_result_t ok = ht_upsert(ht, key, 32, val_large, val_size);
+        if (ok != HT_INSERT_FAILED) model_set(m, key, 32, val_large, val_size);
         
         if (round % 1000 == 0) {
             MODEL_CHECK(ht_size(ht) == model_size(m));
@@ -711,7 +734,11 @@ static void test_large_value_stress(void) {
         key[1] = (char)((i >> 8) & 0xFF);
         size_t vlen = 0;
         const char *found = (const char*)ht_find(ht, key, 32, &vlen);
-        const char *mfound = model_find_val(m, key, 32, NULL);
+        size_t model_length = 0;
+        const char *mfound = model_find_val(m, key, 32, &model_length);
+        MODEL_CHECK(!mfound || (found && vlen == model_length &&
+            memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                   model_length : MODEL_MAX_VAL_LEN) == 0));
         MODEL_CHECK((found != NULL) == (mfound != NULL));
     }
     
@@ -753,8 +780,8 @@ static void test_boundary_capacities(void) {
             for (int j = 0; j < 16; j++) keys[i][j] = (char)(i ^ j ^ (splitmix64(&sm_state) & 0xFF));
             for (int j = 0; j < 16; j++) vals[i][j] = (char)(i * 7 ^ j);
             
-            bool ok = ht_upsert(ht, keys[i], 16, vals[i], 16);
-            if (ok) model_set(m, keys[i], 16, vals[i], 16);
+            ht_insert_result_t ok = ht_upsert(ht, keys[i], 16, vals[i], 16);
+            if (ok != HT_INSERT_FAILED) model_set(m, keys[i], 16, vals[i], 16);
         }
         
         MODEL_CHECK(ht_size(ht) == model_size(m));
@@ -762,7 +789,11 @@ static void test_boundary_capacities(void) {
         for (int i = 0; i < n; i++) {
             size_t vlen = 0;
             const char *found = (const char*)ht_find(ht, keys[i], 16, &vlen);
-            const char *mfound = model_find_val(m, keys[i], 16, NULL);
+            size_t model_length = 0;
+            const char *mfound = model_find_val(m, keys[i], 16, &model_length);
+            MODEL_CHECK(!mfound || (found && vlen == model_length &&
+                memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             MODEL_CHECK((found != NULL) == (mfound != NULL));
         }
         
@@ -825,7 +856,11 @@ static void test_prefix_keys(void) {
         } else if (action < 75) {
             size_t vlen = 0;
             const char *found = (const char*)ht_find(ht, keys[idx], 64, &vlen);
-            const char *mfound = model_find_val(m, keys[idx], 64, NULL);
+            size_t model_length = 0;
+            const char *mfound = model_find_val(m, keys[idx], 64, &model_length);
+            MODEL_CHECK(!mfound || (found && vlen == model_length &&
+                memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             MODEL_CHECK((found != NULL) == (mfound != NULL));
         } else {
             size_t removed = ht_remove(ht, keys[idx], 64);
@@ -884,8 +919,8 @@ static void test_secondary_collision(void) {
                 for (int j = 0; j < 16; j++) keys[idx][j] = (char)(splitmix64(&sm_state) & 0xFF);
                 for (int j = 0; j < 16; j++) vals[idx][j] = (char)(splitmix64(&sm_state) & 0xFF);
                 
-                bool ok = ht_upsert_with_hash(ht, 1, keys[idx], 16, vals[idx], 16);
-                if (ok) {
+                ht_insert_result_t ok = ht_upsert_with_hash(ht, 1, keys[idx], 16, vals[idx], 16);
+                if (ok != HT_INSERT_FAILED) {
                     model_set(m, keys[idx], 16, vals[idx], 16);
                     present[idx] = 1;
                 }
@@ -950,8 +985,8 @@ static void test_entry_migration(void) {
         for (int j = 0; j < 32; j++) keys[i][j] = (char)(i ^ j ^ (splitmix64(&sm_state) & 0xFF));
         for (int j = 0; j < 48; j++) vals[i][j] = (char)(i * 13 ^ j ^ (splitmix64(&sm_state) & 0xFF));
         
-        bool ok = ht_upsert(ht, keys[i], 32, vals[i], 48);
-        if (ok) {
+        ht_insert_result_t ok = ht_upsert(ht, keys[i], 32, vals[i], 48);
+        if (ok != HT_INSERT_FAILED) {
             model_set(m, keys[i], 32, vals[i], 48);
             inserted[i] = 1;
         }
@@ -981,7 +1016,11 @@ static void test_entry_migration(void) {
         if (inserted[i]) {
             size_t vlen = 0;
             const char *found = (const char*)ht_find(ht, keys[i], 32, &vlen);
-            const char *mfound = model_find_val(m, keys[i], 32, NULL);
+            size_t model_length = 0;
+            const char *mfound = model_find_val(m, keys[i], 32, &model_length);
+            MODEL_CHECK(!mfound || (found && vlen == model_length &&
+                memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             MODEL_CHECK((found != NULL) == (mfound != NULL));
             if (found) found_after_resize++;
             else missing_after_resize++;
@@ -1024,18 +1063,18 @@ static void test_zero_length_key_value(void) {
     char short_key[4] = {1, 2, 3, 4};
     char short_val[8] = {5, 6, 7, 8, 9, 10, 11, 12};
     
-    bool ok;
+    ht_insert_result_t ok;
     
     ok = ht_upsert(ht, &empty_key, 0, short_val, 8);
-    if (ok) model_set(m, &empty_key, 0, short_val, 8);
+    if (ok != HT_INSERT_FAILED) model_set(m, &empty_key, 0, short_val, 8);
     printf("  insert empty key (klen=0): ok=%d ht_size=%zu\n", ok, ht_size(ht));
     
     ok = ht_upsert(ht, short_key, 4, &empty_val, 0);
-    if (ok) model_set(m, short_key, 4, &empty_val, 0);
+    if (ok != HT_INSERT_FAILED) model_set(m, short_key, 4, &empty_val, 0);
     printf("  insert empty value (vlen=0): ok=%d ht_size=%zu\n", ok, ht_size(ht));
     
     ok = ht_upsert(ht, &empty_key, 0, &empty_val, 0);
-    if (ok) model_set(m, &empty_key, 0, &empty_val, 0);
+    if (ok != HT_INSERT_FAILED) model_set(m, &empty_key, 0, &empty_val, 0);
     printf("  insert both empty: ok=%d ht_size=%zu\n", ok, ht_size(ht));
     
     for (int i = 0; i < 1000; i++) {
@@ -1046,7 +1085,7 @@ static void test_zero_length_key_value(void) {
                 char k = (char)(splitmix64(&sm_state) & 0xFF);
                 char v[4] = {(char)(splitmix64(&sm_state) & 0xFF), 0, 0, 0};
                 ok = ht_upsert(ht, &k, 1, v, 4);
-                if (ok) model_set(m, &k, 1, v, 4);
+                if (ok != HT_INSERT_FAILED) model_set(m, &k, 1, v, 4);
             }
         } else if (action < 60) {
             if (ht_size(ht) > 0) {
@@ -1106,8 +1145,8 @@ static void test_failed_resize_recovery(void) {
     for (int i = 0; i < n; i++) {
         for (int j = 0; j < 16; j++) keys[i][j] = (char)i;
         for (int j = 0; j < 16; j++) vals[i][j] = (char)(i * 13);
-        bool ok = ht_upsert(ht, keys[i], 16, vals[i], 16);
-        if (ok) model_set(m, keys[i], 16, vals[i], 16);
+        ht_insert_result_t ok = ht_upsert(ht, keys[i], 16, vals[i], 16);
+        if (ok != HT_INSERT_FAILED) model_set(m, keys[i], 16, vals[i], 16);
     }
     
     MODEL_CHECK(ht_size(ht) == model_size(m));
@@ -1143,7 +1182,11 @@ static void test_failed_resize_recovery(void) {
         for (int i = 0; i < n; i++) {
             size_t vlen = 0;
             const char *found = (const char*)ht_find(ht, keys[i], 16, &vlen);
-            const char *mfound = model_find_val(m, keys[i], 16, NULL);
+            size_t model_length = 0;
+            const char *mfound = model_find_val(m, keys[i], 16, &model_length);
+            MODEL_CHECK(!mfound || (found && vlen == model_length &&
+                memcmp(found, mfound, model_length < MODEL_MAX_VAL_LEN ?
+                       model_length : MODEL_MAX_VAL_LEN) == 0));
             MODEL_CHECK((found != NULL) == (mfound != NULL));
         }
     }
@@ -1186,8 +1229,8 @@ static void test_spill_exhaustion(void) {
         for (int j = 0; j < 16; j++) keys[i][j] = (char)(i ^ j);
         for (int j = 0; j < 16; j++) vals[i][j] = (char)(i * 17 ^ j);
         
-        bool ok = ht_upsert_with_hash(ht, 1, keys[i], 16, vals[i], 16);
-        if (ok) {
+        ht_insert_result_t ok = ht_upsert_with_hash(ht, 1, keys[i], 16, vals[i], 16);
+        if (ok != HT_INSERT_FAILED) {
             model_set(m, keys[i], 16, vals[i], 16);
             present[i] = 1;
             success_insert++;
@@ -1217,8 +1260,8 @@ static void test_spill_exhaustion(void) {
         
         if (action < 20) {
             if (!present[idx]) {
-                bool ok = ht_upsert_with_hash(ht, 1, keys[idx], 16, vals[idx], 16);
-                if (ok) {
+                ht_insert_result_t ok = ht_upsert_with_hash(ht, 1, keys[idx], 16, vals[idx], 16);
+                if (ok != HT_INSERT_FAILED) {
                     model_set(m, keys[idx], 16, vals[idx], 16);
                     present[idx] = 1;
                 }

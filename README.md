@@ -34,7 +34,7 @@ Implements three techniques for O(x) expected operations at load factor 1−1/x:
 
 - **Robin-Hood linear probing** — entries with larger probe distance displace entries with smaller probe distance, keeping probe distances balanced.
 - **Graveyard hashing** — prophylactic tombstones placed at evenly-spaced "primitive" positions during rebuilds to break primary clustering (Bender, Kuszmaul, Kuszmaul, FOCS 2021).
-- **Zombie hashing** — main-lane insertions redistribute tombstones by rebuilding a logical interval of c_b·x slots. Spill-only insertions skip this work (Chesetti, Shi, Phillips, Pandey, SIGMOD 2025).
+- **Zombie hashing** — main-lane insertions redistribute tombstones by rebuilding a logical interval of c_b·x slots. Spill-only insertions skip this work. A saturated directory may need an additional interval to recover an empty slot (Chesetti, Shi, Phillips, Pandey, SIGMOD 2025).
 
 SoA (Structure of Arrays) layout stores hash + probe distance packed into a single `uint64_t` per slot, with values in a parallel array. A spill lane handles edge-case hashes (lower 48 bits < 2).
 

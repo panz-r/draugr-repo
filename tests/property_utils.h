@@ -12,6 +12,14 @@
 #include "draugr/ht.h"
 #include "draugr/ht_internal.h"
 
+/* A diagnostic allocation failure is not evidence of a valid table. */
+static inline void property_ht_require_valid(const char *error) {
+    if (error) {
+        fprintf(stderr, "INVARIANT CHECK FAILED: %s\n", error);
+        abort();
+    }
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
