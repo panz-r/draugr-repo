@@ -4018,6 +4018,46 @@ size_t ht_size(const ht_table_t *t) {
     return t->bare.size;
 }
 
+size_t ht_table_resident_bytes(const ht_table_t *t) {
+    ht_assert_not_callback_reentry(t);
+    if (!t) return 0;
+    ht_block_layout_t layout;
+    if (!ht_block_layout(t->bare.capacity, SPILL_INITIAL,
+                         ht_inline_entry_capacity(t->bare.capacity), &layout))
+        return SIZE_MAX;
+    size_t bytes;
+    if (!checked_add_size(sizeof(*t), layout.total_size, &bytes))
+        return SIZE_MAX;
+    size_t extra;
+    if (!bare_spill_is_in_block(&t->bare)) {
+        if (!checked_mul_size(t->bare.spill_cap,
+                              sizeof(uint64_t) + sizeof(uint32_t), &extra) ||
+            !checked_add_size(bytes, extra, &bytes))
+            return SIZE_MAX;
+    }
+    if (t->bare.overflow_block) {
+        extra = HT_OVERFLOW_STASH_CAP *
+                (sizeof(uint64_t) + sizeof(uint32_t));
+        if (!checked_add_size(bytes, extra, &bytes)) return SIZE_MAX;
+    }
+    if (!t->entries_in_block) {
+        if (!checked_mul_size(t->entry_cap, sizeof(ht_entry_t), &extra) ||
+            !checked_add_size(bytes, extra, &bytes))
+            return SIZE_MAX;
+    }
+    if (t->entry_compact &&
+        !checked_add_size(bytes, sizeof(*t->entry_compact), &bytes))
+        return SIZE_MAX;
+    for (uint32_t i = 0; i < t->entry_count; ++i) {
+        const ht_entry_t *entry = &t->entries[i];
+        if (!entry->kv_ptr) continue;
+        if (!kv_allocation_size(entry->key_len, entry->val_len, &extra) ||
+            !checked_add_size(bytes, extra, &bytes))
+            return SIZE_MAX;
+    }
+    return bytes;
+}
+
 static void ht_dump_live_entry(FILE *stream, const ht_table_t *t,
                                const char *lane, size_t index, uint64_t h48,
                                uint32_t eidx, size_t distance,

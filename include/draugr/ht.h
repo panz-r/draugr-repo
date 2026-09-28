@@ -372,6 +372,10 @@ typedef struct {
 } ht_stats_t;
 
 void ht_stats(const ht_table_t *t, ht_stats_t *out_stats);
+/* Current table-owned requested bytes, including the directory, entry
+ * records, and live key/value buffers. Excludes allocator metadata and
+ * temporary overlap during a mutation. O(entry_count). */
+size_t ht_table_resident_bytes(const ht_table_t *t);
 /* Dump at most one main-directory lap beginning at hash's 48-bit ideal slot,
  * followed by every spill and overflow entry. */
 void ht_dump(const ht_table_t *t, uint64_t hash, size_t count);
