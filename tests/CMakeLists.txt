@@ -42,6 +42,8 @@ set(HT_COMBINED_SRCS
     test_ht_arena.c
 )
 dr_add_test(ht_combined SRCS ${HT_COMBINED_SRCS})
+add_test(NAME ht_arena COMMAND test_ht_combined --arena)
+set_tests_properties(ht_arena PROPERTIES LABELS "ht;unit-fast")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_definitions(test_ht_combined
         PRIVATE DRAUGR_HT_CALLBACK_GUARD_TESTS)

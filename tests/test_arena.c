@@ -9,6 +9,16 @@
 #include <string.h>
 #include <stdint.h>
 
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#define ARENA_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#include <sanitizer/asan_interface.h>
+#define ARENA_TEST_ASAN 1
+#endif
+#endif
+
 static int tests_run = 0;
 static int tests_failed = 0;
 
@@ -502,10 +512,26 @@ static void test_arena_null_ops(void) {
     TEST_ASSERT(arena_capacity(NULL) == 0, "arena_capacity(NULL) should return 0");
 }
 
+static void test_arena_mapping_shadow(void) {
+#ifdef ARENA_TEST_ASAN
+    struct arena *a = arena_create(0);
+    TEST_ASSERT_PTR(a, "shadow test arena");
+    a->config.enable_thread_cache = 0;
+    void *p = arena_alloc(a, 24);
+    TEST_ASSERT_PTR(p, "shadow test allocation");
+    memset(p, 0x5a, 24);
+    arena_free(a, p, 24);
+    TEST_ASSERT(__asan_address_is_poisoned(p), "freed slab slot stays poisoned");
+    arena_destroy(a);
+    TEST_ASSERT(!__asan_address_is_poisoned(p), "unmapped storage has no stale poison");
+#endif
+}
+
 int main(void) {
     printf("=== Arena v4 Tests ===\n\n");
 
     test_arena_tcache_alignment();
+    test_arena_mapping_shadow();
     test_arena_create_destroy();
     test_arena_alloc_small();
     test_arena_alloc_256();

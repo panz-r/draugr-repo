@@ -31,6 +31,21 @@
 #  endif
 #endif
 
+/* ASan's custom poison can outlive an mmap allocation at the same address. */
+static void mapping_unpoison(void *base, size_t bytes) {
+#if defined(__SANITIZE_ADDRESS__)
+    __asan_unpoison_memory_region(base, bytes);
+#else
+    (void)base;
+    (void)bytes;
+#endif
+}
+
+static void mapping_release(void *base, size_t bytes) {
+    mapping_unpoison(base, bytes);
+    (void)munmap(base, bytes);
+}
+
 #if defined(__x86_64__) && defined(__AVX2__)
 #include <immintrin.h>
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CBMC__)
@@ -103,6 +118,7 @@ static struct arena_slab *slab_create(int size_class, uint8_t freq) {
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return NULL;
 
+    mapping_unpoison(base, total);
     struct arena_slab *slab = base;
 	slab->bitmap[0] = 0;
 	slab->bitmap[1] = 0;
@@ -567,7 +583,7 @@ static void sys_alloc_release_owner(const struct arena *owner) {
         pthread_mutex_unlock(&sys_alloc_lock);
 
         if (!ptr) return;
-        (void)munmap(ptr, size);
+        mapping_release(ptr, size);
     }
 }
 
@@ -575,8 +591,9 @@ static void *sys_alloc(const struct arena *owner, size_t size) {
     void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ptr != MAP_FAILED) {
+        mapping_unpoison(ptr, size);
         if (sys_alloc_track(owner, ptr, size)) return ptr;
-        (void)munmap(ptr, size);
+        mapping_release(ptr, size);
     }
     return NULL;
 }
@@ -586,7 +603,7 @@ static void sys_free(const struct arena *owner, void *ptr) {
 
     size_t size;
     if (sys_alloc_untrack(owner, ptr, &size))
-        (void)munmap(ptr, size);
+        mapping_release(ptr, size);
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -600,6 +617,7 @@ static struct arena_segment *seg_create(uint8_t freq, uint8_t sc) {
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return NULL;
 
+	mapping_unpoison(base, seg_size);
 	struct arena_segment *seg = base;
 	atomic_store_explicit(&seg->hdr.control, 0, memory_order_relaxed);
 	for (unsigned i = 0; i < ARENA_SEG_BITMAP_WORDS; i++) {
@@ -887,7 +905,7 @@ void arena_destroy(struct arena *a) {
             int count = atomic_load_explicit(&set->slab_count, memory_order_relaxed);
             for (int i = 0; i < count && i < 8; i++) {
                 if (set->slabs[i]) {
-                    munmap(set->slabs[i], set->slabs[i]->mmap_size);
+                    mapping_release(set->slabs[i], set->slabs[i]->mmap_size);
                 }
             }
 			pthread_mutex_unlock(&set->lock);
@@ -900,7 +918,7 @@ void arena_destroy(struct arena *a) {
         if (a->arenas[ARENA_FREQ_COLD][sc].u.segs) {
             for (int i = 0; i < ARENA_COLD_SEGS_PER_CLASS; i++) {
                 if (a->arenas[ARENA_FREQ_COLD][sc].u.segs[i]) {
-                    munmap(a->arenas[ARENA_FREQ_COLD][sc].u.segs[i],
+                    mapping_release(a->arenas[ARENA_FREQ_COLD][sc].u.segs[i],
                            ARENA_SEG_SIZE);
                 }
             }

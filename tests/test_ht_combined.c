@@ -5,6 +5,8 @@
  * translation unit with its own static state.
  */
 
+#include <string.h>
+
 extern int run_ht_unit_tests(void);
 extern int run_ht_public_api_tests(void);
 extern int run_ht_migration_tests(void);
@@ -15,7 +17,15 @@ extern int run_ht_edge_cases_a_tests(void);
 extern int run_ht_edge_cases_b_tests(void);
 extern int run_ht_arena_tests(void);
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--arena") == 0) {
+#ifndef DRAUGR_USE_MALLOC
+        return run_ht_arena_tests() ? 1 : 0;
+#else
+        return 0;
+#endif
+    }
+    if (argc != 1) return 2;
     int failures = 0;
 
     failures += run_ht_unit_tests();
