@@ -525,8 +525,40 @@ static void test_statistics(void)
     PASS();
 }
 
+static void test_delete_every_box_position(void) {
+    TEST("delete endpoints, interiors and box headers");
+    const uint64_t prefixes[] = {0, 1, 0xBEEF, 0xDEADBEEF};
+    for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); ++p) {
+        const uint64_t base = prefixes[p] << 8;
+        for (unsigned count = 1; count <= 24; ++count) {
+            for (unsigned removed = 0; removed < count; ++removed) {
+                memento_filter_t *f = memento_filter_create(1024, 8, 8);
+                assert(f);
+                for (unsigned i = 0; i < count; ++i)
+                    assert(memento_filter_insert(f, base + 2 * i) == MEMENTO_FILTER_OK);
+                assert(memento_filter_insert(f, UINT64_C(0x1234567801)) == MEMENTO_FILTER_OK);
+                assert(memento_filter_delete(f, base + 2 * removed) == MEMENTO_FILTER_OK);
+                assert(memento_filter_count(f) == count);
+                for (unsigned i = 0; i < count; ++i) {
+                    assert(memento_filter_point_query(f, base + 2 * i) == (i != removed));
+                    assert(memento_filter_range_query(f, base + 2 * i, base + 2 * i) == (i != removed));
+                }
+                assert(memento_filter_point_query(f, UINT64_C(0x1234567801)));
+                assert(memento_filter_validate(f));
+                for (unsigned i = 0; i < count; ++i)
+                    if (i != removed) assert(memento_filter_delete(f, base + 2 * i) == MEMENTO_FILTER_OK);
+                assert(memento_filter_count(f) == 1);
+                assert(memento_filter_point_query(f, UINT64_C(0x1234567801)));
+                memento_filter_destroy(f);
+            }
+        }
+    }
+    PASS();
+}
+
 int main(void) {
     fprintf(stderr, "Memento Filter tests:\n");
+    test_delete_every_box_position();
     test_create_destroy();
     test_create_default_params();
     test_reset();
