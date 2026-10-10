@@ -434,6 +434,8 @@ dr_add_test(infinifilter SRCS test_infinifilter.c)
 set_tests_properties(infinifilter PROPERTIES LABELS "filters;unit-fast")
 dr_add_test(memento_filter SRCS test_memento_filter.c)
 set_tests_properties(memento_filter PROPERTIES LABELS "filters;unit-fast")
+dr_add_test(bloom_filter SRCS test_bloom_filter.c)
+set_tests_properties(bloom_filter PROPERTIES LABELS "filters;unit-fast")
 dr_add_test(rsqf_cqf_compare SRCS test_rsqf_cqf_compare.c)
 set_tests_properties(rsqf_cqf_compare PROPERTIES LABELS "filters;unit-large")
 

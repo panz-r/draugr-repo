@@ -135,14 +135,16 @@ bloom_filter_t *bloom_filter_create(size_t expected_items, double target_fpr) {
 
 /* Low-level constructor: accepts explicit bit count and hash count. */
 bloom_filter_t *bloom_filter_create_raw(size_t num_bits, uint8_t num_hashes) {
-    if (num_bits == 0 || num_hashes == 0) return NULL;
+    if (num_bits == 0 || num_hashes == 0 || num_bits > SIZE_MAX - 63) return NULL;
+
+    size_t num_words = (num_bits + 63) / 64;
+    if (num_words > SIZE_MAX / sizeof(uint64_t)) return NULL;
 
     bloom_filter_t *bf = (bloom_filter_t *)calloc(1, sizeof(bloom_filter_t));
     if (!bf) return NULL;
 
     /* Allocate the bit array as uint64_t words. The ceiling division ensures
      * we have enough words to cover all num_bits, with any trailing bits unused. */
-    size_t num_words = (num_bits + 63) / 64;
     bf->bits = (uint64_t *)calloc(num_words, sizeof(uint64_t));
     if (!bf->bits) {
         free(bf);
