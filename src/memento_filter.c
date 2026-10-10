@@ -209,88 +209,103 @@ memento_filter_err_t memento_filter_reset(memento_filter_t *f) {
     uint8_t sb=slot_bits(f); uint64_t ms=meta_size(f), tsb=f->num_slots*sb, sw=(tsb+63)/64;
     memset(f+1,0,ms+sw*sizeof(uint64_t)); f->count=0; return MEMENTO_FILTER_OK;
 }
-static memento_filter_err_t do_insert_at(memento_filter_t *f, uint64_t ins_pos, uint64_t slot_val) {
-    if(f->count>=f->num_slots)return MEMENTO_FILTER_ERR_FULL;
-    uint64_t *run=run_bits(f),*tbl=slot_table(f); uint8_t sb=slot_bits(f); uint64_t mask=f->slot_mask,ns=f->num_slots;
-    uint64_t n=ins_pos;{uint64_t scan=ins_pos;while(scan<ns&&!slot_is_free(f,scan))scan++;if(scan>=ns){scan=0;while(scan<ins_pos&&!slot_is_free(f,scan))scan++;if(scan>=ins_pos)return MEMENTO_FILTER_ERR_FULL;}n=scan;}
-    if(n>ins_pos){for(uint64_t i=n;i>ins_pos;i--){uint64_t dst=i%ns,src=(i-1)%ns,v=slot_get(tbl,src,sb,mask);slot_set(tbl,dst,sb,mask,v);move_phys_occ(f,src,dst);if(test_bit(run,src)){set_bit(run,dst);clear_bit(run,src);}clear_bit(phys_occ_bits(f),src);slot_set(tbl,src,sb,mask,0);}}
-    else if(ins_pos>n){if(test_bit(run,ns-1))return MEMENTO_FILTER_ERR_FULL;
-        uint64_t lv=slot_get(tbl,ns-1,sb,mask); bool lr=test_bit(run,ns-1);
-        for(uint64_t i=ns-1;i>ins_pos;i--){uint64_t dst=i%ns,src=(i-1)%ns,v=slot_get(tbl,src,sb,mask);slot_set(tbl,dst,sb,mask,v);move_phys_occ(f,src,dst);if(test_bit(run,src)){set_bit(run,dst);clear_bit(run,src);}clear_bit(phys_occ_bits(f),src);slot_set(tbl,src,sb,mask,0);}
-        for(uint64_t i=n;i>0;i--){uint64_t dst=i%ns,src=(i-1)%ns,v=slot_get(tbl,src,sb,mask);slot_set(tbl,dst,sb,mask,v);move_phys_occ(f,src,dst);if(test_bit(run,src)){set_bit(run,dst);clear_bit(run,src);}clear_bit(phys_occ_bits(f),src);slot_set(tbl,src,sb,mask,0);}
-        slot_set(tbl,0,sb,mask,lv);track_phys_occ(f,0);if(lr)set_bit(run,0);else clear_bit(run,0);}
-    slot_set(tbl,ins_pos,sb,mask,slot_val);track_phys_occ(f,ins_pos);f->count++;
-    {uint64_t fb=(ins_pos>n)?0:(ins_pos/64);update_offsets_from(f,fb);}return MEMENTO_FILTER_OK;
+/* Runs are rank-ordered in physical storage. A shift may not wrap a run
+ * past the final slot, even when free space exists before its quotient. */
+static bool gap_fits(const memento_filter_t *f, uint64_t position, uint64_t slots) {
+    for (uint64_t i = position; i < f->num_slots; ++i)
+        if (slot_is_free(f, i) && --slots == 0) return true;
+    return false;
 }
-static memento_filter_err_t do_insert_extend(memento_filter_t *f, uint64_t ip, uint64_t sv, uint64_t rend) {
-    memento_filter_err_t e=do_insert_at(f,ip,sv);if(e!=MEMENTO_FILTER_OK)return e;
-    clear_bit(run_bits(f),rend);set_bit(run_bits(f),ip);
-    uint64_t fb=(rend<ip?rend:ip)/64;update_offsets_from(f,fb);return MEMENTO_FILTER_OK;
+
+static void insert_slot(memento_filter_t *f, uint64_t position, uint64_t value) {
+    uint64_t free_slot = position;
+    while (!slot_is_free(f, free_slot)) ++free_slot;
+    uint64_t *table = slot_table(f), *runs = run_bits(f);
+    const uint8_t bits = slot_bits(f);
+    for (uint64_t dst = free_slot; dst > position; --dst) {
+        uint64_t src = dst - 1;
+        slot_set(table, dst, bits, f->slot_mask, slot_get(table, src, bits, f->slot_mask));
+        move_phys_occ(f, src, dst);
+        if (test_bit(runs, src)) { set_bit(runs, dst); clear_bit(runs, src); }
+    }
+    slot_set(table, position, bits, f->slot_mask, value);
+    track_phys_occ(f, position);
 }
-static memento_filter_err_t create_run(memento_filter_t *f, uint64_t q, uint64_t sv) {
-    if(f->count>=f->num_slots)return MEMENTO_FILTER_ERR_FULL;
-    uint64_t *occ=occ_bits(f),*run=run_bits(f),*tbl=slot_table(f); uint8_t sb=slot_bits(f); uint64_t mask=f->slot_mask,ns=f->num_slots;
-    if(slot_is_free(f,q)){slot_set(tbl,q,sb,mask,sv);track_phys_occ(f,q);set_bit(occ,q);set_bit(run,q);f->count++;update_offsets_from(f,q/64);return MEMENTO_FILTER_OK;}
-    uint64_t rk=rank_occ(f,q),s=(rk>0)?select_run(f,rk):0,ins_pos=(rk>0)?(s+1)%ns:0;
-    if(rk>0&&ins_pos==0)return MEMENTO_FILTER_ERR_FULL;
-    uint64_t ce=q,st=0;{while(st<ns){uint64_t nx=(ce+1)%ns;if(slot_is_free(f,nx))break;ce=nx;st++;}if(st>=ns)return MEMENTO_FILTER_ERR_FULL;}
-    uint64_t ss=(ce+1)%ns,n=ss;{uint64_t pos=ss;while(pos<ns&&!slot_is_free(f,pos))pos++;if(pos>=ns){pos=0;while(pos<ss&&!slot_is_free(f,pos))pos++;if(pos>=ss)return MEMENTO_FILTER_ERR_FULL;}n=pos;}
-    {uint64_t np=n; if(np>ins_pos){for(uint64_t i=np;i>ins_pos;i--){uint64_t dst=i%ns,src=(i-1)%ns,v=slot_get(tbl,src,sb,mask);slot_set(tbl,dst,sb,mask,v);move_phys_occ(f,src,dst);if(test_bit(run,src)){set_bit(run,dst);clear_bit(run,src);}clear_bit(phys_occ_bits(f),src);slot_set(tbl,src,sb,mask,0);}}
-    else if(ins_pos>np){if(test_bit(run,ns-1))return MEMENTO_FILTER_ERR_FULL;
-        uint64_t lv=slot_get(tbl,ns-1,sb,mask);bool lr=test_bit(run,ns-1);
-        for(uint64_t i=ns-1;i>ins_pos;i--){uint64_t dst=i%ns,src=(i-1)%ns,v=slot_get(tbl,src,sb,mask);slot_set(tbl,dst,sb,mask,v);move_phys_occ(f,src,dst);if(test_bit(run,src)){set_bit(run,dst);clear_bit(run,src);}clear_bit(phys_occ_bits(f),src);slot_set(tbl,src,sb,mask,0);}
-        for(uint64_t i=np;i>0;i--){uint64_t dst=i%ns,src=(i-1)%ns,v=slot_get(tbl,src,sb,mask);slot_set(tbl,dst,sb,mask,v);move_phys_occ(f,src,dst);if(test_bit(run,src)){set_bit(run,dst);clear_bit(run,src);}clear_bit(phys_occ_bits(f),src);slot_set(tbl,src,sb,mask,0);}
-        slot_set(tbl,0,sb,mask,lv);track_phys_occ(f,0);if(lr)set_bit(run,0);else clear_bit(run,0);}}
-    slot_set(tbl,ins_pos,sb,mask,sv);track_phys_occ(f,ins_pos);set_bit(occ,q);set_bit(run,ins_pos);f->count++;
-    uint64_t fb=(ins_pos>n)?0:((q<ins_pos?q:ins_pos)/64);update_offsets_from(f,fb);return MEMENTO_FILTER_OK;
+
+static memento_filter_err_t create_run(memento_filter_t *f, uint64_t q, uint64_t value) {
+    uint64_t rank = rank_occ(f, q);
+    uint64_t position = rank ? select_run(f, rank) + 1 : 0;
+    if (position < q) position = q;
+    if (!gap_fits(f, position, 1)) return MEMENTO_FILTER_ERR_FULL;
+    insert_slot(f, position, value);
+    set_bit(occ_bits(f), q);
+    set_bit(run_bits(f), position);
+    ++f->count;
+    update_offsets_from(f, q / 64);
+    return MEMENTO_FILTER_OK;
 }
 
 memento_filter_err_t memento_filter_insert(memento_filter_t *f, uint64_t key) {
-    if(!f)return MEMENTO_FILTER_ERR_INVALID_PARAM;
-    if(f->count>=f->num_slots)return MEMENTO_FILTER_ERR_FULL;
-    uint64_t pfx,mem; key_to_parts(key,f->memento_bits,&pfx,&mem);
-    uint64_t q,fp; hash_prefix(pfx,f->quotient_bits,f->fp_bits,f->num_slots,&q,&fp);
-    uint64_t rs,re; if(!find_run(f,q,&rs,&re))return create_run(f,q,encode_slot(f,fp,mem));
-    uint64_t *tbl_w=slot_table(f); uint8_t sb=slot_bits(f); uint64_t mask=f->slot_mask,ns=f->num_slots;
-    uint64_t sl=(re>=rs)?re-rs+1:ns-rs+re+1,pos=rs;
-    for(uint64_t step=0;step<sl;){
-        if(!test_bit(phys_occ_bits_const(f),pos)){
-            uint64_t __sv=slot_get(tbl_w,pos,sb,mask);
-            if(slot_fp(f,__sv)==0){pos=(pos+1)%ns;step++;continue;}
-        }
-        keepsake_box_t box; uint64_t nxt;
-        if(!scan_box(f,pos,&box,&nxt)){pos=(pos+1)%ns;step++;continue;}
-        if(box.fp==fp){
-            if(box.mem_count<=2){uint64_t s=box.first_slot;for(uint64_t i=0;i<box.num_slots;i++){uint64_t sv=slot_get(tbl_w,s,sb,mask);if((slot_fp(f,sv)==fp||slot_fp(f,sv)==0)&&slot_mem(f,sv)==mem)return MEMENTO_FILTER_OK;s=(s+1)%ns;}}
-            else{uint64_t lo=0,hi=box.mem_count;while(lo<hi){uint64_t mid=lo+(hi-lo)/2;uint64_t mv=memento_at(f,&box,mid);if(mv==mem)return MEMENTO_FILTER_OK;if(mv<mem)lo=mid+1;else hi=mid;}}
-            if(box.num_slots==1){
-                uint64_t om=slot_mem(f,slot_get(tbl_w,pos,sb,mask));
-                if(mem<om){slot_set(tbl_w,pos,sb,mask,encode_slot(f,fp,mem));uint64_t ip=(pos+1)%ns;memento_filter_err_t e=(pos==re)?do_insert_extend(f,ip,encode_slot(f,fp,om),re):do_insert_at(f,ip,encode_slot(f,fp,om));return e;}
-                uint64_t ip=(pos+1)%ns; return (pos==re)?do_insert_extend(f,ip,encode_slot(f,fp,mem),re):do_insert_at(f,ip,encode_slot(f,fp,mem));
+    if (!f) return MEMENTO_FILTER_ERR_INVALID_PARAM;
+    uint64_t prefix, mem, q, fp, start, end;
+    key_to_parts(key, f->memento_bits, &prefix, &mem);
+    hash_prefix(prefix, f->quotient_bits, f->fp_bits, f->num_slots, &q, &fp);
+    if (!find_run(f, q, &start, &end))
+        return create_run(f, q, encode_slot(f, fp, mem));
+    uint64_t *table = slot_table(f);
+    const uint8_t bits = slot_bits(f);
+    uint64_t pos = start;
+    while (pos <= end) {
+        keepsake_box_t box;
+        uint64_t next;
+        if (!scan_box(f, pos, &box, &next)) { ++pos; continue; }
+        if (box.fp == fp) {
+            uint64_t lo = 0, hi = box.mem_count;
+            while (lo < hi) {
+                uint64_t mid = lo + (hi - lo) / 2;
+                uint64_t value = memento_at(f, &box, mid);
+                if (value == mem) return MEMENTO_FILTER_OK;
+                if (value < mem) lo = mid + 1; else hi = mid;
             }
-            if(box.num_slots==2&&box.mem_count==2){
-                uint64_t m0=slot_mem(f,slot_get(tbl_w,pos,sb,mask)),m1=slot_mem(f,slot_get(tbl_w,(pos+1)%ns,sb,mask));
-                uint64_t mn=m0;if(m1<mn)mn=m1;if(mem<mn)mn=mem;uint64_t mx=m0;if(m1>mx)mx=m1;if(mem>mx)mx=mem;uint64_t mm=m0+m1+mem-mn-mx;
-                slot_set(tbl_w,pos,sb,mask,encode_slot(f,fp,mn));slot_set(tbl_w,(pos+1)%ns,sb,mask,encode_slot(f,0,mx));
-                uint64_t ip=(pos+2)%ns; memento_filter_err_t e=(((pos+1)%ns)==re)?do_insert_extend(f,ip,encode_slot(f,0,mm),re):do_insert_at(f,ip,encode_slot(f,0,mm));
-                if(e!=MEMENTO_FILTER_OK)return e;
-                e=do_insert_at(f,(pos+2)%ns,encode_slot(f,0,1)); if(e==MEMENTO_FILTER_OK)f->count--; return e;
+            uint64_t count = box.mem_count + 1;
+            uint64_t length_slots = count > 2 ? len_slots_for(count - 2, f->memento_bits) : 0;
+            uint64_t extra = count + length_slots - box.num_slots;
+            uint64_t insert_at = pos + box.num_slots;
+            /* Reserve every encoding slot before changing the endpoints. */
+            if (!gap_fits(f, insert_at, extra)) return MEMENTO_FILTER_ERR_FULL;
+            for (uint64_t i = 0; i < extra; ++i) insert_slot(f, insert_at, 0);
+            if (insert_at == end + 1) {
+                clear_bit(run_bits(f), end);
+                set_bit(run_bits(f), end + extra);
             }
-            {uint64_t lo=0,hi=box.mem_count;while(lo<hi){uint64_t mid=lo+(hi-lo)/2;if(memento_at(f,&box,mid)<=mem)lo=mid+1;else hi=mid;}
-            uint64_t ip,enc; bool ext=false; memento_filter_err_t e;
-            if(lo==0){slot_set(tbl_w,pos,sb,mask,encode_slot(f,fp,mem));ip=(pos+2+box.len_slots)%ns;enc=encode_slot(f,0,box.m_min);}
-            else if(lo==box.mem_count){slot_set(tbl_w,(pos+1)%ns,sb,mask,encode_slot(f,0,mem));uint64_t on=box.mem_count-2;ip=(pos+2+box.len_slots+on)%ns;enc=encode_slot(f,0,box.m_max);ext=((pos+box.num_slots-1)%ns)==re;}
-            else{ip=(pos+2+box.len_slots+lo-1)%ns;enc=encode_slot(f,0,mem);}
-            if(ext)e=do_insert_extend(f,ip,enc,re);else e=do_insert_at(f,ip,enc); if(e!=MEMENTO_FILTER_OK)return e;
-            uint64_t len_base=(pos+2)%ns,lsv=slot_get(tbl_w,len_base,sb,mask),on=slot_mem(f,lsv);
-            uint64_t nn=on+1, nls=len_slots_for(nn,f->memento_bits);
-            if(nls>box.len_slots){for(uint64_t i=box.len_slots;i<nls;i++){uint64_t ins=(len_base+i)%ns;e=do_insert_at(f,ins,encode_slot(f,0,0));if(e!=MEMENTO_FILTER_OK)return e;}}
-            encode_length(f,tbl_w,len_base,nn); return MEMENTO_FILTER_OK;}
+            uint64_t minimum = lo == 0 ? mem : box.m_min;
+            uint64_t maximum = lo == box.mem_count ? mem : box.m_max;
+            /* Backward writes preserve every unread old interior record. */
+            for (uint64_t i = count - 2; i > 0; --i) {
+                uint64_t value = i == lo ? mem : memento_at(f, &box, i > lo ? i - 1 : i);
+                slot_set(table, pos + 1 + length_slots + i, bits, f->slot_mask,
+                         encode_slot(f, 0, value));
+            }
+            slot_set(table, pos, bits, f->slot_mask, encode_slot(f, fp, minimum));
+            slot_set(table, pos + 1, bits, f->slot_mask,
+                     encode_slot(f, count == 2 ? fp : 0, maximum));
+            if (count > 2) encode_length(f, table, pos + 2, count - 2);
+            ++f->count;
+            update_offsets_from(f, start / 64);
+            return MEMENTO_FILTER_OK;
         }
-        if(box.fp>fp){memento_filter_err_t e=do_insert_at(f,pos,encode_slot(f,fp,mem));return e;}
-        step+=box.num_slots;pos=nxt;
+        if (box.fp > fp) break;
+        pos += box.num_slots;
     }
-    return do_insert_extend(f,(re+1)%ns,encode_slot(f,fp,mem),re);
+    if (!gap_fits(f, pos, 1)) return MEMENTO_FILTER_ERR_FULL;
+    insert_slot(f, pos, encode_slot(f, fp, mem));
+    if (pos == end + 1) {
+        clear_bit(run_bits(f), end);
+        set_bit(run_bits(f), pos);
+    }
+    ++f->count;
+    update_offsets_from(f, start / 64);
+    return MEMENTO_FILTER_OK;
 }
 
 bool memento_filter_point_query(const memento_filter_t *f, uint64_t key) {

@@ -556,8 +556,69 @@ static void test_delete_every_box_position(void) {
     PASS();
 }
 
+static void test_full_preserves_encoding(void) {
+    TEST("FULL preserves bytes and all prior records");
+    const uint64_t prefixes[] = {0, 1, 0xDEADBEEF};
+    for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); ++p) {
+        memento_filter_t *f = memento_filter_create(64, 8, 8);
+        assert(f);
+        size_t bytes = memento_filter_memory_bytes(f);
+        void *before = malloc(bytes);
+        assert(before);
+        unsigned inserted = 0;
+        for (unsigned i = 0; i < 256; ++i) {
+            memcpy(before, f, bytes);
+            memento_filter_err_t status = memento_filter_insert(f, (prefixes[p] << 8) | i);
+            if (status == MEMENTO_FILTER_ERR_FULL) {
+                assert(memcmp(before, f, bytes) == 0);
+                break;
+            }
+            assert(status == MEMENTO_FILTER_OK);
+            ++inserted;
+            assert(memento_filter_count(f) == inserted);
+            for (unsigned j = 0; j <= i; ++j)
+                assert(memento_filter_point_query(f, (prefixes[p] << 8) | j));
+            assert(memento_filter_validate(f));
+        }
+        assert(inserted > 0 && inserted < 64);
+        free(before);
+        memento_filter_destroy(f);
+    }
+    /* Prefix 16 starts at slot 61: a third record needs two slots, not one. */
+    for (unsigned incoming = 0; incoming < 5; incoming += 2) {
+        memento_filter_t *tight = memento_filter_create(64, 8, 8);
+        assert(tight);
+        assert(memento_filter_insert(tight, (16u << 8) | 1u) == MEMENTO_FILTER_OK);
+        assert(memento_filter_insert(tight, (16u << 8) | 3u) == MEMENTO_FILTER_OK);
+        size_t size = memento_filter_memory_bytes(tight);
+        void *image = malloc(size);
+        assert(image);
+        memcpy(image, tight, size);
+        assert(memento_filter_insert(tight, (16u << 8) | incoming) == MEMENTO_FILTER_ERR_FULL);
+        assert(memcmp(image, tight, size) == 0);
+        free(image);
+        memento_filter_destroy(tight);
+    }
+    /* A full box must not replace its maximum before rejecting an insertion. */
+    memento_filter_t *f = memento_filter_create(64, 8, 8);
+    assert(f);
+    for (unsigned i = 0; i < 63; ++i)
+        assert(memento_filter_insert(f, i) == MEMENTO_FILTER_OK);
+    size_t bytes = memento_filter_memory_bytes(f);
+    void *before = malloc(bytes);
+    assert(before);
+    memcpy(before, f, bytes);
+    assert(memento_filter_insert(f, 63) == MEMENTO_FILTER_ERR_FULL);
+    assert(memcmp(before, f, bytes) == 0);
+    for (unsigned i = 0; i < 63; ++i) assert(memento_filter_point_query(f, i));
+    free(before);
+    memento_filter_destroy(f);
+    PASS();
+}
+
 int main(void) {
     fprintf(stderr, "Memento Filter tests:\n");
+    test_full_preserves_encoding();
     test_delete_every_box_position();
     test_create_destroy();
     test_create_default_params();
