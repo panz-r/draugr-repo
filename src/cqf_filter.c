@@ -574,7 +574,10 @@ cqf_filter_t *cqf_filter_create(size_t capacity, uint8_t fp_bits)
     if (fp_bits < 2) fp_bits = 2;   /* minimum for counter encoding */
 
     uint64_t num_slots = 1;
-    while (num_slots < capacity) num_slots *= 2;
+    while (num_slots < capacity) {
+        if (num_slots > UINT64_MAX / 2) return NULL;
+        num_slots *= 2;
+    }
     if (num_slots < CQF_SLOTS_PER_BLOCK) num_slots = CQF_SLOTS_PER_BLOCK;
     uint64_t num_blocks = num_slots / CQF_SLOTS_PER_BLOCK;
 
@@ -586,7 +589,7 @@ cqf_filter_t *cqf_filter_create(size_t capacity, uint8_t fp_bits)
     /* Fingerprint = (q << rbits) | rem must fit in 64 bits.
      * q has qb bits, rem has rbits bits → need qb + rbits <= 64 */
     if ((uint64_t)qb + rbits > 64) return NULL;
-    if (num_slots > 0 && rbits > 0 && num_slots > UINT64_MAX / rbits)
+    if (num_slots > (UINT64_MAX - 63) / rbits)
         return NULL;
     uint64_t total_remainder_bits = num_slots * rbits;
     uint64_t remainder_words = (total_remainder_bits + 63) / 64;
@@ -594,7 +597,12 @@ cqf_filter_t *cqf_filter_create(size_t capacity, uint8_t fp_bits)
     assert(num_slots % CQF_SLOTS_PER_BLOCK == 0);
     assert(num_blocks * CQF_SLOTS_PER_BLOCK == num_slots);
 
+    if (num_blocks > (SIZE_MAX - 23) / 41 ||
+        remainder_words > SIZE_MAX / sizeof(uint64_t)) return NULL;
     uint64_t meta_padded = (num_blocks * (5 * sizeof(uint64_t) + sizeof(uint8_t)) + 2 * sizeof(uint64_t) + 7) & ~7ULL;
+    if (meta_padded > SIZE_MAX - sizeof(cqf_filter_t) ||
+        remainder_words * sizeof(uint64_t) > SIZE_MAX - sizeof(cqf_filter_t) - meta_padded)
+        return NULL;
     size_t total_bytes = sizeof(cqf_filter_t) + meta_padded
                        + remainder_words * sizeof(uint64_t);
 

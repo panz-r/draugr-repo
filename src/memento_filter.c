@@ -191,11 +191,20 @@ memento_filter_t *memento_filter_create(size_t cap, uint8_t fpb, uint8_t mb) {
     if (fpb > 30) fpb = 30;
     if (mb < 1) mb = 1;
     if (mb > 30) mb = 30;
-    uint64_t ns=1; while(ns<cap)ns<<=1;
+    uint64_t ns = 1;
+    while (ns < cap) {
+        if (ns > UINT64_MAX / 2) return NULL;
+        ns <<= 1;
+    }
     uint64_t nb=(ns+63)/64; ns=nb*64;
-    uint8_t sb=(uint8_t)(fpb+mb); uint64_t tsb=ns*sb, sw=(tsb+63)/64;
+    uint8_t sb = (uint8_t)(fpb + mb);
+    if (ns > (UINT64_MAX - 63) / sb || nb > (SIZE_MAX - 23) / 41) return NULL;
+    uint64_t tsb = ns * sb, sw = (tsb + 63) / 64;
+    if (sw > SIZE_MAX / sizeof(uint64_t)) return NULL;
     uint64_t raw=nb*(5*sizeof(uint64_t)+sizeof(uint8_t))+2*sizeof(uint64_t);
     uint64_t ms=(raw+7)&~7ULL, tb=sw*sizeof(uint64_t);
+    if (ms > SIZE_MAX - sizeof(memento_filter_t) ||
+        tb > SIZE_MAX - sizeof(memento_filter_t) - ms) return NULL;
     size_t total=sizeof(memento_filter_t)+ms+tb;
     memento_filter_t *f=(memento_filter_t*)malloc(total);
     if (!f) return NULL;

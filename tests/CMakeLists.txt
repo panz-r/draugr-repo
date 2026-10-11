@@ -7,7 +7,7 @@ find_program(CBMC_EXECUTABLE cbmc NO_CACHE)
 #   Creates an executable (test_<name>), applies -UNDEBUG, and registers
 #   with CTest (name without test_ prefix).
 function(dr_add_test NAME)
-    cmake_parse_arguments(TEST "" "" "SRCS;COMPILE_OPTS;LINK_OPTS" ${ARGN})
+    cmake_parse_arguments(TEST "NO_DRAUGR" "" "SRCS;COMPILE_OPTS;LINK_OPTS" ${ARGN})
     add_executable(test_${NAME} ${TEST_SRCS})
     target_compile_options(test_${NAME} PRIVATE -UNDEBUG)
     if(DRAUGR_USE_MALLOC)
@@ -24,7 +24,9 @@ function(dr_add_test NAME)
     if(TEST_LINK_OPTS)
         target_link_options(test_${NAME} PRIVATE ${TEST_LINK_OPTS})
     endif()
-    target_link_libraries(test_${NAME} draugr)
+    if(NOT TEST_NO_DRAUGR)
+        target_link_libraries(test_${NAME} draugr)
+    endif()
     add_test(NAME ${NAME} COMMAND test_${NAME})
 endfunction()
 
@@ -432,6 +434,14 @@ register_test_pipeline(arena
 dr_add_test(filter_combined
     SRCS test_filter_combined.c test_filters.c test_cqf.c test_amq.c
 )
+add_test(NAME cqf_filter COMMAND test_filter_combined --cqf)
+dr_add_test(quotient_allocation_bounds NO_DRAUGR SRCS
+    test_quotient_allocation_bounds.c ../src/cqf_filter.c ../src/memento_filter.c
+    COMPILE_OPTS -Dmalloc=quotient_test_malloc)
+target_include_directories(test_quotient_allocation_bounds PRIVATE ../include)
+target_link_libraries(test_quotient_allocation_bounds PRIVATE m)
+set_tests_properties(quotient_allocation_bounds PROPERTIES
+    TIMEOUT 10 LABELS "filters;unit-fast")
 dr_add_test(infinifilter SRCS test_infinifilter.c)
 set_tests_properties(infinifilter PROPERTIES LABELS "filters;unit-fast")
 dr_add_test(memento_filter SRCS test_memento_filter.c)

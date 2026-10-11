@@ -4,11 +4,15 @@
  * Covers: bloom, vacuum, CQF, AMQ (cuckoo+vacuum filters on htc)
  */
 
+#include <string.h>
+
 extern int run_filter_tests(void);
 extern int run_cqf_tests(void);
 extern int run_amq_tests(void);
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--cqf") == 0) return run_cqf_tests() ? 1 : 0;
+    if (argc != 1) return 2;
     int failures = 0;
 
     failures += run_filter_tests();
