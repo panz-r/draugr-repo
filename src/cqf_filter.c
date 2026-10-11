@@ -186,17 +186,6 @@ static bool slot_is_free(const cqf_filter_t *cf, uint64_t pos)
     return !test_bit(phys_occ_bits_const(cf), pos);
 }
 
-/* O(num_blocks): count occupied physical slots. */
-static uint64_t phys_occ_count(const cqf_filter_t *cf)
-{
-    const uint64_t *pocc = phys_occ_bits_const(cf);
-    uint64_t nb = cf->num_blocks;
-    uint64_t c = 0;
-    for (uint64_t b = 0; b < nb; b++)
-        c += __builtin_popcountll(pocc[b]);
-    return c;
-}
-
 /* Track physical occupancy: set phys_occ[pos] whenever data is written. */
 static inline void track_phys_occ(cqf_filter_t *cf, uint64_t pos, uint64_t v)
 {
@@ -663,7 +652,9 @@ static bool cqf_decode_entry(const cqf_filter_t *cf,
 cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
 {
     if (!cf) return CQF_ERR_INVALID_PARAM;
-    if (phys_occ_count(cf) >= cf->num_slots) return CQF_ERR_FULL;
+    /* Runs occupy a contiguous prefix from slot zero, including counter
+     * symbols. The last physical slot is occupied exactly when full. */
+    if (!slot_is_free(cf, cf->num_slots - 1)) return CQF_ERR_FULL;
 
     uint64_t q = (hash >> cf->remainder_bits) & (cf->num_slots - 1);
     uint64_t rem = hash & cf->remainder_mask;

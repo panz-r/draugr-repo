@@ -445,6 +445,8 @@ target_include_directories(test_filter_large_geometry PRIVATE ../include)
 target_link_libraries(test_filter_large_geometry PRIVATE m)
 set_tests_properties(filter_large_geometry PROPERTIES LABELS "filters;unit-fast")
 add_test(NAME cqf_filter COMMAND test_filter_combined --cqf)
+dr_add_test(cqf_occupancy SRCS test_cqf_occupancy.c)
+set_tests_properties(cqf_occupancy PROPERTIES LABELS "filters;unit-fast")
 dr_add_test(quotient_allocation_bounds NO_DRAUGR SRCS
     test_quotient_allocation_bounds.c ../src/cqf_filter.c ../src/memento_filter.c
     COMPILE_OPTS -Dmalloc=quotient_test_malloc)
