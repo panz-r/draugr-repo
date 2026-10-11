@@ -718,9 +718,6 @@ static void *seg_alloc(struct arena_segment *seg, size_t size) {
 static bool seg_free(struct arena_segment *seg, void *ptr, size_t size) {
 	if (!seg || !ptr) return false;
 
-	if (atomic_load_explicit(&seg->hdr.flags, memory_order_relaxed) & 0x01)
-		return true;
-
 	size_t granularity = ARENA_SEG_GRANULARITY;
 	uintptr_t seg_start = (uintptr_t)seg;
 	uintptr_t data_start = seg_start + sizeof(struct arena_seg_hdr);
@@ -764,44 +761,6 @@ static bool seg_contains(struct arena_segment *seg, void *ptr) {
 	uintptr_t seg_start = (uintptr_t)seg;
 	uintptr_t p = (uintptr_t)ptr;
 	return p >= seg_start && p - seg_start < ARENA_SEG_SIZE;
-}
-
-/* ══════════════════════════════════════════════════════════════════
-   EPOCH-BASED GC [6][7]
-   ══════════════════════════════════════════════════════════════════ */
-
-static void epoch_gc_start(struct arena *a, int freq) {
-	uint32_t epoch = atomic_fetch_add_explicit(&a->epoch_ctl.global_epoch, 1,
-		memory_order_relaxed) + 1;
-	atomic_fetch_add_explicit(&a->epoch_ctl.evacuating, 1, memory_order_acquire);
-
-	for (int sc = 0; sc < ARENA_SLAB_SIZES; sc++) {
-		struct arena_segment **segs = a->arenas[freq][sc].u.segs;
-		if (!segs) continue;
-
-		for (size_t i = 0; i < a->arenas[freq][sc].count; i++) {
-			struct arena_segment *seg = segs[i];
-			if (!seg) continue;
-
-			uint64_t ctrl = atomic_load_explicit(&seg->hdr.control,
-				memory_order_relaxed);
-			uint64_t used = (ctrl >> 48) & 0xFFFF;
-			uint64_t threshold_numer = (freq == ARENA_FREQ_COLD)
-				? a->epoch_ctl.compact_trigger
-				: 50;
-
-			if (used * 100 > ARENA_SEG_SLOTS * threshold_numer) {
-				atomic_fetch_or_explicit(&seg->hdr.flags, 0x01,
-					memory_order_release);
-				atomic_store_explicit(&seg->hdr.epoch, epoch,
-					memory_order_release);
-			}
-		}
-	}
-
-	atomic_fetch_sub_explicit(&a->epoch_ctl.evacuating, 1,
-		memory_order_relaxed);
-    a->compactions++;
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -1193,8 +1152,14 @@ void arena_clear(struct arena *a) {
 }
 
 void arena_compact(struct arena *a, int freq) {
-    if (!a) return;
-    epoch_gc_start(a, freq);
+    if (!a || freq < 0 || freq >= ARENA_FREQ_COUNT) return;
+    /* Cached pointers may belong to either tier. Return all of them while
+     * leaving every live allocation and its ownership metadata in place. */
+    pthread_mutex_lock(&tcache_registry_lock);
+    for (struct tcache_node *node = tcache_registry; node; node = node->registry_next)
+        if (node->owner == a) tcache_drain(node);
+    pthread_mutex_unlock(&tcache_registry_lock);
+    ++a->compactions;
 }
 
 int arena_get_stats(const struct arena *a, size_t *out) {

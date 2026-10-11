@@ -309,15 +309,40 @@ static void test_arena_alloc_aligned(void) {
 }
 
 static void test_arena_compact(void) {
-    printf("Running: %s\n", __func__);
-
-    struct arena *a = arena_create(64 * 1024);
-    TEST_ASSERT_PTR(a, "arena_create returned NULL");
-
-    arena_compact(a, ARENA_FREQ_WARM);
-    arena_compact(a, ARENA_FREQ_WARM);
+    struct arena *a = arena_create(0);
+    TEST_ASSERT_PTR(a, "compaction arena");
+    if (!a) return;
+    const size_t sizes[] = {8, 16, 24, 32, 48, 64, 96, 128, 4096};
+    void *live[9][20];
+    for (size_t sc = 0; sc < 9; ++sc) {
+        for (size_t i = 0; i < 20; ++i) {
+            live[sc][i] = arena_alloc(a, sizes[sc]);
+            if (!live[sc][i]) abort();
+            memset(live[sc][i], (int)i, sizes[sc]);
+        }
+    }
+    for (int freq = ARENA_FREQ_WARM; freq <= ARENA_FREQ_COLD; ++freq)
+        arena_compact(a, freq);
+    size_t compactions = a->compactions;
+    arena_compact(a, -1);
+    arena_compact(a, ARENA_FREQ_COUNT);
+    TEST_ASSERT_EQ(a->compactions, compactions, "invalid compaction frequency");
+    for (size_t sc = 0; sc < 9; ++sc) {
+        for (size_t i = 0; i < 20; ++i) {
+            unsigned char *bytes = live[sc][i];
+            TEST_ASSERT(arena_contains(a, bytes), "compaction changed ownership");
+            for (size_t j = 0; j < sizes[sc]; ++j)
+                if (bytes[j] != (unsigned char)i) abort();
+            arena_free(a, bytes, sizes[sc]);
+        }
+    }
     arena_compact(a, ARENA_FREQ_COLD);
-
+    size_t stats[ARENA_STAT_COUNT];
+    TEST_ASSERT_EQ(arena_get_stats(a, stats), 0, "compaction stats");
+    TEST_ASSERT_EQ(stats[ARENA_STAT_USED], 0, "compaction prevented frees");
+    void *reused = arena_alloc(a, 4096);
+    TEST_ASSERT(reused == live[8][0], "freed segment storage must remain reusable");
+    arena_free(a, reused, 4096);
     arena_destroy(a);
 }
 
