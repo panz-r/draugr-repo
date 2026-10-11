@@ -11,8 +11,7 @@
  *   2018.
  *
  * **Performance:**
- *   - Rank: O(1) via block-level occ prefix sums.
- *   - Select: O(log num_blocks) via binary search on run prefix sums.
+ *   - Rank/select: O(log num_blocks) via bitmap population indexes.
  *
  * Counter encoding (Scheme 4.1, Table 3):
  *   C=1:         x
@@ -28,8 +27,9 @@
  *   - count_occurrences >= true count; never undercounts.
  *   - Counter overflow at UINT64_MAX: returns CQF_ERR_OVERFLOW.
  *
+ * Merge and resize require the current CQF_COMPAT_VERSION.
  * Merge compatibility:
- *   - Both inputs must have the same compat_version, remainder_bits,
+ *   - Both inputs must have the same remainder_bits,
  *     num_slots and hash_seed. Zero denotes an unknown seed and matches
  *     only zero. The caller must ensure both filters use the same hash
  *     function and seed even when the recorded identifiers agree.
@@ -71,10 +71,10 @@ typedef enum {
     CQF_ERR_OVERFLOW,
 } cqf_err_t;
 
-/* Current compat_version: 1 (initial).
+/* Version 2 uses Fenwick bitmap indexes instead of flat prefix sums.
  * Increment on any encoding/metadata change that would make merged
  * filters or serialized state incompatible. */
-#define CQF_COMPAT_VERSION 1
+#define CQF_COMPAT_VERSION 2
 
 typedef struct cqf_filter {
     uint64_t  num_slots;

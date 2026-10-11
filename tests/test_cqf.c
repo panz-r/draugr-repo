@@ -61,6 +61,23 @@ static void test_cqf_rebuild_contracts(void) {
     cqf_filter_destroy(a);
 }
 
+static void test_cqf_rebuild_version(void) {
+    cqf_filter_t *a = cqf_filter_create(256, 8);
+    cqf_filter_t *b = cqf_filter_create(256, 8);
+    assert(a && b);
+    assert(cqf_filter_insert(a, make_fp(128, 9, 8)) == CQF_OK);
+    a->compat_version = CQF_COMPAT_VERSION - 1;
+    assert(cqf_filter_merge(a, b) == NULL);
+    assert(cqf_filter_merge(b, a) == NULL);
+    b->compat_version = a->compat_version;
+    assert(cqf_filter_merge(a, b) == NULL);
+    assert(cqf_filter_resize(a, 512) == NULL);
+    a->compat_version = CQF_COMPAT_VERSION;
+    assert(cqf_filter_lookup(a, make_fp(128, 9, 8)));
+    cqf_filter_destroy(a);
+    cqf_filter_destroy(b);
+}
+
 /* ====================================================================
  * CQF expand tests (merged from test_cqf_expand.c)
  * ==================================================================== */
@@ -820,6 +837,7 @@ int run_cqf_tests(void) {
     }
 
     test_cqf_rebuild_contracts();
+    test_cqf_rebuild_version();
     test_cqf_expand();
     test_cqf_merge_hang();
     test_cqf_merge_growth();

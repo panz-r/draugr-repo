@@ -16,6 +16,7 @@
  */
 
 #include "draugr/cqf_filter.h"
+#include "qf_block_index.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -26,12 +27,6 @@
 /* ============================================================================
  * Rank/select helpers (same as RSQF)
  * ============================================================================ */
-
-static inline uint64_t rank64(uint64_t word, uint64_t pos)
-{
-    uint64_t mask = (pos < 63) ? ((1ULL << (pos + 1)) - 1) : ~0ULL;
-    return __builtin_popcountll(word & mask);
-}
 
 static inline uint64_t select64(uint64_t word, uint64_t k)
 {
@@ -83,30 +78,25 @@ static inline const uint64_t *phys_occ_bits_const(const cqf_filter_t *cf)
     return (const uint64_t *)(cf + 1) + 2 * cf->num_blocks;
 }
 
-static inline uint64_t *occ_prefix(cqf_filter_t *cf)
+static inline uint64_t *occ_index(cqf_filter_t *cf)
 {
     return (uint64_t *)(cf + 1) + 3 * cf->num_blocks;
 }
-static inline const uint64_t *occ_prefix_const(const cqf_filter_t *cf)
+static inline const uint64_t *occ_index_const(const cqf_filter_t *cf)
 {
     return (const uint64_t *)(cf + 1) + 3 * cf->num_blocks;
 }
-static inline uint64_t *run_prefix(cqf_filter_t *cf)
+static inline uint64_t *run_index(cqf_filter_t *cf)
 {
-    return occ_prefix(cf) + (cf->num_blocks + 1);
+    return occ_index(cf) + (cf->num_blocks + 1);
 }
-static inline const uint64_t *run_prefix_const(const cqf_filter_t *cf)
+static inline const uint64_t *run_index_const(const cqf_filter_t *cf)
 {
-    return occ_prefix_const(cf) + (cf->num_blocks + 1);
+    return occ_index_const(cf) + (cf->num_blocks + 1);
 }
 /* Per-block offset bytes. Allocated as part of the memory layout but never
  * read by any CQF operation (dead metadata). Kept for layout compatibility
  * with the RSQF structure. */
-static inline uint8_t *off_array(cqf_filter_t *cf)
-{
-    return (uint8_t *)(run_prefix(cf) + (cf->num_blocks + 1));
-}
-
 static inline uint64_t meta_padded_size(const cqf_filter_t *cf)
 {
     uint64_t total = cf->num_blocks * (5 * sizeof(uint64_t) + sizeof(uint8_t)) + 2 * sizeof(uint64_t);
@@ -204,44 +194,26 @@ static inline void move_phys_occ(cqf_filter_t *cf, uint64_t src, uint64_t dst)
     }
 }
 
-/* Clear phys_occ bit for a range during deletion. */
-static inline void clear_range_phys_occ(cqf_filter_t *cf, uint64_t start, uint64_t end)
-{
-    uint64_t *p = phys_occ_bits(cf);
-    for (uint64_t i = start; i <= end; i++) {
-        p[i / 64] &= ~(1ULL << (i % 64));
-    }
-}
-
 /* ============================================================================
- * Fast rank/select using prefix-sum arrays.
- * rank_occ_fast: O(1) — block prefix + within-word rank64.
- * select_run_fast: O(log nb) — binary search on block prefix, then select64.
+ * Bitmap indexes bound rank/select by O(log num_blocks), while mutations
+ * refresh only shifted words and the changed quotient's word. The two
+ * indexes occupy the same space as two flat block-prefix arrays.
  * ============================================================================ */
 
 static uint64_t rank_occ_fast(const cqf_filter_t *cf, uint64_t pos)
 {
-    uint64_t block = pos / 64;
-    uint64_t off = pos % 64;
-    const uint64_t *op = occ_prefix_const(cf);
-    const uint64_t *occ = occ_bits_const(cf);
-    return op[block] + rank64(occ[block], off);
+    return qf_index_rank(occ_index_const(cf), occ_bits_const(cf), pos);
 }
 
 static uint64_t select_run_fast(const cqf_filter_t *cf, uint64_t k)
 {
     if (k == 0) return 0;
-    const uint64_t *rp = run_prefix_const(cf);
+    const uint64_t *rp = run_index_const(cf);
     const uint64_t *run = run_bits_const(cf);
     uint64_t nb = cf->num_blocks;
     if (k > rp[nb]) return cf->num_slots - 1;
-    uint64_t lo = 0, hi = nb;
-    while (lo < hi) {
-        uint64_t mid = lo + (hi - lo) / 2;
-        if (rp[mid] >= k) hi = mid; else lo = mid + 1;
-    }
-    uint64_t block = lo - 1;
-    return block * 64 + select64(run[block], k - rp[block]);
+    uint64_t block = qf_index_select(rp, nb, &k);
+    return block * 64 + select64(run[block], k);
 }
 
 /* Find the start of the rk-th run.
@@ -465,29 +437,16 @@ static uint64_t decode_count(const uint64_t *enc_buf, int n_slots,
     }
 }
 
-/* Recompute prefix sums for occupieds and runends (full scan). */
-
-static inline uint64_t block_of(uint64_t slot)
+/* Occupied bits change only for q; run ends change over the shifted slots.
+ * Synchronize both indexes after the complete representation is committed. */
+static void update_indexes(cqf_filter_t *cf, uint64_t q,
+                           uint64_t first_slot, uint64_t last_slot)
 {
-    return slot / 64;
-}
-
-static void update_prefix_sums_from(cqf_filter_t *cf, uint64_t first_block)
-{
-    const uint64_t *occ = occ_bits_const(cf);
-    const uint64_t *run = run_bits_const(cf);
-    uint64_t *occ_p = occ_prefix(cf);
-    uint64_t *run_p = run_prefix(cf);
-    uint64_t nb = cf->num_blocks;
-
-    if (first_block == 0) {
-        occ_p[0] = 0;
-        run_p[0] = 0;
-    }
-    for (uint64_t b = first_block; b < nb; b++) {
-        occ_p[b + 1] = occ_p[b] + __builtin_popcountll(occ[b]);
-        run_p[b + 1] = run_p[b] + __builtin_popcountll(run[b]);
-    }
+    assert(first_slot <= last_slot && last_slot < cf->num_slots);
+    qf_index_refresh(occ_index(cf), occ_bits_const(cf), cf->num_blocks,
+                     q / 64, q / 64);
+    qf_index_refresh(run_index(cf), run_bits_const(cf), cf->num_blocks,
+                     first_slot / 64, last_slot / 64);
 }
 
 /* ============================================================================
@@ -711,13 +670,7 @@ cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
             set_bit(occ, q);
             cf->count++;
             if (cf->distinct_count < UINT64_MAX) cf->distinct_count++;
-            {
-                uint64_t min_b = block_of(q);
-                if (block_of(ins_pos) < min_b) min_b = block_of(ins_pos);
-                if (block_of(free_slot) < min_b) min_b = block_of(free_slot);
-                if (ins_pos > free_slot) min_b = 0;
-                update_prefix_sums_from(cf, min_b);
-            }
+            update_indexes(cf, q, ins_pos, free_slot);
             return CQF_OK;
         }
 
@@ -912,13 +865,9 @@ cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
                 }
 
                 cf->count++;
-                {
-                    uint64_t min_b = block_of(saved_pos);
-                    if (block_of(rstart) < min_b) min_b = block_of(rstart);
-                    if (block_of(rend) < min_b) min_b = block_of(rend);
-                    if (block_of(new_rend) < min_b) min_b = block_of(new_rend);
-                    update_prefix_sums_from(cf, min_b);
-                }
+                uint64_t changed_end = shift_limit;
+                if (new_slots > old_slots) changed_end += new_slots - old_slots;
+                update_indexes(cf, q, rstart, changed_end);
                 return CQF_OK;
             }
             if (dec_rem > rem) {
@@ -951,14 +900,7 @@ cqf_err_t cqf_filter_insert(cqf_filter_t *cf, uint64_t hash)
             set_bit(run, (rend + 1) % cf->num_slots);
             cf->count++;
             if (cf->distinct_count < UINT64_MAX) cf->distinct_count++;
-            {
-                uint64_t min_b = block_of(q);
-                if (block_of(ins_pos) < min_b) min_b = block_of(ins_pos);
-                if (block_of(rend) < min_b) min_b = block_of(rend);
-                if (block_of(free_slot) < min_b) min_b = block_of(free_slot);
-                if (ins_pos > free_slot) min_b = 0;
-                update_prefix_sums_from(cf, min_b);
-            }
+            update_indexes(cf, q, rstart, free_slot);
             return CQF_OK;
         }
     }
@@ -1117,13 +1059,7 @@ delete_found:
         }
         if (cf->distinct_count > 0) cf->distinct_count--;
         cf->count--;
-        {
-            uint64_t min_b = block_of(q);
-            if (block_of(rstart) < min_b) min_b = block_of(rstart);
-            if (new_rend != UINT64_MAX && block_of(new_rend) < min_b)
-                min_b = block_of(new_rend);
-            update_prefix_sums_from(cf, min_b);
-        }
+        update_indexes(cf, q, rstart, last_rend);
         return CQF_OK;
     }
 
@@ -1277,13 +1213,9 @@ delete_found:
     }
 
     cf->count--;
-    {
-        uint64_t min_b = block_of(q);
-        if (block_of(rstart) < min_b) min_b = block_of(rstart);
-        if (block_of(found_i) < min_b) min_b = block_of(found_i);
-        if (block_of(new_rend) < min_b) min_b = block_of(new_rend);
-        update_prefix_sums_from(cf, min_b);
-    }
+    uint64_t changed_end = shift_limit;
+    if (new_slots > old_slots) changed_end += new_slots - old_slots;
+    update_indexes(cf, q, rstart, changed_end);
     return CQF_OK;
 }
 
@@ -1604,7 +1536,8 @@ cqf_filter_t *cqf_filter_merge(const cqf_filter_t *cf1, const cqf_filter_t *cf2)
 {
     if (!cf1 || !cf2) return NULL;
     if (cf1->remainder_bits != cf2->remainder_bits) return NULL;
-    if (cf1->compat_version != cf2->compat_version) return NULL;
+    if (cf1->compat_version != CQF_COMPAT_VERSION ||
+        cf2->compat_version != CQF_COMPAT_VERSION) return NULL;
     /* Merge requires same hash_seed. Zero means "unknown domain"
      * and can only merge with other zero-seed filters (unknown domain
      * cannot be verified to match any specific domain). */
@@ -1682,7 +1615,7 @@ cqf_filter_t *cqf_filter_merge(const cqf_filter_t *cf1, const cqf_filter_t *cf2)
 
 cqf_filter_t *cqf_filter_resize(cqf_filter_t *cf, size_t new_capacity)
 {
-    if (!cf) return NULL;
+    if (!cf || cf->compat_version != CQF_COMPAT_VERSION) return NULL;
     if (new_capacity > (1ULL << 30)) return NULL;
 
     /* Enumerate pairs into temporary buffers FIRST.

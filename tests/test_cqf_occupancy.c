@@ -84,6 +84,42 @@ static void check_full(size_t capacity)
     cqf_filter_destroy(cf);
 }
 
+static void check_churn(size_t capacity, uint8_t bits)
+{
+    cqf_filter_t *cf = cqf_filter_create(capacity, bits);
+    assert(cf);
+    enum { KEY_COUNT = 128 };
+    uint64_t keys[KEY_COUNT], counts[KEY_COUNT] = {0};
+    uint64_t state = 0x7798aa13;
+    for (unsigned i = 0; i < KEY_COUNT; ++i)
+        keys[i] = ((uint64_t)(i * 37) % cf->num_slots) << bits |
+                  (i % 3);
+    for (unsigned step = 0; step < 5000; ++step) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        unsigned k = (unsigned)(state % KEY_COUNT);
+        if ((state >> 8) % 5 < 3) {
+            cqf_err_t status = cqf_filter_insert(cf, keys[k]);
+            assert(status == CQF_OK || status == CQF_ERR_FULL);
+            if (status == CQF_OK) ++counts[k];
+        } else {
+            cqf_err_t status = cqf_filter_delete(cf, keys[k]);
+            assert(status == (counts[k] ? CQF_OK : CQF_ERR_NOT_FOUND));
+            if (status == CQF_OK) --counts[k];
+        }
+        check_packed(cf);
+        uint64_t total = 0;
+        for (unsigned i = 0; i < KEY_COUNT; ++i) {
+            assert(cqf_filter_count_occurrences(cf, keys[i]) == counts[i]);
+            assert(cqf_filter_lookup(cf, keys[i]) == (counts[i] != 0));
+            total += counts[i];
+        }
+        assert(cf->count == total);
+    }
+    cqf_filter_destroy(cf);
+}
+
 int main(void)
 {
     check_counters(2);
@@ -91,6 +127,8 @@ int main(void)
     check_counters(32);
     check_full(64);
     check_full(256);
+    check_churn(256, 2);
+    check_churn(4096, 8);
     puts("CQF packed occupancy: passed");
     return 0;
 }
