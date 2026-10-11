@@ -7,6 +7,41 @@
 #include <assert.h>
 #include <math.h>
 
+static void test_displaced_owner_growth(void)
+{
+    TEST("displaced owner offsets after box growth and distinct insertion");
+    memento_filter_t *f = memento_filter_create(1024, 8, 8);
+    assert(f);
+    /* Prefix 0 fills slots 0..200. Prefix 18 owns quotient 113 but its box
+     * starts at 201, in a later metadata block than its logical owner. */
+    for (uint64_t m = 0; m < 200; ++m)
+        assert(memento_filter_insert(f, m) == MEMENTO_FILTER_OK);
+    for (uint64_t m = 0; m < 5; ++m)
+        assert(memento_filter_insert(f, (UINT64_C(18) << 8) | m) == MEMENTO_FILTER_OK);
+    /* Prefix 630 has the same quotient and a different fingerprint. */
+    assert(memento_filter_insert(f, UINT64_C(630) << 8) == MEMENTO_FILTER_OK);
+    /* Quotient 138 follows the displaced owner. Its insertion must use the
+     * updated run end, not an interior slot in prefix 18's grown box. */
+    assert(memento_filter_insert(f, UINT64_C(2) << 8) == MEMENTO_FILTER_OK);
+    for (uint64_t m = 0; m < 200; ++m)
+        assert(memento_filter_point_query(f, m));
+    for (uint64_t m = 0; m < 5; ++m)
+        assert(memento_filter_point_query(f, (UINT64_C(18) << 8) | m));
+    assert(memento_filter_point_query(f, UINT64_C(2) << 8));
+    assert(memento_filter_point_query(f, UINT64_C(630) << 8));
+    assert(f->count == 207);
+    assert(memento_filter_validate(f));
+    for (uint64_t m = 0; m < 5; ++m)
+        assert(memento_filter_delete(f, (UINT64_C(18) << 8) | m) == MEMENTO_FILTER_OK);
+    assert(memento_filter_delete(f, UINT64_C(2) << 8) == MEMENTO_FILTER_OK);
+    assert(memento_filter_delete(f, UINT64_C(630) << 8) == MEMENTO_FILTER_OK);
+    for (uint64_t m = 0; m < 200; ++m)
+        assert(memento_filter_point_query(f, m));
+    assert(f->count == 200);
+    memento_filter_destroy(f);
+    PASS();
+}
+
 static void test_create_destroy(void) {
     TEST("create/destroy");
     memento_filter_t *f = memento_filter_create(1024, 8, 8);
@@ -642,6 +677,7 @@ static void test_large_box_endpoint_updates(void) {
 }
 
 int main(void) {
+    test_displaced_owner_growth();
     test_large_box_endpoint_updates();
     fprintf(stderr, "Memento Filter tests:\n");
     test_full_preserves_encoding();

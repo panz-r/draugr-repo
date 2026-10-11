@@ -98,6 +98,8 @@ static inline void move_phys_occ(memento_filter_t *f, uint64_t src, uint64_t dst
     if(p[src/64]&(1ULL<<(src%64))){p[dst/64]|=(1ULL<<(dst%64));p[src/64]&=~(1ULL<<(src%64));}
 }
 
+/* Include the logical owner's block: displacement can put its changed run
+ * end in a later physical block. */
 static void update_offsets_from(memento_filter_t *f, uint64_t first_block) {
     const uint64_t *occ=occ_bits_const(f), *run=run_bits_const(f);
     uint8_t *off=off_array(f);
@@ -302,7 +304,7 @@ memento_filter_err_t memento_filter_insert(memento_filter_t *f, uint64_t key) {
                      encode_slot(f, count == 2 ? fp : 0, maximum));
             if (count > 2) encode_length(f, table, pos + 2, count - 2);
             ++f->count;
-            update_offsets_from(f, start / 64);
+            update_offsets_from(f, (q < start ? q : start) / 64);
             return MEMENTO_FILTER_OK;
         }
         if (box.fp > fp) break;
@@ -315,7 +317,7 @@ memento_filter_err_t memento_filter_insert(memento_filter_t *f, uint64_t key) {
         set_bit(run_bits(f), pos);
     }
     ++f->count;
-    update_offsets_from(f, start / 64);
+    update_offsets_from(f, (q < start ? q : start) / 64);
     return MEMENTO_FILTER_OK;
 }
 
