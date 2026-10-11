@@ -181,6 +181,9 @@ static void test_concurrent_slab_alloc_free(void) {
 
     TEST_ASSERT_EQ(atomic_load_explicit(&ctx.failures, memory_order_relaxed),
                    0, "slab allocation failed during concurrent cycles");
+    size_t stats[ARENA_STAT_COUNT];
+    TEST_ASSERT_EQ(arena_get_stats(a, stats), 0, "thread-exit stats");
+    TEST_ASSERT_EQ(stats[ARENA_STAT_USED], 0, "thread exit retained cached slab slots");
     arena_destroy(a);
 }
 

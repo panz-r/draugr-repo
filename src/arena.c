@@ -351,6 +351,18 @@ static int tcache_key_status;
 static pthread_mutex_t tcache_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct tcache_node *tcache_registry;
 
+static void arena_free_uncached(struct arena *a, void *ptr, size_t size);
+
+/* Registry lock keeps the owner live through clear/destroy invalidation. */
+static void tcache_drain(struct tcache_node *node) {
+    if (!node->owner) return;
+    for (int sc = 0; sc < ARENA_TCACHE_BINS; ++sc) {
+        struct arena_tcache_bin *bin = &node->tc.bins[sc];
+        while (bin->count)
+            arena_free_uncached(node->owner, bin->entries[--bin->count], g_slab_sizes[sc]);
+    }
+}
+
 static void tcache_thread_destroy(void *ptr) {
     struct tcache_thread_state *state = ptr;
     if (!state) return;
@@ -364,6 +376,7 @@ static void tcache_thread_destroy(void *ptr) {
             link = &(*link)->registry_next;
         if (*link == node)
             *link = node->registry_next;
+        tcache_drain(node);
         free(node);
         node = next;
     }
@@ -1050,14 +1063,11 @@ void *arena_realloc(struct arena *a, void *ptr, size_t old_size, size_t new_size
     return new_ptr;
 }
 
-void arena_free(struct arena *a, void *ptr, size_t size) {
+static void arena_free_uncached(struct arena *a, void *ptr, size_t size) {
     if (ARENA_UNLIKELY(!a || !ptr)) return;
 
     if (ARENA_LIKELY(size <= 128)) {
         int sc = size_to_slab_class(size);
-
-        if (a->config.enable_thread_cache && tcache_put(a, ptr, sc))
-            return;
 
         if (sc >= 0 && sc < ARENA_SLAB_SIZES &&
             a->arenas[ARENA_FREQ_WARM][sc].u.slabs) {
@@ -1087,6 +1097,13 @@ void arena_free(struct arena *a, void *ptr, size_t size) {
     }
 
     sys_free(a, ptr);
+}
+
+void arena_free(struct arena *a, void *ptr, size_t size) {
+    if (ARENA_UNLIKELY(!a || !ptr)) return;
+    if (size <= 128 && a->config.enable_thread_cache &&
+        tcache_put(a, ptr, size_to_slab_class(size))) return;
+    arena_free_uncached(a, ptr, size);
 }
 
 void arena_free_aligned(struct arena *a, void *ptr) {

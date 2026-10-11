@@ -527,9 +527,41 @@ static void test_arena_mapping_shadow(void) {
 #endif
 }
 
+static void *cache_exit_worker(void *context) {
+    struct arena *a = context;
+    const size_t sizes[] = {8, 16, 24, 32, 48, 64, 96, 128};
+    void *pointers[ARENA_TCACHE_DEPTH];
+    for (size_t sc = 0; sc < sizeof(sizes) / sizeof(sizes[0]); ++sc) {
+        for (size_t i = 0; i < ARENA_TCACHE_DEPTH; ++i) {
+            pointers[i] = arena_alloc(a, sizes[sc]);
+            if (!pointers[i]) abort();
+            memset(pointers[i], 0x5a, sizes[sc]);
+        }
+        for (size_t i = 0; i < ARENA_TCACHE_DEPTH; ++i)
+            arena_free(a, pointers[i], sizes[sc]);
+    }
+    return NULL;
+}
+
+static void test_thread_exit_reclaims_cached_slots(void) {
+    struct arena *a = arena_create(0);
+    TEST_ASSERT_PTR(a, "thread-exit test arena");
+    if (!a) return;
+    for (unsigned cycle = 0; cycle < 8; ++cycle) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, cache_exit_worker, a) != 0) abort();
+        if (pthread_join(thread, NULL) != 0) abort();
+        size_t stats[ARENA_STAT_COUNT];
+        TEST_ASSERT_EQ(arena_get_stats(a, stats), 0, "thread-exit stats");
+        TEST_ASSERT_EQ(stats[ARENA_STAT_USED], 0, "thread exit must return cached allocations");
+    }
+    arena_destroy(a);
+}
+
 int main(void) {
     printf("=== Arena v4 Tests ===\n\n");
 
+    test_thread_exit_reclaims_cached_slots();
     test_arena_tcache_alignment();
     test_arena_mapping_shadow();
     test_arena_create_destroy();
