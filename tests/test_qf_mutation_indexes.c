@@ -1,5 +1,6 @@
 #include "draugr/rsqf_filter.h"
 #include "draugr/infinifilter.h"
+#include "draugr/memento_filter.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -141,6 +142,66 @@ static void check_infini_growth(void)
     infinifilter_destroy(filter);
 }
 
+static uint64_t mix_prefix(uint64_t value)
+{
+    value ^= value >> 30; value *= UINT64_C(0xbf58476d1ce4e5b9);
+    value ^= value >> 27; value *= UINT64_C(0x94d049bb133111eb);
+    return value ^ (value >> 31);
+}
+
+static void check_memento(size_t capacity)
+{
+    memento_filter_t *filter = memento_filter_create(capacity, 30, 8);
+    assert(filter);
+    enum { PREFIX_COUNT = 32, PER_PREFIX = 8, KEY_COUNT = PREFIX_COUNT * PER_PREFIX };
+    uint64_t keys[KEY_COUNT], signatures[PREFIX_COUNT];
+    bool present[KEY_COUNT] = {false};
+    /* Distinct encoded prefixes make membership and deletion exact for this
+     * model, even though the public filter permits fingerprint collisions. */
+    for (unsigned p = 0; p < PREFIX_COUNT; ++p) {
+        uint64_t hash = mix_prefix(p);
+        uint64_t fp = (hash >> filter->quotient_bits) & ((UINT64_C(1) << 30) - 1);
+        if (!fp) fp = 1;
+        signatures[p] = (fp << filter->quotient_bits) | (hash & (filter->num_slots - 1));
+        for (unsigned earlier = 0; earlier < p; ++earlier)
+            assert(signatures[p] != signatures[earlier]);
+        for (unsigned m = 0; m < PER_PREFIX; ++m)
+            keys[p * PER_PREFIX + m] = ((uint64_t)p << 8) | (m * 3);
+    }
+    uint64_t state = UINT64_C(0x9149ea85);
+    for (unsigned step = 0; step < 4000; ++step) {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        unsigned key = (unsigned)(state % KEY_COUNT);
+        if ((state >> 8) % 5 < 3) {
+            memento_filter_err_t status = memento_filter_insert(filter, keys[key]);
+            assert(status == MEMENTO_FILTER_OK || status == MEMENTO_FILTER_ERR_FULL);
+            if (status == MEMENTO_FILTER_OK) present[key] = true;
+        } else {
+            memento_filter_err_t status = memento_filter_delete(filter, keys[key]);
+            assert(status == (present[key] ? MEMENTO_FILTER_OK : MEMENTO_FILTER_ERR_NOT_FOUND));
+            if (status == MEMENTO_FILTER_OK) present[key] = false;
+        }
+        check_metadata(filter + 1, filter->num_blocks, false);
+        uint64_t total = 0;
+        for (unsigned i = 0; i < KEY_COUNT; ++i) {
+            assert(memento_filter_point_query(filter, keys[i]) == present[i]);
+            total += present[i];
+        }
+        assert(filter->count == total);
+        unsigned prefix = (unsigned)((state >> 16) % PREFIX_COUNT);
+        bool in_range = false;
+        for (unsigned m = 2; m <= 5; ++m)
+            in_range |= present[prefix * PER_PREFIX + m];
+        assert(memento_filter_range_query(filter, ((uint64_t)prefix << 8) | 6,
+                                         ((uint64_t)prefix << 8) | 15) == in_range);
+    }
+    assert(memento_filter_validate(filter));
+    assert(memento_filter_reset(filter) == MEMENTO_FILTER_OK);
+    check_metadata(filter + 1, filter->num_blocks, false);
+    assert(filter->count == 0);
+    memento_filter_destroy(filter);
+}
+
 int main(void)
 {
     check_rsqf(64);
@@ -150,6 +211,9 @@ int main(void)
     check_infini(256);
     check_infini(4096);
     check_infini_growth();
+    check_memento(64);
+    check_memento(256);
+    check_memento(4096);
     puts("Quotient mutation indexes: passed");
     return 0;
 }

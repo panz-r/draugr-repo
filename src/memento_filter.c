@@ -1,4 +1,5 @@
 #include "draugr/memento_filter.h"
+#include "qf_block_index.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -36,12 +37,12 @@ static inline uint64_t *run_bits(memento_filter_t *f) { return (uint64_t*)(f+1)+
 static inline const uint64_t *run_bits_const(const memento_filter_t *f) { return (const uint64_t*)(f+1)+f->num_blocks; }
 static inline uint64_t *phys_occ_bits(memento_filter_t *f) { return (uint64_t*)(f+1)+2*f->num_blocks; }
 static inline const uint64_t *phys_occ_bits_const(const memento_filter_t *f) { return (const uint64_t*)(f+1)+2*f->num_blocks; }
-static inline uint64_t *occ_prefix(memento_filter_t *f) { return (uint64_t*)(f+1)+3*f->num_blocks; }
-static inline const uint64_t *occ_prefix_const(const memento_filter_t *f) { return (const uint64_t*)(f+1)+3*f->num_blocks; }
-static inline uint64_t *run_prefix(memento_filter_t *f) { return occ_prefix(f)+(f->num_blocks+1); }
-static inline const uint64_t *run_prefix_const(const memento_filter_t *f) { return occ_prefix_const(f)+(f->num_blocks+1); }
-static inline uint8_t *off_array(memento_filter_t *f) { return (uint8_t*)(run_prefix(f)+(f->num_blocks+1)); }
-static inline const uint8_t *off_array_const(const memento_filter_t *f) { return (const uint8_t*)(run_prefix_const(f)+(f->num_blocks+1)); }
+static inline uint64_t *occ_index(memento_filter_t *f) { return (uint64_t*)(f+1)+3*f->num_blocks; }
+static inline const uint64_t *occ_index_const(const memento_filter_t *f) { return (const uint64_t*)(f+1)+3*f->num_blocks; }
+static inline uint64_t *run_index(memento_filter_t *f) { return occ_index(f)+(f->num_blocks+1); }
+static inline const uint64_t *run_index_const(const memento_filter_t *f) { return occ_index_const(f)+(f->num_blocks+1); }
+static inline uint8_t *off_array(memento_filter_t *f) { return (uint8_t*)(run_index(f)+(f->num_blocks+1)); }
+static inline const uint8_t *off_array_const(const memento_filter_t *f) { return (const uint8_t*)(run_index_const(f)+(f->num_blocks+1)); }
 static inline uint64_t meta_size(const memento_filter_t *f) { uint64_t t=f->num_blocks*(5*sizeof(uint64_t)+sizeof(uint8_t))+2*sizeof(uint64_t); return (t+7)&~7ULL; }
 static inline uint64_t *slot_table(memento_filter_t *f) { return (uint64_t*)((uint8_t*)(f+1)+meta_size(f)); }
 static inline const uint64_t *slot_table_const(const memento_filter_t *f) { return (const uint64_t*)((const uint8_t*)(f+1)+meta_size(f)); }
@@ -63,32 +64,41 @@ static inline bool test_bit(const uint64_t *bv, uint64_t pos) { return (bv[pos/6
 static inline void set_bit(uint64_t *bv, uint64_t pos) { bv[pos/64]|=(1ULL<<(pos%64)); }
 static inline void clear_bit(uint64_t *bv, uint64_t pos) { bv[pos/64]&=~(1ULL<<(pos%64)); }
 
-static uint64_t rank_occ(const memento_filter_t *f, uint64_t pos) {
-    uint64_t block=pos/64, off=pos%64;
-    return occ_prefix_const(f)[block]+rank64(occ_bits_const(f)[block],off);
-}
-static uint64_t select_run(const memento_filter_t *f, uint64_t k) {
-    if(k==0) return 0;
-    const uint64_t *rp=run_prefix_const(f), *run=run_bits_const(f);
-    uint64_t nb=f->num_blocks;
-    if(k>rp[nb]) return f->num_slots-1;
-    uint64_t lo=0,hi=nb;
-    while(lo<hi){uint64_t mid=lo+(hi-lo)/2; if(rp[mid]>=k)hi=mid; else lo=mid+1;}
-    uint64_t block=lo-1;
-    return block*64+select64(run[block],k-rp[block]);
+/* Fenwick counts keep mutation repair local without adding metadata storage. */
+static uint64_t rank_occ(const memento_filter_t *f, uint64_t pos)
+{
+    return qf_index_rank(occ_index_const(f), occ_bits_const(f), pos);
 }
 
-static uint64_t rank_select(const memento_filter_t *f, uint64_t q) {
-    uint64_t b=q/64, base=b*64, ov=off_array_const(f)[b];
-    if(ov==255) return select_run(f,rank_occ(f,q));
-    if(q==base) return q+ov;
-    uint64_t rkb=(base>0)?rank_occ(f,base-1):0;
-    uint64_t rkq=rank_occ(f,q-1), d=rkq-rkb;
-    if(d==0) return base+ov;
-    uint64_t pos=base+ov, ns=f->num_slots, need=d;
-    const uint64_t *run=run_bits_const(f);
-    while(need>0){pos++;if(pos>=ns)pos=0;uint64_t bi=pos%64,w=run[pos/64]>>bi;if(w){pos+=__builtin_ctzll(w);need--;}else pos=(pos/64+1)*64-1;}
-    return pos;
+static uint64_t select_run(const memento_filter_t *f, uint64_t k)
+{
+    if (k == 0) return 0;
+    const uint64_t *index = run_index_const(f);
+    if (k > index[f->num_blocks]) return f->num_slots - 1;
+    uint64_t block = qf_index_select(index, f->num_blocks, &k);
+    return block * 64 + select64(run_bits_const(f)[block], k);
+}
+
+static uint64_t rank_select(const memento_filter_t *f, uint64_t q)
+{
+    uint64_t block = q / 64, base = block * 64;
+    uint64_t offset = off_array_const(f)[block];
+    if (offset == 255) return select_run(f, rank_occ(f, q));
+    if (q == base) return base + offset;
+    uint64_t remaining = rank64(occ_bits_const(f)[block], q - base - 1);
+    uint64_t position = base + offset;
+    const uint64_t *runs = run_bits_const(f);
+    while (remaining) {
+        if (++position >= f->num_slots) position = 0;
+        uint64_t word = runs[position / 64] >> (position % 64);
+        if (word) {
+            position += (uint64_t)__builtin_ctzll(word);
+            --remaining;
+        } else {
+            position = (position / 64 + 1) * 64 - 1;
+        }
+    }
+    return position;
 }
 
 static inline bool slot_is_free(const memento_filter_t *f, uint64_t pos) { return !test_bit(phys_occ_bits_const(f),pos); }
@@ -100,15 +110,78 @@ static inline void move_phys_occ(memento_filter_t *f, uint64_t src, uint64_t dst
 
 /* Include the logical owner's block: displacement can put its changed run
  * end in a later physical block. */
-static void update_offsets_from(memento_filter_t *f, uint64_t first_block) {
-    const uint64_t *occ=occ_bits_const(f), *run=run_bits_const(f);
-    uint8_t *off=off_array(f);
-    uint64_t *op=occ_prefix(f), *rp=run_prefix(f), nb=f->num_blocks;
-    if(first_block==0){op[0]=0;rp[0]=0;}
-    for(uint64_t b=first_block;b<nb;b++){op[b+1]=op[b]+__builtin_popcountll(occ[b]);rp[b+1]=rp[b]+__builtin_popcountll(run[b]);}
-    for(uint64_t b=first_block;b<nb;b++){uint64_t bs=b*64,o=0;if(op[b+1]>op[b]){uint64_t e=select_run(f,op[b]+1);if(e>bs)o=e-bs;}off[b]=(uint8_t)(o>254?255:o);}
+static void update_block_offset(memento_filter_t *f, uint64_t block)
+{
+    uint64_t offset = 0;
+    if (occ_bits_const(f)[block]) {
+        uint64_t rank = qf_index_prefix(occ_index_const(f), block) + 1;
+        uint64_t end = select_run(f, rank);
+        uint64_t base = block * 64;
+        offset = end < base ? 0 : end - base;
+    }
+    off_array(f)[block] = (uint8_t)(offset > 254 ? 255 : offset);
 }
-static uint64_t run_start(const memento_filter_t *f, uint64_t k) { if(k==1)return 0; return (select_run(f,k-1)+1)%f->num_slots; }
+
+/* Physical run-end movement invalidates offsets of the corresponding logical
+ * owners, which can precede the changed physical words. Skip empty owner words
+ * through the occupied index rather than scanning the allocation. */
+static void update_owner_offsets(memento_filter_t *f, uint64_t first, uint64_t last)
+{
+    uint64_t rank = first
+        ? qf_index_rank(run_index_const(f), run_bits_const(f), first - 1) + 1
+        : 1;
+    uint64_t end_rank = qf_index_rank(run_index_const(f), run_bits_const(f), last);
+    while (rank <= end_rank) {
+        uint64_t local_rank = rank;
+        uint64_t block = qf_index_select(occ_index_const(f), f->num_blocks, &local_rank);
+        update_block_offset(f, block);
+        rank = qf_index_prefix(occ_index_const(f), block + 1) + 1;
+    }
+}
+
+static void update_indexes(memento_filter_t *f, uint64_t quotient,
+                           uint64_t first, uint64_t last)
+{
+    if (f->num_blocks == 1) {
+        uint64_t occupied = occ_bits_const(f)[0], runs = run_bits_const(f)[0];
+        occ_index(f)[1] = (uint64_t)__builtin_popcountll(occupied);
+        run_index(f)[1] = (uint64_t)__builtin_popcountll(runs);
+        assert(!occupied || runs);
+        off_array(f)[0] = occupied ? (uint8_t)__builtin_ctzll(runs) : 0;
+        return;
+    }
+    qf_index_refresh(occ_index(f), occ_bits_const(f), f->num_blocks,
+                     quotient / 64, quotient / 64);
+    if (first <= last) {
+        qf_index_refresh(run_index(f), run_bits_const(f), f->num_blocks,
+                         first / 64, last / 64);
+        update_owner_offsets(f, first, last);
+    } else {
+        qf_index_refresh(run_index(f), run_bits_const(f), f->num_blocks,
+                         first / 64, f->num_blocks - 1);
+        qf_index_refresh(run_index(f), run_bits_const(f), f->num_blocks,
+                         0, last / 64);
+        update_owner_offsets(f, first, f->num_slots - 1);
+        update_owner_offsets(f, 0, last);
+    }
+    update_block_offset(f, quotient / 64);
+}
+
+/* The preceding run end is normally in this word or its neighbor. Sparse
+ * gaps use the index instead of scanning empty words across the allocation. */
+static uint64_t previous_run_start(const memento_filter_t *f, uint64_t end)
+{
+    const uint64_t *runs = run_bits_const(f);
+    uint64_t block = end / 64;
+    uint64_t word = runs[block] & ((UINT64_C(1) << (end % 64)) - 1);
+    if (word) return block * 64 + 64 - (uint64_t)__builtin_clzll(word);
+    if (!block) return 0;
+    --block;
+    word = runs[block];
+    if (word) return block * 64 + 64 - (uint64_t)__builtin_clzll(word);
+    uint64_t rank = qf_index_prefix(run_index_const(f), block);
+    return rank ? select_run(f, rank) + 1 : 0;
+}
 
 static bool find_run(const memento_filter_t *f, uint64_t q,
                      uint64_t *start, uint64_t *end)
@@ -116,7 +189,7 @@ static bool find_run(const memento_filter_t *f, uint64_t q,
     /* A run ending at physical slot q can belong to an earlier quotient. */
     if (!test_bit(occ_bits_const(f), q)) return false;
     *end = rank_select(f, q);
-    *start = run_start(f, rank_occ(f, q));
+    *start = previous_run_start(f, *end);
     return true;
 }
 
@@ -228,7 +301,7 @@ static bool gap_fits(const memento_filter_t *f, uint64_t position, uint64_t slot
     return false;
 }
 
-static void insert_slot(memento_filter_t *f, uint64_t position, uint64_t value) {
+static uint64_t insert_slot(memento_filter_t *f, uint64_t position, uint64_t value) {
     uint64_t free_slot = position;
     while (!slot_is_free(f, free_slot)) ++free_slot;
     uint64_t *table = slot_table(f), *runs = run_bits(f);
@@ -241,6 +314,7 @@ static void insert_slot(memento_filter_t *f, uint64_t position, uint64_t value) 
     }
     slot_set(table, position, bits, f->slot_mask, value);
     track_phys_occ(f, position);
+    return free_slot;
 }
 
 static memento_filter_err_t create_run(memento_filter_t *f, uint64_t q, uint64_t value) {
@@ -248,11 +322,11 @@ static memento_filter_err_t create_run(memento_filter_t *f, uint64_t q, uint64_t
     uint64_t position = rank ? select_run(f, rank) + 1 : 0;
     if (position < q) position = q;
     if (!gap_fits(f, position, 1)) return MEMENTO_FILTER_ERR_FULL;
-    insert_slot(f, position, value);
+    uint64_t changed_end = insert_slot(f, position, value);
     set_bit(occ_bits(f), q);
     set_bit(run_bits(f), position);
     ++f->count;
-    update_offsets_from(f, q / 64);
+    update_indexes(f, q, position, changed_end);
     return MEMENTO_FILTER_OK;
 }
 
@@ -284,7 +358,11 @@ memento_filter_err_t memento_filter_insert(memento_filter_t *f, uint64_t key) {
             uint64_t insert_at = pos + box.num_slots;
             /* Reserve every encoding slot before changing the endpoints. */
             if (!gap_fits(f, insert_at, extra)) return MEMENTO_FILTER_ERR_FULL;
-            for (uint64_t i = 0; i < extra; ++i) insert_slot(f, insert_at, 0);
+            uint64_t changed_end = end;
+            for (uint64_t i = 0; i < extra; ++i) {
+                uint64_t shifted_end = insert_slot(f, insert_at, 0);
+                if (shifted_end > changed_end) changed_end = shifted_end;
+            }
             if (insert_at == end + 1) {
                 clear_bit(run_bits(f), end);
                 set_bit(run_bits(f), end + extra);
@@ -304,20 +382,20 @@ memento_filter_err_t memento_filter_insert(memento_filter_t *f, uint64_t key) {
                      encode_slot(f, count == 2 ? fp : 0, maximum));
             if (count > 2) encode_length(f, table, pos + 2, count - 2);
             ++f->count;
-            update_offsets_from(f, (q < start ? q : start) / 64);
+            update_indexes(f, q, insert_at < end ? insert_at : end, changed_end);
             return MEMENTO_FILTER_OK;
         }
         if (box.fp > fp) break;
         pos += box.num_slots;
     }
     if (!gap_fits(f, pos, 1)) return MEMENTO_FILTER_ERR_FULL;
-    insert_slot(f, pos, encode_slot(f, fp, mem));
+    uint64_t changed_end = insert_slot(f, pos, encode_slot(f, fp, mem));
     if (pos == end + 1) {
         clear_bit(run_bits(f), end);
         set_bit(run_bits(f), pos);
     }
     ++f->count;
-    update_offsets_from(f, (q < start ? q : start) / 64);
+    update_indexes(f, q, pos < end ? pos : end, changed_end);
     return MEMENTO_FILTER_OK;
 }
 
@@ -420,9 +498,7 @@ static void delete_box_memento(memento_filter_t *f, const keepsake_box_t *box,
     if (occupied) set_bit(runs, last);
     else clear_bit(occ_bits(f), quotient);
     --f->count;
-    uint64_t first_block = run_begin > run_end ? 0 :
-        (quotient < run_begin ? quotient : run_begin) / 64;
-    update_offsets_from(f, first_block);
+    update_indexes(f, quotient, run_begin, run_end);
 }
 
 memento_filter_err_t memento_filter_delete(memento_filter_t *f, uint64_t key) {

@@ -39,8 +39,8 @@
  *   occupieds[nb]               — uint64_t[nb]
  *   runends[nb]                 — uint64_t[nb]
  *   phys_occ[nb]                — uint64_t[nb]
- *   occ_prefix[nb+1]            — uint64_t[nb+1]
- *   run_prefix[nb+1]            — uint64_t[nb+1]
+ *   occ_index[nb+1]             — uint64_t[nb+1] (Fenwick counts)
+ *   run_index[nb+1]             — uint64_t[nb+1] (Fenwick counts)
  *   offsets[nb]                 — uint8_t[nb]  (padded to 8B)
  *   table[slot_words]           — uint64_t[m]  (bit-packed, (F+M) bits/slot)
  */
@@ -88,8 +88,8 @@ typedef enum {
  *   occupieds[nb]                 — uint64_t[nb]
  *   runends[nb]                   — uint64_t[nb]
  *   phys_occ[nb]                  — uint64_t[nb]
- *   occ_prefix[nb+1]              — uint64_t[nb+1]
- *   run_prefix[nb+1]              — uint64_t[nb+1]
+ *   occ_index[nb+1]               — uint64_t[nb+1] (Fenwick counts)
+ *   run_index[nb+1]               — uint64_t[nb+1] (Fenwick counts)
  *   offsets[nb]                   — uint8_t[nb] (padded to 8B)
  *   table[slot_words]             — uint64_t[m]
  *
