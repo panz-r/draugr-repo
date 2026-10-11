@@ -616,7 +616,33 @@ static void test_full_preserves_encoding(void) {
     PASS();
 }
 
+static void test_large_box_endpoint_updates(void) {
+    TEST("large box endpoint updates");
+    for (unsigned reverse = 0; reverse < 2; ++reverse) {
+        memento_filter_t *f = memento_filter_create(2048, 8, 12);
+        assert(f);
+        for (unsigned i = 0; i < 1000; ++i) {
+            unsigned key = reverse ? 999 - i : i;
+            assert(memento_filter_insert(f, key) == MEMENTO_FILTER_OK);
+        }
+        for (unsigned i = 0; i < 1000; ++i) {
+            unsigned key = reverse ? i : 999 - i;
+            assert(memento_filter_delete(f, key) == MEMENTO_FILTER_OK);
+            assert(!memento_filter_point_query(f, key));
+            assert(memento_filter_count(f) == 999 - i);
+            if (i < 999) {
+                assert(memento_filter_point_query(f, reverse ? i + 1 : 0));
+                assert(memento_filter_point_query(f, reverse ? 999 : 998 - i));
+            }
+        }
+        assert(memento_filter_validate(f));
+        memento_filter_destroy(f);
+    }
+    PASS();
+}
+
 int main(void) {
+    test_large_box_endpoint_updates();
     fprintf(stderr, "Memento Filter tests:\n");
     test_full_preserves_encoding();
     test_delete_every_box_position();

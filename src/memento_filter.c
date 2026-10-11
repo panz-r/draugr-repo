@@ -290,7 +290,9 @@ memento_filter_err_t memento_filter_insert(memento_filter_t *f, uint64_t key) {
             uint64_t minimum = lo == 0 ? mem : box.m_min;
             uint64_t maximum = lo == box.mem_count ? mem : box.m_max;
             /* Backward writes preserve every unread old interior record. */
-            for (uint64_t i = count - 2; i > 0; --i) {
+            uint64_t first_changed = length_slots != box.len_slots || lo == 0 ? 1 : lo;
+            if (first_changed > count - 2) first_changed = count - 2;
+            for (uint64_t i = count - 2; i > 0 && i >= first_changed; --i) {
                 uint64_t value = i == lo ? mem : memento_at(f, &box, i > lo ? i - 1 : i);
                 slot_set(table, pos + 1 + length_slots + i, bits, f->slot_mask,
                          encode_slot(f, 0, value));
@@ -382,7 +384,8 @@ static void delete_box_memento(memento_filter_t *f, const keepsake_box_t *box,
         minimum = memento_at(f, box, removed == 0 ? 1 : 0);
         maximum = memento_at(f, box, removed == count ? count - 1 : count);
     }
-    for (uint64_t i = 1; i + 1 < count; ++i) {
+    uint64_t first_changed = length_slots != box->len_slots || removed == 0 ? 1 : removed;
+    for (uint64_t i = first_changed; i + 1 < count; ++i) {
         uint64_t value = memento_at(f, box, i >= removed ? i + 1 : i);
         slot_set(table, (first + 1 + length_slots + i) % ns, bits,
                  f->slot_mask, encode_slot(f, 0, value));
