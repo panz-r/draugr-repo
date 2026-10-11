@@ -19,7 +19,12 @@ struct arena;  /* forward decl — pointer types don't need a full definition */
 #define DRAUGR_ALLOC(ctx, sz) malloc(sz)
 #define DRAUGR_FREE(ctx, ptr, sz) free(ptr)
 #define DRAUGR_REALLOC(ctx, ptr, os, ns) realloc(ptr, ns)
-#define DRAUGR_CALLOC(ctx, n, sz) calloc(n, sz)
+static inline void *draugr_checked_calloc(size_t n, size_t sz) {
+    if (n != 0 && sz > SIZE_MAX / n) return NULL;
+    return calloc(n, sz);
+}
+
+#define DRAUGR_CALLOC(ctx, n, sz) draugr_checked_calloc((n), (sz))
 
 #else
 
@@ -46,9 +51,11 @@ static inline void *DRAUGR_REALLOC(void *ctx, void *ptr,
 }
 
 static inline void *DRAUGR_CALLOC(void *ctx, size_t n, size_t sz) {
+    if (n != 0 && sz > SIZE_MAX / n) return NULL;
+    if (!ctx) return calloc(n, sz);
     size_t total = n * sz;
-    if (ctx && total == 0) total = 1;
-    void *p = ctx ? arena_alloc(ctx, total) : calloc(1, total);
+    if (total == 0) total = 1;
+    void *p = arena_alloc(ctx, total);
     if (p) memset(p, 0, total);
     return p;
 }

@@ -438,6 +438,11 @@ dr_add_test(memento_filter SRCS test_memento_filter.c)
 set_tests_properties(memento_filter PROPERTIES LABELS "filters;unit-fast")
 dr_add_test(bloom_filter SRCS test_bloom_filter.c)
 set_tests_properties(bloom_filter PROPERTIES LABELS "filters;unit-fast")
+dr_add_test(alloc SRCS test_alloc.c)
+dr_add_test(alloc_malloc SRCS test_alloc.c COMPILE_OPTS -DDRAUGR_USE_MALLOC)
+set_tests_properties(alloc alloc_malloc PROPERTIES
+    LABELS "alloc;arena;unit-fast"
+    ENVIRONMENT "ASAN_OPTIONS=allocator_may_return_null=1")
 dr_add_test(rsqf_cqf_compare SRCS test_rsqf_cqf_compare.c)
 set_tests_properties(rsqf_cqf_compare PROPERTIES LABELS "filters;unit-large")
 
