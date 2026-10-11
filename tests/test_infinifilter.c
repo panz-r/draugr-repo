@@ -18,6 +18,38 @@
     return; \
 } while (0)
 
+static void test_unowned_runend(void)
+{
+    TEST("an unowned quotient cannot mutate its neighboring run");
+    const uint64_t owners[] = {0, 31, 63};
+    for (unsigned i = 0; i < sizeof(owners) / sizeof(owners[0]); ++i) {
+        infinifilter_t *f = infinifilter_create(128, 8);
+        assert(f);
+        uint64_t owner = owners[i], absent = owner + 1;
+        assert(infinifilter_insert(f, owner) == INFINIFILTER_OK);
+        assert(infinifilter_insert(f, owner) == INFINIFILTER_OK);
+        size_t bytes = infinifilter_memory_bytes(f);
+        void *before = malloc(bytes);
+        assert(before);
+        memcpy(before, f, bytes);
+        assert(infinifilter_delete(f, absent) == INFINIFILTER_ERR_NOT_FOUND);
+        assert(infinifilter_rejuvenate(f, absent) == INFINIFILTER_ERR_NOT_FOUND);
+        assert(!infinifilter_lookup(f, absent));
+        assert(memcmp(before, f, bytes) == 0);
+        free(before);
+        assert(infinifilter_insert(f, absent) == INFINIFILTER_OK);
+        assert(infinifilter_validate(f));
+        assert(infinifilter_delete(f, absent) == INFINIFILTER_OK);
+        assert(infinifilter_delete(f, owner) == INFINIFILTER_OK);
+        assert(infinifilter_lookup(f, owner));
+        assert(infinifilter_delete(f, owner) == INFINIFILTER_OK);
+        assert(f->count == 0);
+        assert(infinifilter_validate(f));
+        infinifilter_destroy(f);
+    }
+    PASS();
+}
+
 /* ============================================================================
  * Test: create and destroy
  * ============================================================================ */
@@ -1417,6 +1449,7 @@ int main(void)
     test_insert_delete_one();
     test_insert_delete_all();
     test_delete_nonexistent();
+    test_unowned_runend();
 
     test_fingerprint_collision_delete_longest();
 

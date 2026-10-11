@@ -447,6 +447,15 @@ static bool find_run(const infinifilter_t *f, uint64_t q,
     return true;
 }
 
+/* Insertion can use find_run's physical predecessor for a new quotient.
+ * Queries and existing-record mutations require a logical owner. */
+static bool find_owned_run(const infinifilter_t *f, uint64_t quotient,
+                            uint64_t *start, uint64_t *end)
+{
+    return test_bit(occ_bits_const(f), quotient) &&
+           find_run(f, quotient, start, end);
+}
+
 /* ============================================================================
  * Utility
  * ============================================================================ */
@@ -546,7 +555,7 @@ bool infinifilter_lookup(const infinifilter_t *f, uint64_t hash)
     uint64_t query_fp = (hash >> f->quotient_bits) & ((1ULL << fp_bits) - 1);
 
     uint64_t rstart, rend;
-    if (!find_run(f, q, &rstart, &rend))
+    if (!find_owned_run(f, q, &rstart, &rend))
         return false;
 
     const uint64_t *tbl = slot_table_const(f);
@@ -788,7 +797,7 @@ infinifilter_err_t infinifilter_delete(infinifilter_t *f, uint64_t hash)
     uint64_t query_fp = (hash >> f->quotient_bits) & ((1ULL << fp_bits) - 1);
 
     uint64_t rstart, rend;
-    if (!find_run(f, q, &rstart, &rend))
+    if (!find_owned_run(f, q, &rstart, &rend))
         return INFINIFILTER_ERR_NOT_FOUND;
 
     uint64_t *run = run_bits(f);
@@ -1059,7 +1068,7 @@ infinifilter_err_t infinifilter_rejuvenate(infinifilter_t *f, uint64_t hash)
     uint64_t query_fp = (hash >> f->quotient_bits) & ((1ULL << fp_bits) - 1);
 
     uint64_t rstart, rend;
-    if (!find_run(f, q, &rstart, &rend))
+    if (!find_owned_run(f, q, &rstart, &rend))
         return INFINIFILTER_ERR_NOT_FOUND;
 
     uint64_t *tbl = slot_table(f);
