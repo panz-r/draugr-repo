@@ -458,6 +458,14 @@ dr_add_test(memento_filter SRCS test_memento_filter.c)
 set_tests_properties(memento_filter PROPERTIES LABELS "filters;unit-fast")
 dr_add_test(bloom_filter SRCS test_bloom_filter.c)
 set_tests_properties(bloom_filter PROPERTIES LABELS "filters;unit-fast")
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    dr_add_test(bloom_float_bounds NO_DRAUGR SRCS test_bloom_filter.c ../src/bloom_filter.c
+        COMPILE_OPTS -fsanitize=float-cast-overflow -fno-sanitize-recover=float-cast-overflow
+        LINK_OPTS -fsanitize=float-cast-overflow)
+    target_include_directories(test_bloom_float_bounds PRIVATE ../include)
+    target_link_libraries(test_bloom_float_bounds PRIVATE m)
+    set_tests_properties(bloom_float_bounds PROPERTIES LABELS "filters;unit-fast")
+endif()
 dr_add_test(alloc SRCS test_alloc.c)
 dr_add_test(alloc_malloc SRCS test_alloc.c COMPILE_OPTS -DDRAUGR_USE_MALLOC)
 set_tests_properties(alloc alloc_malloc PROPERTIES

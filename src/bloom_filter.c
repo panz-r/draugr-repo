@@ -107,9 +107,13 @@ void bloom_filter_hashes(const void *data, size_t len, size_t num_bits,
  *   m = -n * ln(epsilon) / (ln 2)^2
  * This minimizes space for the target false positive rate. */
 size_t bloom_filter_optimal_bits(size_t expected_items, double target_fpr) {
-    if (expected_items == 0 || target_fpr <= 0.0 || target_fpr >= 1.0) return 0;
+    if (expected_items == 0 || !isfinite(target_fpr) ||
+        target_fpr <= 0.0 || target_fpr >= 1.0) return 0;
     double ln2 = 0.6931471805599453;
-    return (size_t)ceil(-((double)expected_items * log(target_fpr)) / (ln2 * ln2));
+    double bits = ceil(-((double)expected_items * log(target_fpr)) / (ln2 * ln2));
+    /* SIZE_MAX may round upward in double, so exclude that boundary too. */
+    if (!isfinite(bits) || bits >= (double)SIZE_MAX) return 0;
+    return (size_t)bits;
 }
 
 /* Compute the optimal number of hash functions for a given bit array and capacity.
@@ -119,8 +123,9 @@ size_t bloom_filter_optimal_bits(size_t expected_items, double target_fpr) {
 uint8_t bloom_filter_optimal_hashes(size_t num_bits, size_t expected_items) {
     if (expected_items == 0) return 1;
     double k = ((double)num_bits / (double)expected_items) * 0.6931471805599453;
-    uint8_t result = (uint8_t)round(k);
-    return result < 1 ? 1 : (result > 32 ? 32 : result);
+    if (k <= 1.0) return 1;
+    if (k >= 32.0) return 32;
+    return (uint8_t)round(k);
 }
 
 /* High-level constructor: auto-computes optimal parameters from capacity and FPR. */
