@@ -127,6 +127,18 @@ static bool remove_scan_cb(uint32_t val, void *ctx) {
     return true;
 }
 
+static bool cache_region(size_t *total, size_t count, size_t width,
+                         size_t alignment, size_t *offset) {
+    if (count > SIZE_MAX / width || *total > SIZE_MAX - (alignment - 1))
+        return false;
+    size_t start = (*total + alignment - 1) & ~(alignment - 1);
+    size_t bytes = count * width;
+    if (bytes > SIZE_MAX - start) return false;
+    *offset = start;
+    *total = start + bytes;
+    return true;
+}
+
 ht_cache_t *ht_cache_create(const ht_cache_config_t *cfg) {
     return ht_cache_create_with_arena(cfg, NULL);
 }
@@ -151,26 +163,17 @@ ht_cache_t *ht_cache_create_with_arena(const ht_cache_config_t *cfg, struct aren
  c->lru_tail = NONE;
 
  size_t cap = cfg->capacity;
- size_t entries_sz = cap * cfg->entry_size;
- size_t hashes_sz = cap * sizeof(uint64_t);
- size_t live_sz = cap;
- size_t lru_prev_sz = cap * sizeof(uint32_t);
- size_t lru_next_sz = cap * sizeof(uint32_t);
- size_t free_stack_sz = cap * sizeof(uint32_t);
-
- size_t off = 0;
- size_t off_entries = off; off += entries_sz;
- off = (off + 7) & ~(size_t)7;
- size_t off_hashes = off; off += hashes_sz;
- off = (off + 7) & ~(size_t)7;
- size_t off_live = off; off += live_sz;
- off = (off + 3) & ~(size_t)3;
- size_t off_lru_prev = off; off += lru_prev_sz;
- off = (off + 3) & ~(size_t)3;
- size_t off_lru_next = off; off += lru_next_sz;
- off = (off + 3) & ~(size_t)3;
- size_t off_free_stack = off; off += free_stack_sz;
- size_t block_sz = off;
+ size_t block_sz = 0;
+ size_t off_entries, off_hashes, off_live, off_lru_prev, off_lru_next, off_free_stack;
+ if (!cache_region(&block_sz, cap, cfg->entry_size, 1, &off_entries) ||
+     !cache_region(&block_sz, cap, sizeof(uint64_t), 8, &off_hashes) ||
+     !cache_region(&block_sz, cap, 1, 8, &off_live) ||
+     !cache_region(&block_sz, cap, sizeof(uint32_t), 4, &off_lru_prev) ||
+     !cache_region(&block_sz, cap, sizeof(uint32_t), 4, &off_lru_next) ||
+     !cache_region(&block_sz, cap, sizeof(uint32_t), 4, &off_free_stack)) {
+     free(c);
+     return NULL;
+ }
 
  c->cache_block = DRAUGR_CALLOC(alloc, 1, block_sz);
  if (!c->cache_block) { free(c); return NULL; }

@@ -1,4 +1,5 @@
 #include "draugr/ht_cache.h"
+#include "draugr/arena.h"
 #include "draugr/ht_cache_internal.h"
 #include <assert.h>
 #include <limits.h>
@@ -8513,7 +8514,33 @@ static void test_evict_with_missing_bare_entry(void) {
 
 /* ── Main ─────────────────────────────────────────────────────── */
 
+static void test_allocation_overflow(void) {
+    struct arena *arena = arena_create(0);
+    assert(arena);
+    const size_t widths[] = {SIZE_MAX, SIZE_MAX / 2 + 1, SIZE_MAX / 2,
+                             SIZE_MAX / 2 - 7, SIZE_MAX / 2 - 16};
+    ht_cache_config_t config = {.capacity = 2, .hash_fn = test_hash_fn};
+    for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+        config.entry_size = widths[i];
+        assert(ht_cache_create(&config) == NULL);
+        assert(ht_cache_create_with_arena(&config, arena) == NULL);
+    }
+    config.capacity = 1;
+    config.entry_size = SIZE_MAX - 3;
+    assert(ht_cache_create(&config) == NULL);
+    assert(ht_cache_create_with_arena(&config, arena) == NULL);
+    config.entry_size = sizeof(test_entry_t);
+    ht_cache_t *cache = ht_cache_create_with_arena(&config, arena);
+    assert(cache);
+    test_entry_t entry = {.key = 1, .value = 2};
+    assert(ht_cache_put(cache, &entry, sizeof(entry)));
+    assert(ht_cache_get(cache, &entry.key, sizeof(entry.key)));
+    ht_cache_destroy(cache);
+    arena_destroy(arena);
+}
+
 int run_ht_cache_tests(void) {
+    test_allocation_overflow();
     printf("ht_cache tests:\n");
 
     /* Original tests */
