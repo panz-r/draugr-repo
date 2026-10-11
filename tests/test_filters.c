@@ -65,6 +65,10 @@ static void test_vacuum(void) {
         vacuum_filter_delete(vf, (uint64_t)i * 0x9e3779b97f4a7c15ULL);
     for (int i = 1; i < 2000; i += 2)
         assert(vacuum_filter_lookup(vf, (uint64_t)i * 0x9e3779b97f4a7c15ULL));
+    assert(vacuum_filter_reset(vf) == VACUUM_OK);
+    assert(vf->count == 0);
+    for (int i = 0; i < 2000; ++i)
+        assert(!vacuum_filter_lookup(vf, (uint64_t)i * 0x9e3779b97f4a7c15ULL));
     printf("  vacuum: PASS\n");
     vacuum_filter_destroy(vf);
 }
@@ -251,11 +255,8 @@ static void test_set_boundary_readback(void) {
 
 /* ─── Main ───────────────────────────────────────────────────── */
 
-int run_filter_tests(void) {
+int run_vacuum_tests(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-
-    printf("=== Bloom filter ===\n");
-    test_bloom();
 
     printf("\n=== Vacuum filter ===\n");
     test_vacuum();
@@ -271,4 +272,9 @@ int run_filter_tests(void) {
 
     printf("\nfilters PASS\n");
     return 0;
+}
+
+int run_filter_tests(void) {
+    test_bloom();
+    return run_vacuum_tests();
 }

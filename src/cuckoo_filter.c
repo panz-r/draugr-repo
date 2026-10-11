@@ -358,7 +358,7 @@ cuckoo_err_t cuckoo_filter_delete(cuckoo_filter_t *cf, uint64_t hash) {
 
 size_t cuckoo_filter_memory_bytes(const cuckoo_filter_t *cf) {
     if (!cf) return 0;
-    return sizeof(cuckoo_filter_t) + cf->num_sets * CUCKOO_SET_BYTES;
+    return sizeof(cuckoo_filter_t) + (size_t)cf->num_sets * CUCKOO_SET_BYTES;
 }
 
 double cuckoo_filter_estimated_fpr(const cuckoo_filter_t *cf) {

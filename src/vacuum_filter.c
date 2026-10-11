@@ -307,7 +307,7 @@ void vacuum_filter_destroy(vacuum_filter_t *vf)
 vacuum_err_t vacuum_filter_reset(vacuum_filter_t *vf)
 {
     if (!vf) return VACUUM_ERR_INVALID_PARAM;
-    size_t table_bytes = vf->num_sets * VACUUM_SET_BYTES;
+    size_t table_bytes = (size_t)vf->num_sets * VACUUM_SET_BYTES;
     memset((uint64_t *)(vf + 1), 0, table_bytes);
     vf->count = 0;
     return VACUUM_OK;
@@ -490,7 +490,7 @@ vacuum_err_t vacuum_filter_delete(vacuum_filter_t *vf, uint64_t hash)
 size_t vacuum_filter_memory_bytes(const vacuum_filter_t *vf)
 {
     if (!vf) return 0;
-    return sizeof(vacuum_filter_t) + vf->num_sets * VACUUM_SET_BYTES;
+    return sizeof(vacuum_filter_t) + (size_t)vf->num_sets * VACUUM_SET_BYTES;
 }
 
 double vacuum_filter_estimated_fpr(const vacuum_filter_t *vf)

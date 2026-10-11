@@ -19,6 +19,10 @@ int run_amq_tests(void) {
     }
     printf("cuckoo OK\n");
     htc_set_filter(t, NULL);
+    assert(cuckoo_filter_reset(cf) == CUCKOO_OK);
+    assert(cf->count == 0);
+    for (int i = 0; i < 1000; ++i)
+        assert(!cuckoo_filter_lookup(cf, (uint64_t)i * 0x9e3779b97f4a7c15ULL));
     cuckoo_filter_destroy(cf);
     htc_destroy(t);
 

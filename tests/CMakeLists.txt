@@ -434,6 +434,16 @@ register_test_pipeline(arena
 dr_add_test(filter_combined
     SRCS test_filter_combined.c test_filters.c test_cqf.c test_amq.c
 )
+add_test(NAME vacuum_filter COMMAND test_filter_combined --vacuum)
+add_test(NAME amq_filters COMMAND test_filter_combined --amq)
+dr_add_test(filter_large_geometry NO_DRAUGR SRCS
+    test_filter_large_geometry.c ../src/cuckoo_filter.c ../src/vacuum_filter.c
+    # Keep fortified libc wrappers from bypassing the allocation shims.
+    COMPILE_OPTS -U_FORTIFY_SOURCE
+    -Dcalloc=large_filter_test_calloc -Dmemset=large_filter_test_memset)
+target_include_directories(test_filter_large_geometry PRIVATE ../include)
+target_link_libraries(test_filter_large_geometry PRIVATE m)
+set_tests_properties(filter_large_geometry PROPERTIES LABELS "filters;unit-fast")
 add_test(NAME cqf_filter COMMAND test_filter_combined --cqf)
 dr_add_test(quotient_allocation_bounds NO_DRAUGR SRCS
     test_quotient_allocation_bounds.c ../src/cqf_filter.c ../src/memento_filter.c
