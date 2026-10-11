@@ -1,4 +1,5 @@
 #include "draugr/rsqf_filter.h"
+#include "draugr/infinifilter.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -77,11 +78,78 @@ static void check_rsqf(size_t capacity)
     rsqf_filter_destroy(filter);
 }
 
+static void check_infini(size_t capacity)
+{
+    infinifilter_t *filter = infinifilter_create(capacity, 8);
+    assert(filter);
+    enum { KEY_COUNT = 128 };
+    uint64_t keys[KEY_COUNT], counts[KEY_COUNT] = {0};
+    for (unsigned i = 0; i < KEY_COUNT; ++i)
+        keys[i] = ((uint64_t)(i % 7) << filter->quotient_bits) |
+                  ((uint64_t)(i * 37) % filter->num_slots);
+    uint64_t state = 0x87ea8414;
+    for (unsigned step = 0; step < 4000; ++step) {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        unsigned key = (unsigned)(state % KEY_COUNT);
+        if ((state >> 8) % 5 < 3) {
+            infinifilter_err_t status = infinifilter_insert(filter, keys[key]);
+            assert(status == INFINIFILTER_OK || status == INFINIFILTER_ERR_FULL);
+            if (status == INFINIFILTER_OK) ++counts[key];
+        } else {
+            infinifilter_err_t status = infinifilter_delete(filter, keys[key]);
+            assert(status == (counts[key] ? INFINIFILTER_OK : INFINIFILTER_ERR_NOT_FOUND));
+            if (status == INFINIFILTER_OK) --counts[key];
+        }
+        check_metadata(filter + 1, filter->num_blocks, false);
+        uint64_t total = 0;
+        for (unsigned i = 0; i < KEY_COUNT; ++i) {
+            assert(infinifilter_lookup(filter, keys[i]) == (counts[i] != 0));
+            total += counts[i];
+        }
+        assert(filter->count == total);
+    }
+    assert(infinifilter_validate(filter));
+    infinifilter_destroy(filter);
+}
+
+static void check_infini_growth(void)
+{
+    infinifilter_t *filter = infinifilter_create(256, 8);
+    assert(filter);
+    for (uint64_t i = 0; i < 64; ++i)
+        assert(infinifilter_insert(filter, (i << 8) | (i * 3)) == INFINIFILTER_OK);
+    for (unsigned step = 0; step < 2; ++step) {
+        infinifilter_t *grown = infinifilter_expand(filter);
+        assert(grown);
+        filter = grown;
+        assert(filter->count == 64);
+        check_metadata(filter + 1, filter->num_blocks, false);
+        for (uint64_t i = 0; i < 64; ++i)
+            assert(infinifilter_lookup(filter, (i << 8) | (i * 3)));
+        assert(infinifilter_validate(filter));
+    }
+    for (unsigned step = 0; step < 2; ++step) {
+        infinifilter_t *smaller = infinifilter_contract(filter);
+        assert(smaller);
+        filter = smaller;
+        assert(filter->count == 64);
+        check_metadata(filter + 1, filter->num_blocks, false);
+        for (uint64_t i = 0; i < 64; ++i)
+            assert(infinifilter_lookup(filter, (i << 8) | (i * 3)));
+        assert(infinifilter_validate(filter));
+    }
+    infinifilter_destroy(filter);
+}
+
 int main(void)
 {
     check_rsqf(64);
     check_rsqf(256);
     check_rsqf(4096);
+    check_infini(64);
+    check_infini(256);
+    check_infini(4096);
+    check_infini_growth();
     puts("Quotient mutation indexes: passed");
     return 0;
 }

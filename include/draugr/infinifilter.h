@@ -38,8 +38,8 @@
  *   occupieds[n]              — uint64_t[n]  (n = num_blocks)
  *   runends[n]                — uint64_t[n]
  *   phys_occ[n]               — uint64_t[n]
- *   occ_prefix[n+1]           — uint64_t[n+1]
- *   run_prefix[n+1]           — uint64_t[n+1]
+ *   occ_index[n+1]            — uint64_t[n+1] (Fenwick counts)
+ *   run_index[n+1]            — uint64_t[n+1] (Fenwick counts)
  *   offsets[n]                — uint8_t[n]   (padded to 8B)
  *   table[slot_words]         — uint64_t[m]  (bit-packed, F+1 bits/slot)
  *
@@ -89,8 +89,8 @@ typedef enum {
  *   occupieds[nb]               — uint64_t[nb]
  *   runends[nb]                 — uint64_t[nb]
  *   phys_occ[nb]                — uint64_t[nb]
- *   occ_prefix[nb+1]            — uint64_t[nb+1]
- *   run_prefix[nb+1]            — uint64_t[nb+1]
+ *   occ_index[nb+1]             — uint64_t[nb+1] (Fenwick counts)
+ *   run_index[nb+1]             — uint64_t[nb+1] (Fenwick counts)
  *   offsets[nb]                 — uint8_t[nb] (padded to 8B)
  *   table[slot_words]           — uint64_t[m]
  *
@@ -137,7 +137,7 @@ infinifilter_err_t infinifilter_reset(infinifilter_t *filt);
  * Core operations
  *
  * All operations take a uint64_t hash.  The filter splits the hash into
- * quotient (high bits) and fingerprint (low bits).  The fingerprint width
+ * quotient (low bits) and fingerprint (following bits).  The fingerprint width
  * is initial_fp_bits regardless of expansion count; lookup compares only
  * the lower (F - age) bits against the stored suffix.
  * ============================================================================ */

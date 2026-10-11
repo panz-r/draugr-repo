@@ -5,7 +5,8 @@
  * Dayan, Bercea, Reviriego, and Pagh. SIGMOD 2023.
  *
  * Built on Rank-and-Select Quotient Filter principles:
- *   - 64-slot blocks with occupieds + runends + phys_occ + prefix sums + offsets
+ *   - 64-slot blocks with occupieds, runends, physical occupancy, rank indexes,
+ *     and displacement offsets
  *   - Circular slot array (wraparound clusters supported)
  *   - Variable-length fingerprints: each slot stores F+1 bits where
  *     F = initial_fp_bits.  Layout: [unary_age_counter | fingerprint_suffix].
@@ -15,6 +16,7 @@
  */
 
 #include "draugr/infinifilter.h"
+#include "qf_block_index.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -98,26 +100,14 @@ static inline uint64_t if_decode_fp_suffix(uint64_t value, uint8_t F, unsigned a
     return value & ((1ULL << (F - age)) - 1);
 }
 
-/* Decode the full original F-bit fingerprint from the slot value and the age,
- * given the original full F-bit fingerprint.  Actually, from the suffix we only
- * have the upper (F-age) bits.  The lower 'age' bits were sacrificed during
- * expansions.  The caller must provide those sacrificed bits if known, or
- * reconstruct them from the slot address for reinsertion. */
-static inline uint64_t if_decode_orig_fp(uint64_t fp_suffix, uint8_t F,
-                                          unsigned age, uint64_t sacrificed_bits)
-{
-    if (age >= F) return 0;
-    return (fp_suffix << age) | (sacrificed_bits & ((1ULL << age) - 1));
-}
-
 /* ============================================================================
  * Memory layout helpers (single allocation):
  *   infinifilter_t
  *   occupieds[nb]       — uint64_t[nb]
  *   runends[nb]         — uint64_t[nb]
  *   phys_occ[nb]        — uint64_t[nb]
- *   occ_prefix[nb+1]    — uint64_t[nb+1]
- *   run_prefix[nb+1]    — uint64_t[nb+1]
+ *   occ_index[nb+1]     — uint64_t[nb+1]
+ *   run_index[nb+1]     — uint64_t[nb+1]
  *   offsets[nb]         — uint8_t[nb]
  *   table[slot_words]   — uint64_t[m]
  *
@@ -159,29 +149,29 @@ static inline const uint64_t *phys_occ_bits_const(const infinifilter_t *f)
 {
     return (const uint64_t *)(f + 1) + 2 * f->num_blocks;
 }
-static inline uint64_t *occ_prefix(infinifilter_t *f)
+static inline uint64_t *occ_index(infinifilter_t *f)
 {
     return (uint64_t *)(f + 1) + 3 * f->num_blocks;
 }
-static inline const uint64_t *occ_prefix_const(const infinifilter_t *f)
+static inline const uint64_t *occ_index_const(const infinifilter_t *f)
 {
     return (const uint64_t *)(f + 1) + 3 * f->num_blocks;
 }
-static inline uint64_t *run_prefix(infinifilter_t *f)
+static inline uint64_t *run_index(infinifilter_t *f)
 {
-    return occ_prefix(f) + (f->num_blocks + 1);
+    return occ_index(f) + (f->num_blocks + 1);
 }
-static inline const uint64_t *run_prefix_const(const infinifilter_t *f)
+static inline const uint64_t *run_index_const(const infinifilter_t *f)
 {
-    return occ_prefix_const(f) + (f->num_blocks + 1);
+    return occ_index_const(f) + (f->num_blocks + 1);
 }
 static inline uint8_t *off_array(infinifilter_t *f)
 {
-    return (uint8_t *)(run_prefix(f) + (f->num_blocks + 1));
+    return (uint8_t *)(run_index(f) + (f->num_blocks + 1));
 }
 static inline const uint8_t *off_array_const(const infinifilter_t *f)
 {
-    return (const uint8_t *)(run_prefix_const(f) + (f->num_blocks + 1));
+    return (const uint8_t *)(run_index_const(f) + (f->num_blocks + 1));
 }
 static inline uint64_t meta_size(const infinifilter_t *f)
 {
@@ -248,40 +238,23 @@ static inline void clear_bit(uint64_t *bv, uint64_t pos)
 }
 
 /* ============================================================================
- * Rank/select using prefix-sum arrays (same as RSQF).
- *
- * rank_occ:  O(1) — block prefix + within-word rank64.
- * select_run: O(log nblocks) — binary search on run prefix, then select64.
+ * Fenwick counts support rank/select without rebuilding an array suffix
+ * after each mutation. The index arrays retain their original footprint.
  * ============================================================================ */
 
 static uint64_t rank_occ(const infinifilter_t *f, uint64_t pos)
 {
-    uint64_t block = pos / 64;
-    uint64_t off = pos % 64;
-    const uint64_t *op = occ_prefix_const(f);
-    const uint64_t *occ = occ_bits_const(f);
-    return op[block] + rank64(occ[block], off);
+    return qf_index_rank(occ_index_const(f), occ_bits_const(f), pos);
 }
 
 static uint64_t select_run(const infinifilter_t *f, uint64_t k)
 {
     if (k == 0) return 0;
-    const uint64_t *rp = run_prefix_const(f);
-    const uint64_t *run = run_bits_const(f);
-    uint64_t nb = f->num_blocks;
-    if (k > rp[nb]) return f->num_slots - 1;
-    uint64_t lo = 0, hi = nb;
-    while (lo < hi) {
-        uint64_t mid = lo + (hi - lo) / 2;
-        if (rp[mid] >= k) hi = mid; else lo = mid + 1;
-    }
-    uint64_t block = lo - 1;
-    return block * 64 + select64(run[block], k - rp[block]);
+    const uint64_t *index = run_index_const(f);
+    if (k > index[f->num_blocks]) return f->num_slots - 1;
+    uint64_t block = qf_index_select(index, f->num_blocks, &k);
+    return block * 64 + select64(run_bits_const(f)[block], k);
 }
-
-/* ============================================================================
- * Offset-guided rank-select — O(1) runend lookup for an occupied quotient.
- * ============================================================================ */
 
 static uint64_t rank_select(const infinifilter_t *f, uint64_t q)
 {
@@ -298,9 +271,7 @@ static uint64_t rank_select(const infinifilter_t *f, uint64_t q)
     if (q == base)
         return anchor;
 
-    uint64_t rk_base = (base > 0) ? rank_occ(f, base - 1) : 0;
-    uint64_t rk_qm1 = rank_occ(f, q - 1);
-    uint64_t d = rk_qm1 - rk_base;
+    uint64_t d = rank64(occ_bits_const(f)[b], q - base - 1);
 
     if (d == 0)
         return anchor;
@@ -370,37 +341,72 @@ static void move_slot_right(infinifilter_t *f, uint64_t dst, uint64_t src)
 }
 
 /* ============================================================================
- * Update offsets and prefix sums
+ * Update bitmap indexes and logical-owner offsets
  * ============================================================================ */
 
-static void update_offsets_from(infinifilter_t *f, uint64_t first_block)
+static void update_block_offset(infinifilter_t *f, uint64_t block)
 {
-    const uint64_t *occ = occ_bits_const(f);
-    const uint64_t *run = run_bits_const(f);
-    uint8_t *off = off_array(f);
-    uint64_t *occ_p = occ_prefix(f);
-    uint64_t *run_p = run_prefix(f);
-    uint64_t nb = f->num_blocks;
+    uint64_t offset = 0;
+    if (occ_bits_const(f)[block]) {
+        uint64_t rank = qf_index_prefix(occ_index_const(f), block) + 1;
+        uint64_t end = select_run(f, rank);
+        uint64_t base = block * 64;
+        offset = end < base ? 0 : end - base;
+    }
+    off_array(f)[block] = (uint8_t)(offset > 254 ? 255 : offset);
+}
 
-    if (first_block == 0) {
-        occ_p[0] = 0;
-        run_p[0] = 0;
+/* Physical run-end movement invalidates offsets of the corresponding logical
+ * owners, which can precede the changed physical words. Skip empty owner words
+ * through the occupied index rather than scanning the allocation. */
+static void update_owner_offsets(infinifilter_t *f, uint64_t first, uint64_t last)
+{
+    uint64_t rank = first
+        ? qf_index_rank(run_index_const(f), run_bits_const(f), first - 1) + 1
+        : 1;
+    uint64_t end_rank = qf_index_rank(run_index_const(f), run_bits_const(f), last);
+    while (rank <= end_rank) {
+        uint64_t local_rank = rank;
+        uint64_t block = qf_index_select(occ_index_const(f), f->num_blocks, &local_rank);
+        update_block_offset(f, block);
+        rank = qf_index_prefix(occ_index_const(f), block + 1) + 1;
     }
-    for (uint64_t b = first_block; b < nb; b++) {
-        occ_p[b + 1] = occ_p[b] + __builtin_popcountll(occ[b]);
-        run_p[b + 1] = run_p[b] + __builtin_popcountll(run[b]);
-    }
+}
 
-    for (uint64_t b = first_block; b < nb; b++) {
-        uint64_t blk_start = b * INFINIFILTER_SLOTS_PER_BLOCK;
-        uint64_t o = 0;
-        if (occ_p[b + 1] > occ_p[b]) {
-            uint64_t end = select_run(f, occ_p[b] + 1);
-            if (end > blk_start)
-                o = end - blk_start;
-        }
-        off[b] = (uint8_t)(o > 254 ? 255 : o);
+static void update_indexes(infinifilter_t *f, uint64_t quotient,
+                           uint64_t first, uint64_t last)
+{
+    if (f->num_blocks == 1) {
+        uint64_t occupied = occ_bits_const(f)[0], runs = run_bits_const(f)[0];
+        occ_index(f)[1] = (uint64_t)__builtin_popcountll(occupied);
+        run_index(f)[1] = (uint64_t)__builtin_popcountll(runs);
+        assert(!occupied || runs);
+        off_array(f)[0] = occupied ? (uint8_t)__builtin_ctzll(runs) : 0;
+        return;
     }
+    qf_index_refresh(occ_index(f), occ_bits_const(f), f->num_blocks,
+                     quotient / 64, quotient / 64);
+    if (first <= last) {
+        qf_index_refresh(run_index(f), run_bits_const(f), f->num_blocks,
+                         first / 64, last / 64);
+        update_owner_offsets(f, first, last);
+    } else {
+        qf_index_refresh(run_index(f), run_bits_const(f), f->num_blocks,
+                         first / 64, f->num_blocks - 1);
+        qf_index_refresh(run_index(f), run_bits_const(f), f->num_blocks,
+                         0, last / 64);
+        update_owner_offsets(f, first, f->num_slots - 1);
+        update_owner_offsets(f, 0, last);
+    }
+    update_block_offset(f, quotient / 64);
+}
+
+static void rebuild_indexes_and_offsets(infinifilter_t *f)
+{
+    qf_index_build(occ_index(f), occ_bits_const(f), f->num_blocks);
+    qf_index_build(run_index(f), run_bits_const(f), f->num_blocks);
+    for (uint64_t block = 0; block < f->num_blocks; ++block)
+        update_block_offset(f, block);
 }
 
 static uint64_t run_start(const infinifilter_t *f, uint64_t k)
@@ -424,6 +430,22 @@ static uint64_t run_start(const infinifilter_t *f, uint64_t k)
  * Find run for quotient q
  * ============================================================================ */
 
+/* The preceding run end is normally in this word or its neighbor. Sparse
+ * gaps use the index instead of scanning empty words across the allocation. */
+static uint64_t previous_run_start(const infinifilter_t *f, uint64_t end)
+{
+    const uint64_t *runs = run_bits_const(f);
+    uint64_t block = end / 64;
+    uint64_t word = runs[block] & ((UINT64_C(1) << (end % 64)) - 1);
+    if (word) return block * 64 + 64 - (uint64_t)__builtin_clzll(word);
+    if (!block) return run_start(f, 1);
+    --block;
+    word = runs[block];
+    if (word) return block * 64 + 64 - (uint64_t)__builtin_clzll(word);
+    uint64_t rank = qf_index_prefix(run_index_const(f), block);
+    return rank ? select_run(f, rank) + 1 : run_start(f, 1);
+}
+
 static bool find_run(const infinifilter_t *f, uint64_t q,
                      uint64_t *start, uint64_t *end)
 {
@@ -443,7 +465,7 @@ static bool find_run(const infinifilter_t *f, uint64_t q,
     }
 
     *end = rank_select(f, q);
-    *start = run_start(f, rank_occ(f, q));
+    *start = previous_run_start(f, *end);
     return true;
 }
 
@@ -620,7 +642,7 @@ static infinifilter_err_t do_insert_encoded(infinifilter_t *f,
         set_bit(occ, q);
         set_bit(run, position);
         ++f->count;
-        update_offsets_from(f, q / INFINIFILTER_SLOTS_PER_BLOCK);
+        update_indexes(f, q, position, free_slot);
         return INFINIFILTER_OK;
     }
 
@@ -658,7 +680,7 @@ static infinifilter_err_t do_insert_encoded(infinifilter_t *f,
         set_bit(run, s);
         set_bit(occ, q);
         f->count++;
-        update_offsets_from(f, (q < s ? q : s) / INFINIFILTER_SLOTS_PER_BLOCK);
+        update_indexes(f, q, rend, n);
         return INFINIFILTER_OK;
     }
 
@@ -691,11 +713,7 @@ static infinifilter_err_t do_insert_encoded(infinifilter_t *f,
     set_bit(run, s);
     set_bit(occ, q);
     f->count++;
-    {
-        uint64_t fb = (s > n) ? 0
-            : ((q < s ? q : s) / INFINIFILTER_SLOTS_PER_BLOCK);
-        update_offsets_from(f, fb);
-    }
+    update_indexes(f, q, rend, n);
     return INFINIFILTER_OK;
 }
 
@@ -825,11 +843,7 @@ infinifilter_err_t infinifilter_delete(infinifilter_t *f, uint64_t hash)
         set_bit(run, last_occupied);
     }
     f->count--;
-    {
-        uint64_t fb = (rstart > rend) ? 0
-            : ((q < rstart ? q : rstart) / INFINIFILTER_SLOTS_PER_BLOCK);
-        update_offsets_from(f, fb);
-    }
+    update_indexes(f, q, rstart, rend);
     return INFINIFILTER_OK;
 }
 
@@ -909,8 +923,8 @@ infinifilter_t *infinifilter_expand(infinifilter_t *f)
         }
     }
 
-    /* Rebuild offsets and prefix sums */
-    update_offsets_from(new_f, 0);
+    /* Rebuild bitmap indexes and offsets */
+    rebuild_indexes_and_offsets(new_f);
 
     /* Validate the new filter */
     assert(infinifilter_validate(new_f) && "expand: new filter invalid");
