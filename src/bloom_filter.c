@@ -15,11 +15,10 @@
  *   proved this retains the same asymptotic false positive behavior as fully
  *   independent hashes, cutting hash computation from O(k) to O(1).
  *
- * Base hash selection (dual FNV-1a):
- *   We use two independent FNV-1a instances with different seeds. FNV-1a is
- *   fast, has no external dependencies, and provides sufficient mixing for
- *   Bloom filter purposes. The two different seeds ensure h1 and h2 are
- *   statistically independent.
+ * Base hash selection:
+ *   Two seeded byte hashes are avalanche-mixed before double hashing. Raw
+ *   FNV low bits are correlated; an odd step avoids restricting probes to
+ *   one parity class when the bit count is a power of two.
  *
  * Bit storage (uint64_t array):
  *   The bit array is stored as uint64_t words. This aligns to 8-byte
@@ -51,31 +50,35 @@
 /* ============================================================================
  * Hash functions
  *
- * Two independent FNV-1a hashes serve as the base for the Kirsch-Mitzenmacher
- * derivation. Each uses a different seed so the outputs are uncorrelated.
+ * Mix high bits into low bits before reducing the base hashes to bit indices.
  * ============================================================================ */
+
+static uint64_t avalanche_hash(uint64_t hash) {
+    hash ^= hash >> 30;
+    hash *= UINT64_C(0xbf58476d1ce4e5b9);
+    hash ^= hash >> 27;
+    hash *= UINT64_C(0x94d049bb133111eb);
+    return hash ^ (hash >> 31);
+}
 
 static void double_hash(const void *data, size_t len, uint64_t *h1, uint64_t *h2) {
     const uint8_t *bytes = (const uint8_t *)data;
 
-    /* First hash: standard FNV-1a with the canonical offset basis */
+    /* Byte hashes use separate seeds and multipliers. */
     uint64_t hash1 = BLOOM_FNV_OFFSET_BASIS;
     for (size_t i = 0; i < len; i++) {
         hash1 ^= bytes[i];
         hash1 *= BLOOM_FNV_PRIME;
     }
 
-    /* Second hash: FNV-1a with a perturbed seed to ensure independence from h1.
-     * The multiplier 0x00000100000001B3 is the 64-bit FNV prime; the seed
-     * 0xcbf29ce484222325 ^ 0xdeadbeef differs from the standard offset basis. */
     uint64_t hash2 = 0xcbf29ce484222325ULL ^ 0xdeadbeef;
     for (size_t i = 0; i < len; i++) {
         hash2 ^= bytes[i];
         hash2 *= 0x00000100000001B3ULL;
     }
 
-    *h1 = hash1;
-    *h2 = hash2;
+    *h1 = avalanche_hash(hash1);
+    *h2 = avalanche_hash(hash2) | UINT64_C(1);
 }
 
 /* Public helper: compute all k probe positions for an item.

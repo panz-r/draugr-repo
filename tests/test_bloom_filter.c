@@ -3,6 +3,50 @@
 #include <stdint.h>
 #include <float.h>
 #include <math.h>
+#include <stdio.h>
+
+static uint64_t test_key(uint64_t value) {
+    value ^= value >> 30;
+    value *= UINT64_C(0xbf58476d1ce4e5b9);
+    value ^= value >> 27;
+    value *= UINT64_C(0x94d049bb133111eb);
+    return value ^ (value >> 31);
+}
+
+static void test_false_positive_rate(void) {
+    const size_t bits[] = {1048576, 958506, 958507};
+    const size_t count = 100000, queries = 1000000;
+    for (size_t geometry = 0; geometry < sizeof(bits) / sizeof(bits[0]); ++geometry) {
+        for (unsigned seed = 0; seed < 3; ++seed) {
+            bloom_filter_t *f = bloom_filter_create_raw(bits[geometry], 7);
+            assert(f);
+            uint64_t offset = (uint64_t)seed * 2000000;
+            for (size_t i = 0; i < count; ++i) {
+                uint64_t key = test_key(offset + i);
+                bloom_filter_insert(f, &key, sizeof(key));
+            }
+            for (size_t i = 0; i < count; ++i) {
+                uint64_t key = test_key(offset + i);
+                assert(bloom_filter_lookup(f, &key, sizeof(key)));
+                size_t positions[7];
+                bloom_filter_hashes(&key, sizeof(key), f->num_bits, 7, positions);
+                for (unsigned j = 0; j < 7; ++j)
+                    assert(f->bits[positions[j] / 64] & (UINT64_C(1) << (positions[j] % 64)));
+            }
+            size_t hits = 0;
+            for (size_t i = count; i < count + queries; ++i) {
+                uint64_t key = test_key(offset + i);
+                hits += bloom_filter_lookup(f, &key, sizeof(key));
+            }
+            double observed = (double)hits / queries;
+            double estimated = bloom_filter_estimated_fpr(f);
+            fprintf(stderr, "bits=%zu seed=%u FPR=%.6f estimate=%.6f\n",
+                    bits[geometry], seed, observed, estimated);
+            assert(observed <= 1.25 * estimated + 0.0005);
+            bloom_filter_destroy(f);
+        }
+    }
+}
 
 static void test_storage_bounds(void) {
     for (size_t delta = 0; delta < 63; ++delta)
@@ -48,5 +92,6 @@ static void test_sizing_bounds(void) {
 int main(void) {
     test_storage_bounds();
     test_sizing_bounds();
+    test_false_positive_rate();
     return 0;
 }
