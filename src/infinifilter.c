@@ -601,81 +601,26 @@ static infinifilter_err_t do_insert_encoded(infinifilter_t *f,
     uint64_t mask = f->slot_mask;
 
     uint64_t rend, rstart;
-    bool has_run = find_run(f, q, &rstart, &rend);
+    bool has_run = find_owned_run(f, q, &rstart, &rend);
 
     if (!has_run) {
-        if (slot_is_free(f, q)) {
-            if_slot_set(tbl, q, sb, mask, slot_val);
-            track_phys_occ(f, q);
-            set_bit(occ, q);
-            set_bit(run, q);
-            f->count++;
-            update_offsets_from(f, q / INFINIFILTER_SLOTS_PER_BLOCK);
-            return INFINIFILTER_OK;
-        }
-
-        uint64_t ns = f->num_slots;
-        uint64_t rk = rank_occ(f, q);
-        uint64_t s = (rk > 0) ? select_run(f, rk) : 0;
-        uint64_t ins_pos = (rk > 0) ? (s + 1) % ns : 0;
-
-        if (rk > 0 && ins_pos == 0)
-            return INFINIFILTER_ERR_FULL;
-
-        uint64_t cluster_end = q;
-        {
-            uint64_t steps = 0;
-            while (steps < ns) {
-                uint64_t next = (cluster_end + 1) % ns;
-                if (slot_is_free(f, next))
-                    break;
-                cluster_end = next;
-                steps++;
-            }
-            if (steps >= ns)
-                return INFINIFILTER_ERR_FULL;
-        }
-
-        uint64_t scan_start = (cluster_end + 1) % ns;
-        uint64_t n = scan_start;
-        {
-            uint64_t pos = scan_start;
-            while (pos < ns && !slot_is_free(f, pos)) pos++;
-            if (pos >= ns) {
-                pos = 0;
-                while (pos < scan_start && !slot_is_free(f, pos)) pos++;
-                if (pos >= scan_start) return INFINIFILTER_ERR_FULL;
-            }
-            n = pos;
-        }
-
-        if (n > ins_pos) {
-            for (uint64_t i = n; i > ins_pos; i--)
-                move_slot_right(f, i, i - 1);
-        } else if (ins_pos > n) {
-            if (test_bit(run, ns - 1))
-                return INFINIFILTER_ERR_FULL;
-            uint64_t last_val = if_slot_get(tbl, ns - 1, sb, mask);
-            bool last_run_bit = test_bit(run, ns - 1);
-            for (uint64_t i = ns - 1; i > ins_pos; i--)
-                move_slot_right(f, i, i - 1);
-            for (uint64_t i = n; i > 0; i--)
-                move_slot_right(f, i, i - 1);
-            if_slot_set(tbl, 0, sb, mask, last_val);
-            track_phys_occ(f, 0);
-            if (last_run_bit) set_bit(run, 0); else clear_bit(run, 0);
-        }
-
-        if_slot_set(tbl, ins_pos, sb, mask, slot_val);
-        track_phys_occ(f, ins_pos);
+        uint64_t rank = rank_occ(f, q);
+        uint64_t position = rank ? select_run(f, rank) + 1 : q;
+        if (position < q) position = q;
+        /* A deletion can leave a free slot before an earlier owner's run.
+         * Physical run ends must stay in logical quotient order. */
+        uint64_t free_slot = position;
+        while (free_slot < f->num_slots && !slot_is_free(f, free_slot))
+            ++free_slot;
+        if (free_slot == f->num_slots) return INFINIFILTER_ERR_FULL;
+        for (uint64_t slot = free_slot; slot > position; --slot)
+            move_slot_right(f, slot, slot - 1);
+        if_slot_set(tbl, position, sb, mask, slot_val);
+        track_phys_occ(f, position);
         set_bit(occ, q);
-        set_bit(run, ins_pos);
-        f->count++;
-        {
-            uint64_t fb = (ins_pos > n) ? 0
-                : ((q < ins_pos ? q : ins_pos) / INFINIFILTER_SLOTS_PER_BLOCK);
-            update_offsets_from(f, fb);
-        }
+        set_bit(run, position);
+        ++f->count;
+        update_offsets_from(f, q / INFINIFILTER_SLOTS_PER_BLOCK);
         return INFINIFILTER_OK;
     }
 

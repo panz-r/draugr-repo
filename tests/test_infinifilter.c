@@ -50,6 +50,32 @@ static void test_unowned_runend(void)
     PASS();
 }
 
+static void test_new_owner_after_gap(void)
+{
+    TEST("new owner follows the preceding run across a deletion gap");
+    infinifilter_t *f = infinifilter_create(64, 8);
+    assert(f);
+    for (unsigned i = 0; i < 3; ++i)
+        assert(infinifilter_insert(f, 0) == INFINIFILTER_OK);
+    assert(infinifilter_insert(f, 1) == INFINIFILTER_OK);
+    assert(infinifilter_insert(f, 2) == INFINIFILTER_OK);
+    assert(infinifilter_delete(f, 1) == INFINIFILTER_OK);
+    /* Slot 3 is now free, but quotient 2's displaced run still ends at 4.
+     * Quotient 3 must follow that run rather than filling the earlier hole. */
+    uint64_t new_key = (UINT64_C(1) << f->quotient_bits) | 3;
+    assert(infinifilter_insert(f, new_key) == INFINIFILTER_OK);
+    assert(infinifilter_lookup(f, new_key));
+    assert(infinifilter_lookup(f, 2));
+    assert(infinifilter_validate(f));
+    assert(infinifilter_delete(f, new_key) == INFINIFILTER_OK);
+    assert(infinifilter_delete(f, 2) == INFINIFILTER_OK);
+    for (unsigned i = 0; i < 3; ++i)
+        assert(infinifilter_delete(f, 0) == INFINIFILTER_OK);
+    assert(f->count == 0);
+    infinifilter_destroy(f);
+    PASS();
+}
+
 /* ============================================================================
  * Test: create and destroy
  * ============================================================================ */
@@ -1450,6 +1476,7 @@ int main(void)
     test_insert_delete_all();
     test_delete_nonexistent();
     test_unowned_runend();
+    test_new_owner_after_gap();
 
     test_fingerprint_collision_delete_longest();
 
