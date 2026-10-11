@@ -21,8 +21,8 @@ int main(void)
     __CPROVER_assert(occ_bits(rf) == base, "occupied quotients");
     __CPROVER_assert(run_bits(rf) == base + blocks, "run ends");
     __CPROVER_assert(phys_occ_bits(rf) == base + 2 * blocks, "physical occupancy");
-    __CPROVER_assert(occ_prefix(rf) == base + 3 * blocks, "occupied index");
-    __CPROVER_assert(run_prefix(rf) == base + 4 * blocks + 1, "run-end index");
+    __CPROVER_assert(occ_index(rf) == base + 3 * blocks, "occupied index");
+    __CPROVER_assert(run_index(rf) == base + 4 * blocks + 1, "run-end index");
     __CPROVER_assert(off_array(rf) == (uint8_t *)(base + offset_word), "offsets");
     __CPROVER_assert(rem_table(rf) == base + table_word, "aligned remainders");
     __CPROVER_assert(__CPROVER_OBJECT_SIZE(rf) ==

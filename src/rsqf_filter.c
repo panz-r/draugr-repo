@@ -8,14 +8,15 @@
  * Additional implementation details from:
  *   Bungeroth. "Implementation of a Rank and Select Based Quotient Filter." 2018.
  *
- *   - 64-slot blocks with occupieds + runends + phys_occ + prefix sums + offsets
- *   - ~5.125 bits/slot metadata overhead with prefix arrays
+ *   - 64-slot blocks with occupieds + runends + phys_occ + population indexes + offsets
+ *   - ~5.125 bits/slot metadata overhead with bitmap indexes
  *   - Runs in quotient order with new remainders appended to each run
- *   - Rank: O(1) via occ prefix sums
- *   - Select: O(log num_blocks) via binary search on run prefix sums
+ *   - Rank: O(log num_blocks) via the occupied index
+ *   - Select: O(log num_blocks) via the run-end index
  */
 
 #include "draugr/rsqf_filter.h"
+#include "qf_block_index.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -58,8 +59,8 @@ static inline uint64_t select64(uint64_t word, uint64_t k)
  *   occupieds[nb]       — uint64_t[nb]
  *   runends[nb]        — uint64_t[nb]
  *   phys_occ[nb]       — uint64_t[nb]  (physical occupancy for rem=0 support)
- *   occ_prefix[nb+1]   — uint64_t[nb+1]  (block-level prefix sums of occ)
- *   run_prefix[nb+1]   — uint64_t[nb+1]  (block-level prefix sums of run)
+ *   occ_index[nb+1]   — uint64_t[nb+1]  (Fenwick counts of occupied quotients)
+ *   run_index[nb+1]   — uint64_t[nb+1]  (Fenwick counts of run ends)
  *   offsets[nb]        — uint8_t[nb]   (padded to 8B for rem_table alignment)
  *   rem_table[]        — uint64_t[(rbits*slots+63)/64]
  * Metadata: ~5.125 bits/slot = (64+64+64+64+64+8)/64 + 2*64/(nb*64)
@@ -89,29 +90,29 @@ static inline const uint64_t *phys_occ_bits_const(const rsqf_filter_t *rf)
 {
     return (const uint64_t *)(rf + 1) + 2 * rf->num_blocks;
 }
-static inline uint64_t *occ_prefix(rsqf_filter_t *rf)
+static inline uint64_t *occ_index(rsqf_filter_t *rf)
 {
     return (uint64_t *)(rf + 1) + 3 * rf->num_blocks;
 }
-static inline const uint64_t *occ_prefix_const(const rsqf_filter_t *rf)
+static inline const uint64_t *occ_index_const(const rsqf_filter_t *rf)
 {
     return (const uint64_t *)(rf + 1) + 3 * rf->num_blocks;
 }
-static inline uint64_t *run_prefix(rsqf_filter_t *rf)
+static inline uint64_t *run_index(rsqf_filter_t *rf)
 {
-    return occ_prefix(rf) + (rf->num_blocks + 1);
+    return occ_index(rf) + (rf->num_blocks + 1);
 }
-static inline const uint64_t *run_prefix_const(const rsqf_filter_t *rf)
+static inline const uint64_t *run_index_const(const rsqf_filter_t *rf)
 {
-    return occ_prefix_const(rf) + (rf->num_blocks + 1);
+    return occ_index_const(rf) + (rf->num_blocks + 1);
 }
 static inline uint8_t *off_array(rsqf_filter_t *rf)
 {
-    return (uint8_t *)(run_prefix(rf) + (rf->num_blocks + 1));
+    return (uint8_t *)(run_index(rf) + (rf->num_blocks + 1));
 }
 static inline const uint8_t *off_array_const(const rsqf_filter_t *rf)
 {
-    return (const uint8_t *)(run_prefix_const(rf) + (rf->num_blocks + 1));
+    return (const uint8_t *)(run_index_const(rf) + (rf->num_blocks + 1));
 }
 static inline uint64_t meta_size(const rsqf_filter_t *rf)
 {
@@ -176,72 +177,49 @@ static inline void rem_set(uint64_t *tbl, uint64_t idx, uint8_t rbits,
 }
 
 /* ============================================================================
- * Rank/select using prefix-sum arrays (canonical RSQF approach).
- *
- * rank_occ(rf, pos):   O(1) — block prefix + within-word rank64.
- * select_run(rf, k):   O(log nblocks) — binary search on run prefix,
- *                       then select64 within the block.
+ * Bitmap rank/select. The two indexes replace flat prefix sums without
+ * increasing allocation size; mutations update only changed bitmap words.
  * ============================================================================ */
 
 static uint64_t rank_occ(const rsqf_filter_t *rf, uint64_t pos)
 {
-    uint64_t block = pos / 64;
-    uint64_t off = pos % 64;
-    const uint64_t *op = occ_prefix_const(rf);
-    const uint64_t *occ = occ_bits_const(rf);
-    return op[block] + rank64(occ[block], off);
+    return qf_index_rank(occ_index_const(rf), occ_bits_const(rf), pos);
 }
 
 static uint64_t select_run(const rsqf_filter_t *rf, uint64_t k)
 {
     /* k=0: no runend to select. Return 0 as sentinel. */
     if (k == 0) return 0;
-    const uint64_t *rp = run_prefix_const(rf);
+    const uint64_t *rp = run_index_const(rf);
     const uint64_t *run = run_bits_const(rf);
     uint64_t nb = rf->num_blocks;
     if (k > rp[nb]) { assert(0 && "select_run: k exceeds total runs"); return rf->num_slots - 1; }
-    uint64_t lo = 0, hi = nb;
-    while (lo < hi) {
-        uint64_t mid = lo + (hi - lo) / 2;
-        if (rp[mid] >= k) hi = mid; else lo = mid + 1;
-    }
-    uint64_t block = lo - 1;
-    return block * 64 + select64(run[block], k - rp[block]);
+    uint64_t block = qf_index_select(rp, nb, &k);
+    return block * 64 + select64(run[block], k);
 }
 
 /* ============================================================================
- * Offset-guided rank-select — O(1) runend lookup for an occupied quotient.
- *
- * Canonical RSQF per Pandey et al. §3.2 and Bungeroth §3.2 (Figure 3):
- *   rank_select(q) = SELECT(runends, RANK(occupieds, q))
- *
- * Uses the block offset to jump directly to the first runend in the
- * block, then scans forward within the block for any additional
- * occupied quotients between the block start and q.  The scan is
- * bounded by the number of occupied quotients in a single block
- * (≤ 64), so this is O(1) per operation.
- *
- * Precondition: test_bit(occ, q) == true (q is an occupied quotient).
+ * Offsets locate the first run end for each logical owner block. Selecting
+ * later owners scans subsequent run ends; saturated offsets use the index.
+ * Precondition: q is an occupied quotient.
  * ============================================================================ */
 
-static uint64_t rank_select(const rsqf_filter_t *rf, uint64_t q)
+static uint64_t rank_select(const rsqf_filter_t *rf, uint64_t q, uint64_t rank)
 {
     uint64_t b = q / RSQF_SLOTS_PER_BLOCK;
     uint64_t base = b * RSQF_SLOTS_PER_BLOCK;
     uint64_t off_val = off_array_const(rf)[b];
 
-    /* Overflow sentinel: offset was clamped because the run extends
-     * beyond 254 slots from the block start.  Fall back to the
-     * O(log nblocks) binary-search select. */
+    /* Overflow sentinel: the first run end precedes this block or lies
+     * more than 254 slots beyond its start.  Fall back to the
+     * O(log nblocks) indexed select. */
     if (off_val == 255)
-        return select_run(rf, rank_occ(rf, q));
+        return select_run(rf, rank);
 
     if (q == base)
         return q + off_val;
 
-    uint64_t rk_base = (base > 0) ? rank_occ(rf, base - 1) : 0;
-    uint64_t rk_qm1 = rank_occ(rf, q - 1);
-    uint64_t d = rk_qm1 - rk_base;
+    uint64_t d = rank64(occ_bits_const(rf)[b], q - base - 1);
 
     if (d == 0)
         return base + off_val;
@@ -271,7 +249,7 @@ static uint64_t rank_select(const rsqf_filter_t *rf, uint64_t q)
     }
 
     if (need > 0)
-        return select_run(rf, rank_occ(rf, q));
+        return select_run(rf, rank);
 
     return pos;
 }
@@ -368,60 +346,74 @@ static void shift_range_right(rsqf_filter_t *rf, uint64_t from, uint64_t to)
     }
 }
 
-/* ============================================================================
- * Update offsets and prefix sums.
- *
- * Pass 1: recompute occ_prefix[] and run_prefix[] from first_block onward.
- * Pass 2: recompute block offsets from first_block onward.
- *
- * For a full recompute (e.g. after wraparound shifts, reset, or repair
- * after external corruption), pass first_block = 0.  For incremental
- * updates, pass the minimum block index where any occ or run bit
- * changed — the first_block / nb fraction of blocks will be skipped.
- *
- * Offsets follow the canonical RSQF definition (Pandey et al. §3.2):
- * offset[b] = distance from block start to the runend of the first
- * occupied quotient in block b.
- * ============================================================================ */
-
-static void update_offsets_from(rsqf_filter_t *rf, uint64_t first_block)
+/* Mutations refresh the changed bitmap words in both Fenwick indexes,
+ * then update offsets for the affected logical owners. A full rebuild
+ * recomputes both indexes and every offset during explicit repair.
+ * Empty owner blocks use zero. For other blocks the first run end is
+ * relative to the block start, with 255 for negative or oversized offsets. */
+static void update_block_offset(rsqf_filter_t *rf, uint64_t block)
 {
-    const uint64_t *occ = occ_bits_const(rf);
-    const uint64_t *run = run_bits_const(rf);
-    uint8_t *off = off_array(rf);
-    uint64_t *occ_p = occ_prefix(rf);
-    uint64_t *run_p = run_prefix(rf);
-    uint64_t nb = rf->num_blocks;
+    uint64_t offset = 0;
+    if (occ_bits_const(rf)[block]) {
+        uint64_t rank = qf_index_prefix(occ_index_const(rf), block) + 1;
+        uint64_t end = select_run(rf, rank);
+        uint64_t base = block * 64;
+        offset = end < base ? 255 : end - base;
+    }
+    off_array(rf)[block] = (uint8_t)(offset > 254 ? 255 : offset);
+}
 
-    /* Pass 1: prefix sums — must always cascade to nb because occ/run
-     * bit changes shift the cumsums for all subsequent blocks.
-     * This is a tight loop (popcount + add), very fast in practice. */
-    if (first_block == 0) {
-        occ_p[0] = 0;
-        run_p[0] = 0;
+/* Physical run-end movement invalidates offsets of the corresponding logical
+ * owners, which can precede the changed physical words. Skip empty owner words
+ * through the occupied index rather than scanning the allocation. */
+static void update_owner_offsets(rsqf_filter_t *rf, uint64_t first, uint64_t last)
+{
+    uint64_t rank = first
+        ? qf_index_rank(run_index_const(rf), run_bits_const(rf), first - 1) + 1
+        : 1;
+    uint64_t end_rank = qf_index_rank(run_index_const(rf), run_bits_const(rf), last);
+    while (rank <= end_rank) {
+        uint64_t local_rank = rank;
+        uint64_t block = qf_index_select(occ_index_const(rf), rf->num_blocks, &local_rank);
+        update_block_offset(rf, block);
+        rank = qf_index_prefix(occ_index_const(rf), block + 1) + 1;
     }
-    for (uint64_t b = first_block; b < nb; b++) {
-        occ_p[b + 1] = occ_p[b] + __builtin_popcountll(occ[b]);
-        run_p[b + 1] = run_p[b] + __builtin_popcountll(run[b]);
-    }
+}
 
-    /* Pass 2: block offsets — always recompute ALL blocks.
-     * A shift can change the runend of the first occupied quotient
-     * in a block that lies outside the directly-shifted range, so
-     * incremental recomputation is unsafe.  Full recomputation is
-     * linear in num_blocks and negligible in practice. */
-    for (uint64_t b = 0; b < nb; b++) {
-        uint64_t blk_start = b * RSQF_SLOTS_PER_BLOCK;
-        uint64_t o = 0;
-        if (occ_p[b + 1] > occ_p[b]) {
-            uint64_t end = select_run(rf, occ_p[b] + 1);
-            if (end >= blk_start)
-                o = end - blk_start;
-            else
-                o = 255;
-        }
-        off[b] = (uint8_t)(o > 254 ? 255 : o);
+static void update_indexes(rsqf_filter_t *rf, uint64_t quotient,
+                           uint64_t first, uint64_t last)
+{
+    if (rf->num_blocks == 1) {
+        uint64_t occupied = occ_bits_const(rf)[0], runs = run_bits_const(rf)[0];
+        occ_index(rf)[1] = (uint64_t)__builtin_popcountll(occupied);
+        run_index(rf)[1] = (uint64_t)__builtin_popcountll(runs);
+        assert(!occupied || runs);
+        off_array(rf)[0] = occupied ? (uint8_t)__builtin_ctzll(runs) : 0;
+        return;
     }
+    qf_index_refresh(occ_index(rf), occ_bits_const(rf), rf->num_blocks,
+                     quotient / 64, quotient / 64);
+    if (first <= last) {
+        qf_index_refresh(run_index(rf), run_bits_const(rf), rf->num_blocks,
+                         first / 64, last / 64);
+        update_owner_offsets(rf, first, last);
+    } else {
+        qf_index_refresh(run_index(rf), run_bits_const(rf), rf->num_blocks,
+                         first / 64, rf->num_blocks - 1);
+        qf_index_refresh(run_index(rf), run_bits_const(rf), rf->num_blocks,
+                         0, last / 64);
+        update_owner_offsets(rf, first, rf->num_slots - 1);
+        update_owner_offsets(rf, 0, last);
+    }
+    update_block_offset(rf, quotient / 64);
+}
+
+static void rebuild_indexes_and_offsets(rsqf_filter_t *rf)
+{
+    qf_index_build(occ_index(rf), occ_bits_const(rf), rf->num_blocks);
+    qf_index_build(run_index(rf), run_bits_const(rf), rf->num_blocks);
+    for (uint64_t block = 0; block < rf->num_blocks; ++block)
+        update_block_offset(rf, block);
 }
 
 static uint64_t run_start_from_end(const rsqf_filter_t *rf,
@@ -462,7 +454,7 @@ static uint64_t run_start_from_end(const rsqf_filter_t *rf,
  *
  * Uses rank/select for the runend, then backward-scans from the runend
  * to find the previous runend and derive the run start — avoiding a
- * second binary search.
+ * second indexed selection.
  *
  * Returns true if a run exists for q, false if q has no entries.
  * ============================================================================ */
@@ -476,7 +468,7 @@ static bool find_run(const rsqf_filter_t *rf, uint64_t q,
         return false;
 
     uint64_t rk = rank_occ(rf, q);
-    *end = rank_select(rf, q);
+    *end = rank_select(rf, q, rk);
     *start = run_start_from_end(rf, *end, rk);
 
     return true;
@@ -529,7 +521,7 @@ rsqf_filter_t *rsqf_filter_create(size_t capacity, uint8_t fp_bits)
     uint64_t total_remainder_bits = num_slots * fp_bits;
     uint64_t remainder_words = (total_remainder_bits + 63) / 64;
 
-    /* Metadata: occupieds + runends + phys_occ + occ_prefix + run_prefix + offsets,
+    /* Metadata: occupieds + runends + phys_occ + occ_index + run_index + offsets,
      * padded to 8B.  Must match meta_size(). */
     uint64_t raw_meta = num_blocks * (5 * sizeof(uint64_t) + sizeof(uint8_t)) + 2 * sizeof(uint64_t);
     uint64_t meta_sz = (raw_meta + 7) & ~7ULL;
@@ -685,7 +677,7 @@ rsqf_err_t rsqf_filter_insert(rsqf_filter_t *rf, uint64_t hash)
         set_bit(occ, q);
         set_bit(run, ins_pos);
         rf->count++;
-        update_offsets_from(rf, 0);
+        update_indexes(rf, q, ins_pos, n);
         return RSQF_OK;
     }
 
@@ -721,7 +713,7 @@ rsqf_err_t rsqf_filter_insert(rsqf_filter_t *rf, uint64_t hash)
         clear_bit(run, prev_slot);
         set_bit(run, s);
         rf->count++;
-        update_offsets_from(rf, 0);
+        update_indexes(rf, q, rend, n);
         return RSQF_OK;
     }
 
@@ -738,7 +730,7 @@ rsqf_err_t rsqf_filter_insert(rsqf_filter_t *rf, uint64_t hash)
     set_bit(run, s);
     /* occ[q] already set (has_run implies test_bit(occ, q) was true). */
     rf->count++;
-    update_offsets_from(rf, 0);
+    update_indexes(rf, q, rend, n);
     return RSQF_OK;
 }
 
@@ -845,8 +837,7 @@ rsqf_err_t rsqf_filter_delete(rsqf_filter_t *rf, uint64_t hash)
 
     rf->count--;
 
-    /* Full metadata rebuild */
-    update_offsets_from(rf, 0);
+    update_indexes(rf, q, rstart, cluster_end);
 
     return RSQF_OK;
 }
@@ -875,10 +866,14 @@ double rsqf_filter_estimated_fpr(const rsqf_filter_t *rf)
 static bool valid_counts(const uint64_t *bits, const uint64_t *counts, uint64_t blocks)
 {
     if (counts[0]) return false;
-    uint64_t expected = 0;
-    for (uint64_t i = 0; i < blocks; ++i) {
-        expected += (uint64_t)__builtin_popcountll(bits[i]);
-        if (counts[i + 1] != expected) return false;
+    /* Each Fenwick node covers its own word and disjoint child ranges.
+     * All children have smaller indices and have already been checked. */
+    for (uint64_t i = 1; i <= blocks; ++i) {
+        uint64_t expected = (uint64_t)__builtin_popcountll(bits[i - 1]);
+        uint64_t begin = i & (i - 1);
+        for (uint64_t child = i - 1; child > begin; child &= child - 1)
+            expected += counts[child];
+        if (counts[i] != expected) return false;
     }
     return true;
 }
@@ -894,8 +889,8 @@ static const char *validation_error(const rsqf_filter_t *rf)
     const uint64_t *run = run_bits_const(rf);
     const uint64_t *physical = phys_occ_bits_const(rf);
     const uint8_t *offsets = off_array_const(rf);
-    if (!valid_counts(occ, occ_prefix_const(rf), rf->num_blocks) ||
-        !valid_counts(run, run_prefix_const(rf), rf->num_blocks))
+    if (!valid_counts(occ, occ_index_const(rf), rf->num_blocks) ||
+        !valid_counts(run, run_index_const(rf), rf->num_blocks))
         return "bitmap counts disagree with the index";
 
     /* Occupied slots form a prefix. Its last slot must end the last run. */
@@ -962,7 +957,7 @@ uint64_t rsqf_filter_repair_offsets(rsqf_filter_t *rf)
     if (!saved) return UINT64_MAX;
     memcpy(saved, old_off, nb);
 
-    update_offsets_from(rf, 0);
+    rebuild_indexes_and_offsets(rf);
 
     uint64_t changed = 0;
     for (uint64_t b = 0; b < nb; b++) {

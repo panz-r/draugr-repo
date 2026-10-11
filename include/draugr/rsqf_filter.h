@@ -10,17 +10,12 @@
  *   Bungeroth. "Implementation of a Rank and Select Based Quotient Filter."
  *   2018.
  *
- * Performance (matching paper complexity claims):
- *   - rank_occ:     O(1)  via block-level occ prefix sums.
- *   - rank_select:  O(1)  via offset-guided block jump + bounded forward scan
- *                          (Pandey et al. §3.2, Bungeroth §3.2 Figure 3).
- *   - select_run:   O(log num_blocks) via binary search on run prefix sums
- *                          (fallback for non-quotient-mapped queries).
- *   - slot_is_free: O(1)  via physical occupancy bitset.
- *   - Prefix sums and offsets rebuilt incrementally after mutation;
- *     only blocks from the first changed position onward are recomputed.
- *     Wraparound shifts fall back to full recompute.
- *     Staleness does not affect correctness.
+ * Performance:
+ *   - rank_occ/select_run: O(log num_blocks) via bitmap population indexes.
+ *   - rank_select: offset-guided run-end search with an indexed fallback.
+ *   - slot_is_free: O(1) via the physical occupancy bitmap.
+ *   - Mutations refresh shifted bitmap words and offsets of affected logical
+ *     owners. Packed-record movement still scales with the shifted cluster.
  *
  * Physical occupancy:
  *   The phys_occ bitmap tracks each slot independently, so zero is a valid
@@ -29,7 +24,7 @@
  *   and padding).
  *
  * Structure and invariants:
- *   - 64-slot blocks with occupieds + runends + prefix sums + offsets
+ *   - 64-slot blocks with occupieds + runends + population indexes + offsets
  *   - quotient = (hash >> remainder_bits) & (num_slots - 1)
  *   - remainder = hash & remainder_mask
  *   - fingerprint = (quotient << remainder_bits) | remainder
@@ -41,8 +36,8 @@
  *   ├── occupieds[num_blocks]     — 1.000 bits/slot
  *   ├── runends[num_blocks]       — 1.000 bits/slot
  *   ├── phys_occ[num_blocks]      — 1.000 bits/slot (augmentation)
- *   ├── occ_prefix[num_blocks+1]  — 1.000+ bits/slot
- *   ├── run_prefix[num_blocks+1]  — 1.000+ bits/slot
+ *   ├── occ_index [num_blocks+1]  — 1.000+ bits/slot
+ *   ├── run_index [num_blocks+1]  — 1.000+ bits/slot
  *   ├── offsets[num_blocks]       — 0.125 bits/slot (padded to 8B)
  *   └── table[remainder_words]    — fp_bits bits/slot (bit-packed)
  *   Metadata overhead: ~5.125 bits/slot
@@ -98,8 +93,8 @@ typedef enum {
  *   occupieds[n]               — uint64_t[n]  (n = num_blocks)
  *   runends[n]                 — uint64_t[n]
  *   phys_occ[n]                — uint64_t[n]  (physical occupancy for rem=0)
- *   occ_prefix[n+1]            — uint64_t[n+1]  (block-level prefix sums of occ)
- *   run_prefix[n+1]            — uint64_t[n+1]  (block-level prefix sums of run)
+ *   occ_index [n+1]            — uint64_t[n+1]  (Fenwick counts of occupied words)
+ *   run_index [n+1]            — uint64_t[n+1]  (Fenwick counts of run-end words)
  *   offsets[n]                 — uint8_t[n]  (padded to 8B alignment)
  *   table[remainder_words]     — uint64_t[m]  (bit-packed remainders)
  *   Metadata: ~5.125 bits/slot = (64+64+64+64+64+8)/64 + 2*64/(n*64)
@@ -185,9 +180,8 @@ rsqf_err_t rsqf_filter_delete(rsqf_filter_t *rf, uint64_t hash);
 
 /**
  * Repair block offsets by recomputing all from scratch.
- * Offsets are performance-only metadata (select guidance); staleness
- * does not affect correctness but slows scans. Returns number of
- * offsets changed, or UINT64_MAX on error.
+ * Rebuilds the bitmap indexes as well. Returns the number of offsets changed,
+ * or UINT64_MAX on error. Normal mutations maintain both indexes and offsets.
  */
 uint64_t rsqf_filter_repair_offsets(rsqf_filter_t *rf);
 
@@ -211,8 +205,8 @@ size_t rsqf_filter_memory_bytes(const rsqf_filter_t *rf);
 
 static inline double rsqf_filter_bits_per_item(const rsqf_filter_t *rf) {
     if (rf->count == 0) return 0.0;
-    /* ~5.125 metadata bits/slot: occ(64) + run(64) + phys_occ(64) + occ_prefix(64) + run_prefix(64) + offsets(8)
-     * per block, plus 2 word-length sentinels on prefix arrays. */
+    /* ~5.125 metadata bits/slot: occ(64) + run(64) + phys_occ(64) + occ_index (64) + run_index (64) + offsets(8)
+     * per block, plus 2 unused zero entries in the bitmap indexes. */
     double meta_bits = (double)(rf->num_blocks * (5 * 64 + 8) + 2 * 64);
     double data_bits = (double)rf->num_slots * rf->remainder_bits;
     return (meta_bits + data_bits) / (double)rf->count;

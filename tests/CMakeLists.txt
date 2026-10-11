@@ -449,6 +449,8 @@ dr_add_test(cqf_occupancy SRCS test_cqf_occupancy.c)
 set_tests_properties(cqf_occupancy PROPERTIES LABELS "filters;unit-fast")
 dr_add_test(qf_block_index NO_DRAUGR SRCS test_qf_block_index.c)
 set_tests_properties(qf_block_index PROPERTIES LABELS "filters;unit-fast")
+dr_add_test(qf_mutation_indexes SRCS test_qf_mutation_indexes.c)
+set_tests_properties(qf_mutation_indexes PROPERTIES LABELS "filters;property-fast")
 dr_add_test(quotient_allocation_bounds NO_DRAUGR SRCS
     test_quotient_allocation_bounds.c ../src/cqf_filter.c ../src/memento_filter.c
     COMPILE_OPTS -Dmalloc=quotient_test_malloc)
