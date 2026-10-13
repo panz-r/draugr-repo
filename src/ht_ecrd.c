@@ -482,20 +482,6 @@ static bool checked_mul(size_t a, size_t b, size_t *out) {
     return ecrd_math_checked_mul(a, b, out);
 }
 
-#if defined(HT_ECRD_TELEMETRY) || defined(HT_ECRD_DEBUG)
-static size_t policy_retained_bytes(const ht_ecrd_t *cache) {
-    size_t bytes;
-    if (!checked_add(policy_struct_bytes(), cache->block_allocation_bytes,
-                     &bytes) ||
-        !checked_add(bytes, ht_bare_resident_bytes(cache->index), &bytes) ||
-        !checked_add(bytes, ht_bare_resident_bytes(cache->history_index),
-                     &bytes) ||
-        !checked_add(bytes, cache->live_external_bytes, &bytes))
-        return SIZE_MAX;
-    return bytes;
-}
-#endif
-
 #ifdef HT_ECRD_TELEMETRY
 static size_t telemetry_overhead_bytes(const ht_ecrd_t *cache) {
     size_t bytes = sizeof(*cache) - policy_struct_bytes();
@@ -656,6 +642,66 @@ static bool layout_for(size_t main_capacity, size_t victim_capacity,
         .planned_bucket_capacity = planned_bucket_capacity,
         .fixed_bytes = fixed,
     };
+    return true;
+}
+
+/* Replay the same immutable layout that supplied malloc's requested length in
+ * release builds. Do not add an accounting field to the policy struct: that
+ * would change fixed_reserved_bytes and therefore admission decisions. */
+static bool policy_internal_retained_bytes(const ht_ecrd_t *cache,
+                                           size_t *bytes) {
+    size_t block_bytes;
+#if defined(HT_ECRD_TELEMETRY) || defined(HT_ECRD_DEBUG)
+    block_bytes = cache->block_allocation_bytes;
+#else
+    ecrd_layout_t layout;
+    if (!layout_for(cache->main_capacity, cache->victim_capacity,
+                    cache->history_capacity, cache->entry_size,
+                    cache->max_affected_entries_per_admission,
+                    cache->selection_capacity, &layout))
+        return false;
+    block_bytes = layout.allocation_bytes;
+#endif
+    return checked_add(policy_struct_bytes(), block_bytes, bytes) &&
+        checked_add(*bytes, ht_bare_resident_bytes(cache->index), bytes) &&
+        checked_add(*bytes, ht_bare_resident_bytes(cache->history_index), bytes);
+}
+
+#ifdef HT_ECRD_DEBUG
+static size_t policy_retained_bytes(const ht_ecrd_t *cache) {
+    size_t bytes;
+    if (!policy_internal_retained_bytes(cache, &bytes) ||
+        !checked_add(bytes, cache->live_external_bytes, &bytes))
+        return SIZE_MAX;
+    return bytes;
+}
+#endif
+
+bool ht_ecrd_accounting(const ht_ecrd_t *cache,
+                        ht_ecrd_accounting_t *accounting) {
+    if (!cache || !accounting) return false;
+    reject_callback_reentry(cache);
+    ht_ecrd_accounting_t result = {0};
+    if (!checked_add(cache->main_size, cache->victim_size, &result.entries) ||
+        !policy_internal_retained_bytes(cache, &result.internal_retained_bytes))
+        return false;
+    /* The remainder of the cache struct is optional diagnostic storage even
+     * in DEBUG-only builds. Telemetry also owns two byte-per-slot sidecars. */
+    size_t overhead = sizeof(*cache) - policy_struct_bytes();
+#ifdef HT_ECRD_TELEMETRY
+    overhead = telemetry_overhead_bytes(cache);
+    if (overhead == SIZE_MAX) return false;
+#endif
+    result.external_resident_bytes = cache->live_external_bytes;
+    if (!checked_add(result.internal_retained_bytes, overhead,
+                     &result.internal_retained_bytes) ||
+        !checked_add(cache->fixed_reserved_bytes, result.external_resident_bytes,
+                     &result.policy_charged_bytes) ||
+        !checked_add(result.internal_retained_bytes,
+                     result.external_resident_bytes,
+                     &result.total_accounted_retained_bytes))
+        return false;
+    *accounting = result;
     return true;
 }
 
@@ -5372,9 +5418,10 @@ bool ht_ecrd_telemetry_snapshot(const ht_ecrd_t *cache,
     if (!stats) return false;
     memset(stats, 0, sizeof(*stats));
     if (!cache) return false;
-    reject_callback_reentry(cache);
+    ht_ecrd_accounting_t accounting;
+    if (!ht_ecrd_accounting(cache, &accounting)) return false;
     stats->schema_version = HT_ECRD_TELEMETRY_SCHEMA_VERSION;
-    stats->entries = cache->main_size + cache->victim_size;
+    stats->entries = accounting.entries;
     stats->main_entries = cache->main_size;
     stats->victim_entries = cache->victim_size;
     stats->main_capacity = cache->main_capacity;
@@ -5384,18 +5431,12 @@ bool ht_ecrd_telemetry_snapshot(const ht_ecrd_t *cache,
         cache->victim_external_byte_target;
     stats->unused_victim_slots =
         cache->victim_capacity - cache->victim_size;
-    stats->policy_charged_bytes =
-        cache->live_external_bytes > SIZE_MAX - cache->fixed_reserved_bytes
-            ? SIZE_MAX
-            : cache->fixed_reserved_bytes + cache->live_external_bytes;
-    stats->policy_retained_bytes = policy_retained_bytes(cache);
+    stats->policy_charged_bytes = accounting.policy_charged_bytes;
     stats->telemetry_overhead_bytes = telemetry_overhead_bytes(cache);
+    stats->policy_retained_bytes = accounting.total_accounted_retained_bytes -
+        stats->telemetry_overhead_bytes;
     stats->total_accounted_retained_bytes =
-        stats->policy_retained_bytes >
-            SIZE_MAX - stats->telemetry_overhead_bytes
-            ? SIZE_MAX
-            : stats->policy_retained_bytes +
-                stats->telemetry_overhead_bytes;
+        accounting.total_accounted_retained_bytes;
     stats->byte_limit = cache->max_bytes;
     stats->nonresident_history_entries = cache->history_size;
     stats->nonresident_history_capacity = cache->history_capacity;

@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <stdint.h>
+#include <string.h>
 
 bool __real_ht_bare_insert(ht_bare_t *table, uint64_t hash, uint32_t value);
 bool __real_ht_bare_remove_val(ht_bare_t *table, uint64_t hash,
@@ -64,6 +65,88 @@ static void test_planning_limits_reject_before_allocation(void) {
     alloc_mock_reset();
 }
 
+static void assert_accounting_matches_allocations(
+    ht_ecrd_t *cache, size_t entries, size_t external_bytes) {
+    int allocations = alloc_mock_get_count();
+    ht_ecrd_telemetry_snapshot_t before, after;
+    assert(ht_ecrd_telemetry_snapshot(cache, &before));
+    ht_ecrd_accounting_t accounting;
+    assert(ht_ecrd_accounting(cache, &accounting));
+    assert(allocations == alloc_mock_get_count());
+    assert(accounting.entries == entries);
+    assert(accounting.external_resident_bytes == external_bytes);
+    assert(accounting.internal_retained_bytes == alloc_mock_get_live_bytes());
+    assert(accounting.total_accounted_retained_bytes ==
+           alloc_mock_get_live_bytes() + external_bytes);
+    assert(accounting.policy_charged_bytes == before.policy_charged_bytes);
+    assert(accounting.total_accounted_retained_bytes ==
+           before.total_accounted_retained_bytes);
+    assert(accounting.total_accounted_retained_bytes ==
+           before.policy_retained_bytes + before.telemetry_overhead_bytes);
+    assert(ht_ecrd_telemetry_snapshot(cache, &after));
+    assert(memcmp(&before, &after, sizeof(before)) == 0);
+    assert(ht_ecrd_debug_validate(cache));
+}
+
+static void test_accounting_external_lifecycle(void) {
+    alloc_mock_reset();
+    alloc_mock_begin_accounting();
+    ht_ecrd_config_t config = {
+        .capacity = 1, .entry_size = sizeof(uint64_t), .max_bytes = 65536,
+        .hash_fn = ecrd_identity_hash,
+    };
+    ht_ecrd_t *cache = ht_ecrd_create(&config);
+    assert(cache);
+    assert_accounting_matches_allocations(cache, 0, 0);
+    uint64_t key = 1;
+    ht_ecrd_request_t first = HT_ECRD_REQUEST_INIT;
+    ht_ecrd_request_t duplicate = HT_ECRD_REQUEST_INIT;
+    assert(!ht_ecrd_get(cache, &key, sizeof(key), 1, &first));
+    assert(!ht_ecrd_get(cache, &key, sizeof(key), 1, &duplicate));
+    unsigned char saved[sizeof(first)];
+    memcpy(saved, &first, sizeof(saved));
+    assert_accounting_matches_allocations(cache, 0, 0);
+    assert(memcmp(saved, &first, sizeof(saved)) == 0);
+    ht_ecrd_value_t value = {.external_bytes = 17,
+        .estimated_cost_reduction_ns = 1};
+    assert(ht_ecrd_put(cache, &first, &key, sizeof(key), &value, NULL) ==
+           HT_ECRD_PUT_OK);
+    assert_accounting_matches_allocations(cache, 1, 17);
+    value.external_bytes = 999;
+    assert(ht_ecrd_put(cache, &duplicate, &key, sizeof(key), &value, NULL) ==
+           HT_ECRD_PUT_EXISTS);
+    assert_accounting_matches_allocations(cache, 1, 17);
+    key = 2;
+    ht_ecrd_request_init(&first);
+    assert(!ht_ecrd_get(cache, &key, sizeof(key), 1, &first));
+    value.external_bytes = 31;
+    value.estimated_cost_reduction_ns = UINT64_MAX;
+    assert(ht_ecrd_put(cache, &first, &key, sizeof(key), &value, NULL) ==
+           HT_ECRD_PUT_OK);
+    assert_accounting_matches_allocations(cache, 1, 31); /* Eviction. */
+    assert(ht_ecrd_remove(cache, &key, sizeof(key), 1));
+    assert_accounting_matches_allocations(cache, 0, 0);
+    assert(!ht_ecrd_get(cache, &key, sizeof(key), 1, &first));
+    assert(ht_ecrd_put(cache, &first, &key, sizeof(key), &value, NULL) ==
+           HT_ECRD_PUT_OK);
+    assert(ht_ecrd_advance_generation(cache, 2));
+    assert_accounting_matches_allocations(cache, 0, 0);
+    assert(!ht_ecrd_get(cache, &key, sizeof(key), 2, &first));
+    assert(ht_ecrd_put(cache, &first, &key, sizeof(key), &value, NULL) ==
+           HT_ECRD_PUT_OK);
+    ht_ecrd_clear(cache);
+    assert_accounting_matches_allocations(cache, 0, 0);
+    assert(!ht_ecrd_get(cache, &key, sizeof(key), 2, &first));
+    assert(ht_ecrd_put(cache, &first, &key, sizeof(key), &value, NULL) ==
+           HT_ECRD_PUT_OK);
+    assert_accounting_matches_allocations(cache, 1, 31);
+    ht_ecrd_destroy(cache);
+    assert(alloc_mock_get_live_allocations() == 0);
+    assert(alloc_mock_get_live_bytes() == 0);
+    alloc_mock_end_accounting();
+    alloc_mock_reset();
+}
+
 static void test_retained_memory_accounting_under_churn(void) {
     ecrd_directory_pressure_begin();
     alloc_mock_reset();
@@ -77,6 +160,7 @@ static void test_retained_memory_accounting_under_churn(void) {
     ht_ecrd_t *cache = ht_ecrd_create(&config);
     assert(cache);
 
+    assert_accounting_matches_allocations(cache, 0, 0);
     ht_ecrd_telemetry_snapshot_t stats;
     ht_ecrd_telemetry_snapshot(cache, &stats);
     assert(stats.total_accounted_retained_bytes ==
@@ -96,6 +180,7 @@ static void test_retained_memory_accounting_under_churn(void) {
         keys[slot] = 512 + step;
         assert(put_u64(cache, keys[slot], step + 1) == HT_ECRD_PUT_OK);
         if ((step & 63U) == 0) {
+            assert_accounting_matches_allocations(cache, 512, 0);
             ht_ecrd_telemetry_snapshot(cache, &stats);
             assert(stats.total_accounted_retained_bytes ==
                    alloc_mock_get_live_bytes());
@@ -1287,6 +1372,7 @@ int run_ht_ecrd_fault_injection_tests(void) {
     test_ecrd_create_oom();
     test_ecrd_history_replacement_avoids_allocation();
     test_planning_limits_reject_before_allocation();
+    test_accounting_external_lifecycle();
     test_retained_memory_accounting_under_churn();
     test_adaptive_retirement_and_destroy_directory_work();
     test_directory_maintenance_oom_is_non_destructive();

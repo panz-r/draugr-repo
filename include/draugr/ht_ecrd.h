@@ -320,6 +320,32 @@ typedef enum {
 bool ht_ecrd_put_result_is_admission_rejection(
     ht_ecrd_put_result_t result);
 
+typedef struct {
+    size_t entries;
+    /* Exact requested bytes of all currently retained cache-owned allocations,
+     * including optional telemetry/debug storage when enabled. */
+    size_t internal_retained_bytes;
+    /* Sum of resident entries' caller-supplied external_bytes charges. This
+     * is ownership accounting, not evidence of physical allocation. */
+    size_t external_resident_bytes;
+    /* Existing conservative policy budget: reserved internal storage (including
+     * scratch and directory spill/stash) plus external resident charges.
+     * Optional diagnostic overhead remains excluded from this budget. */
+    size_t policy_charged_bytes;
+    /* Checked sum of internal_retained_bytes and external_resident_bytes. */
+    size_t total_accounted_retained_bytes;
+} ht_ecrd_accounting_t;
+
+/* Serialized read-only query: requires the same external synchronization as
+ * every cache operation, and must not be called from a cache callback. Does not
+ * allocate, record demand, change counters/tokens, or mutate the cache. Reports
+ * exact accounted requested bytes, excluding allocator overhead, RSS, and
+ * transient overlap during ht_bare maintenance. Returns false for NULL arguments
+ * or unrepresentable byte sums, leaving *accounting unchanged on failure.
+ * Only a live cache may be queried; no access is valid after destroy. */
+bool ht_ecrd_accounting(const ht_ecrd_t *cache,
+                        ht_ecrd_accounting_t *accounting);
+
 #ifdef HT_ECRD_TELEMETRY
 #define HT_ECRD_TELEMETRY_SCHEMA_VERSION 1U
 

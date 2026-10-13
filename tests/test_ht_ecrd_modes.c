@@ -30,6 +30,73 @@ static ht_ecrd_put_result_t put_entry(ht_ecrd_t *cache, uint64_t key,
     return ht_ecrd_put(cache, &request, &entry, sizeof(entry), &value, NULL);
 }
 
+static void test_accounting_release(void) {
+    ht_ecrd_config_t config = {
+        .capacity = 1, .entry_size = sizeof(entry_t), .max_bytes = 65536,
+        .hash_fn = ecrd_test_u64_hash,
+    };
+    ht_ecrd_t *cache = ht_ecrd_create(&config);
+    assert(cache);
+    ht_ecrd_accounting_t fresh, current;
+    memset(&current, 0xa5, sizeof(current));
+    unsigned char saved[sizeof(current)];
+    memcpy(saved, &current, sizeof(saved));
+    assert(!ht_ecrd_accounting(NULL, &current));
+    assert(memcmp(saved, &current, sizeof(saved)) == 0);
+    assert(!ht_ecrd_accounting(cache, NULL));
+    assert(!ht_ecrd_accounting(NULL, NULL));
+    assert(ht_ecrd_accounting(cache, &fresh));
+    assert(fresh.entries == 0 && fresh.external_resident_bytes == 0);
+    assert(fresh.internal_retained_bytes > 0);
+    assert(fresh.total_accounted_retained_bytes == fresh.internal_retained_bytes);
+    assert(fresh.internal_retained_bytes <= fresh.policy_charged_bytes);
+
+    uint64_t key = 1;
+    ht_ecrd_request_t request = HT_ECRD_REQUEST_INIT;
+    assert(!ht_ecrd_get(cache, &key, sizeof(key), 1, &request));
+    unsigned char token[sizeof(request)];
+    memcpy(token, &request, sizeof(token));
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(ht_ecrd_accounting(cache, &current));
+        assert(current.entries == 0);
+    }
+    assert(memcmp(token, &request, sizeof(token)) == 0);
+    uint64_t other = 99;
+    ht_ecrd_request_t next = HT_ECRD_REQUEST_INIT;
+    assert(!ht_ecrd_get(cache, &other, sizeof(other), 1, &next));
+    assert(next.request_sequence == request.request_sequence + 1);
+    assert(ht_ecrd_abandon(cache, &next));
+    entry_t entry = {.key = key};
+    ht_ecrd_value_t value = {.external_bytes = 17,
+        .estimated_cost_reduction_ns = 1};
+    assert(ht_ecrd_put(cache, &request, &entry, sizeof(entry), &value, NULL) ==
+           HT_ECRD_PUT_OK);
+    assert(ht_ecrd_accounting(cache, &current));
+    assert(current.entries == 1 && current.external_resident_bytes == 17);
+    assert(current.internal_retained_bytes == fresh.internal_retained_bytes);
+    assert(current.policy_charged_bytes == fresh.policy_charged_bytes + 17);
+    assert(current.total_accounted_retained_bytes == fresh.internal_retained_bytes + 17);
+    /* No physical external allocation is needed to test the caller's charge. */
+    assert(put_entry(cache, 2, 1, 31, UINT64_MAX) == HT_ECRD_PUT_OK);
+    assert(ht_ecrd_accounting(cache, &current));
+    assert(current.entries == 1 && current.external_resident_bytes == 31);
+    key = 2;
+    assert(ht_ecrd_remove(cache, &key, sizeof(key), 1));
+    assert(ht_ecrd_accounting(cache, &current));
+    assert(current.entries == 0 && current.external_resident_bytes == 0);
+    assert(put_entry(cache, 3, 1, 41, 100) == HT_ECRD_PUT_OK);
+    assert(ht_ecrd_advance_generation(cache, 2));
+    assert(ht_ecrd_accounting(cache, &current));
+    assert(current.entries == 0 && current.external_resident_bytes == 0);
+    assert(current.internal_retained_bytes == fresh.internal_retained_bytes);
+    assert(put_entry(cache, 4, 2, 53, 100) == HT_ECRD_PUT_OK);
+    ht_ecrd_clear(cache);
+    assert(ht_ecrd_accounting(cache, &current));
+    assert(current.entries == 0 && current.external_resident_bytes == 0);
+    assert(current.total_accounted_retained_bytes == fresh.internal_retained_bytes);
+    ht_ecrd_destroy(cache); /* No snapshot is legal after destruction. */
+}
+
 /* The same public validation contract must hold with and without telemetry. */
 static void test_invalid_tokens(const ht_ecrd_config_t *config) {
     for (unsigned stale = 0; stale < 3; ++stale) {
@@ -82,6 +149,7 @@ int main(void) {
         .hash_fn = ecrd_test_u64_hash,
         .eq_fn = ecrd_test_u64_entry_equal,
     };
+    test_accounting_release();
     test_invalid_tokens(&config);
     ht_ecrd_t *cache = ht_ecrd_create(&config);
     assert(cache);
@@ -193,6 +261,19 @@ static bool mix_semantic_state(ht_ecrd_t *cache, uint64_t *digest) {
     if (!ht_ecrd_debug_snapshot(cache, residents, 66, &resident_count,
                                 history, 66, &history_count))
         return false;
+    ht_ecrd_accounting_t accounting;
+    if (!ht_ecrd_accounting(cache, &accounting) ||
+        accounting.entries != resident_count ||
+        accounting.total_accounted_retained_bytes !=
+            accounting.internal_retained_bytes + accounting.external_resident_bytes)
+        return false;
+    size_t external_bytes = 0;
+    for (size_t i = 0; i < resident_count; ++i)
+        external_bytes += residents[i].external_bytes;
+    if (accounting.external_resident_bytes != external_bytes) return false;
+    /* Charge is policy-visible and must match across DEBUG-only and telemetry
+     * builds; diagnostic retained storage intentionally differs. */
+    *digest = mix_digest(*digest, accounting.policy_charged_bytes);
     *digest = mix_digest(*digest, resident_count);
     *digest = mix_digest(*digest, history_count);
     for (size_t i = 0; i < resident_count; ++i) {
@@ -434,8 +515,18 @@ int main(void) {
     assert(ht_ecrd_put(cache, &request, &key, sizeof(key), &value, NULL) ==
            HT_ECRD_PUT_OK);
     assert(ht_ecrd_get(cache, &key, sizeof(key), 1, NULL));
-    ht_ecrd_telemetry_snapshot_t snapshot;
+    ht_ecrd_telemetry_snapshot_t snapshot, after;
     assert(ht_ecrd_telemetry_snapshot(cache, &snapshot));
+    ht_ecrd_accounting_t accounting;
+    assert(ht_ecrd_accounting(cache, &accounting));
+    assert(accounting.entries == snapshot.entries);
+    assert(accounting.policy_charged_bytes == snapshot.policy_charged_bytes);
+    assert(accounting.total_accounted_retained_bytes ==
+           snapshot.total_accounted_retained_bytes);
+    assert(accounting.internal_retained_bytes ==
+           snapshot.policy_retained_bytes + snapshot.telemetry_overhead_bytes);
+    assert(ht_ecrd_telemetry_snapshot(cache, &after));
+    assert(memcmp(&snapshot, &after, sizeof(snapshot)) == 0);
     size_t length = ht_ecrd_telemetry_format(
         &snapshot, HT_ECRD_TELEMETRY_JSON, NULL, 0);
     assert(length != SIZE_MAX);
