@@ -13,6 +13,9 @@
 #include <stdint.h>
 #include <string.h>
 
+extern uint8_t nondet_uint8(void);
+extern uint64_t nondet_uint64(void);
+
 /* ── Remainder table access ── */
 
 static inline uint64_t rem_get(const uint64_t *tbl, uint64_t idx,

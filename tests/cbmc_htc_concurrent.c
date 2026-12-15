@@ -1,25 +1,25 @@
 /**
  * cbmc_htc_concurrent.c — Tiny two-thread concurrency CBMC model (Battery 26 Q20).
  *
- * Models interleaved operations using explicit step functions:
- *   - insert(H): step 1 = find slot, step 2 = publish
- *   - remove(H): step 1 = flags=DELETED, step 2 = clear slot, step 3 = remap_dec
- *   - find(H): scans primary, secondary, stash (single atomic step)
+ * Insert and find each take one model step. Removal marks a record deleted
+ * and clears its saved slot in separate steps. A reader can run before,
+ * between or after these steps. The model omits migration and remap metadata.
  *
  * Verification properties:
  *   - insert(H) || find(H): every possible outcome has legal linearization
  *   - remove(H) || find(H): find never returns DELETED
  *   - insert(H) || insert(H): never two live copies
  *
- * CBMC command:
- *   cbmc -D__CBMC__ --unwind 12 --bounds-check --pointer-check \
- *         cbmc_htc_concurrent.c --function main
+ * Run through CTest with -R '^cbmc_htc_concurrent$'.
  */
 
 #include <assert.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#ifdef __CBMC__
+extern unsigned nondet_uint(void);
+#endif
 
 /* ─── Tiny config ─────────────────────────────────────────────── */
 #define BUCKET_SLOTS   2
@@ -103,17 +103,8 @@ static int scan_find(uint64_t h, uint64_t *v) {
     return 2; /* NOT_FOUND */
 }
 
-/* ─── Two-thread interleaving model ──────────────────────────────
- *
- * Each operation is split into steps with a program counter.
- * The CBMC nondeterministic scheduler interleaves steps from two threads.
- *
- * Thread 0: insert(H) or remove(H)
- * Thread 1: find(H)
- *
- * We model the full cross-product of interleavings by using explicit
- * step counters and nondeterministic step interleaving.
- */
+static void lock_acquire(void);
+static void lock_release(void);
 
 /* Thread states */
 #define T_IDLE   0
@@ -121,16 +112,10 @@ static int scan_find(uint64_t h, uint64_t *v) {
 #define T_REMOVE 2
 #define T_FIND   3
 
-/* Operation steps for insert */
-#define I_ALLOC   0  /* allocated record, not yet in slot */
-#define I_PUBLISH 1  /* published to slot, done */
-
-/* Operation steps for remove */
-#define R_FLAGS   0  /* flags = DELETED */
-#define R_CLEAR   1  /* slot = EMPTY, done */
+/* The only removal race pairs one writer with a read-only find. */
+static uint64_t *pending_slot;
 
 /* Per-thread state */
-static int pc[2];        /* program counter */
 static int op[2];        /* operation type (T_INSERT/T_REMOVE/T_FIND) */
 static uint64_t op_h[2]; /* hash for current operation */
 static int op_r[2];      /* result of current operation */
@@ -142,56 +127,63 @@ static int thread_step(int tid) {
 
     if (op[tid] == T_INSERT) {
         uint64_t h = op_h[tid];
-
-        if (pc[tid] == 0) {
-            /* Lock and check for duplicate */
-            lock_acquire();
-            /* A concurrent thread may have published the same hash */
-            uint64_t out;
-            if (scan_find(h, &out) == 0) {
-                lock_release();
-                op_r[tid] = 1; /* DUPLICATE */
-                op[tid] = T_IDLE;
-                return 0;
-            }
-            /* Allocate record */
-            uint16_t tag = tag16(h);
-            uint32_t p = primary(h), s = alt_bucket(p, h);
-            int idx = alloc_rec(h);
-            if (idx < 0) { lock_release(); op_r[tid] = 3; op[tid] = T_IDLE; return 0; }
-            pc[tid] = 1;
-            /* Try primary */
-            for (unsigned i = 0; i < BUCKET_SLOTS; i++) {
-                if (slot_empty(buckets[p].slots[i])) {
-                    lock_release();
-                    buckets[p].slots[i] = make_slot(idx, tag, false);
-                    op_r[tid] = 0; op[tid] = T_IDLE; return 0;
-                }
-            }
-            /* Try secondary */
-            for (unsigned i = 0; i < BUCKET_SLOTS; i++) {
-                if (slot_empty(buckets[s].slots[i])) {
-                    lock_release();
-                    buckets[s].slots[i] = make_slot(idx, tag, true);
-                    op_r[tid] = 0; op[tid] = T_IDLE; return 0;
-                }
-            }
-            /* Try stash */
-            for (unsigned i = 0; i < STASH_MAX; i++) {
-                if (slot_empty(stash[i])) {
-                    lock_release();
-                    stash[i] = make_slot(idx, tag, false);
-                    op_r[tid] = 0; op[tid] = T_IDLE; return 0;
-                }
-            }
-            /* All slots full — clean up the allocated record and return PATHOLOGICAL */
-            rec_flags[idx] = 1;  /* mark allocated-but-unpublished record as dead */
+        /* Lock and check for duplicate */
+        lock_acquire();
+        /* A concurrent thread may have published the same hash */
+        uint64_t out;
+        if (scan_find(h, &out) == 0) {
             lock_release();
-            op_r[tid] = 4; op[tid] = T_IDLE; return 0;
+            op_r[tid] = 1; /* DUPLICATE */
+            op[tid] = T_IDLE;
+            return 0;
         }
+        /* Allocate record */
+        uint16_t tag = tag16(h);
+        uint32_t p = primary(h), s = alt_bucket(p, h);
+        int idx = alloc_rec(h);
+        if (idx < 0) { lock_release(); op_r[tid] = 3; op[tid] = T_IDLE; return 0; }
+        /* Try primary */
+        for (unsigned i = 0; i < BUCKET_SLOTS; i++) {
+            if (slot_empty(buckets[p].slots[i])) {
+                buckets[p].slots[i] = make_slot(idx, tag, false);
+                lock_release();
+                op_r[tid] = 0; op[tid] = T_IDLE; return 0;
+            }
+        }
+        /* Try secondary */
+        for (unsigned i = 0; i < BUCKET_SLOTS; i++) {
+            if (slot_empty(buckets[s].slots[i])) {
+                buckets[s].slots[i] = make_slot(idx, tag, true);
+                lock_release();
+                op_r[tid] = 0; op[tid] = T_IDLE; return 0;
+            }
+        }
+        /* Try stash */
+        for (unsigned i = 0; i < STASH_MAX; i++) {
+            if (slot_empty(stash[i])) {
+                stash[i] = make_slot(idx, tag, false);
+                lock_release();
+                op_r[tid] = 0; op[tid] = T_IDLE; return 0;
+            }
+        }
+        /* All slots full — clean up the allocated record and return PATHOLOGICAL */
+        rec_flags[idx] = 1;  /* mark allocated-but-unpublished record as dead */
+        lock_release();
+        op_r[tid] = 4; op[tid] = T_IDLE; return 0;
     }
 
     if (op[tid] == T_REMOVE) {
+        if (pending_slot) {
+            /* The live-record search must not be repeated after deletion. */
+            assert(slot_live(*pending_slot));
+            assert(rec_flags[slot_idx(*pending_slot)] == 1);
+            *pending_slot = 0;
+            pending_slot = NULL;
+            lock_release();
+            op_r[tid] = 0;
+            op[tid] = T_IDLE;
+            return 0;
+        }
         lock_acquire();
         uint64_t h = op_h[tid];
         uint16_t tag = tag16(h);
@@ -200,7 +192,7 @@ static int thread_step(int tid) {
         int found_slot_type = -1; /* 0=primary, 1=secondary, 2=stash */
         unsigned found_i = 0;
 
-        /* Find the record (same logic regardless of step) */
+        /* Locate the live record once while holding the writer lock. */
         for (unsigned i = 0; i < BUCKET_SLOTS && found_idx < 0; i++) {
             uint64_t w = buckets[p].slots[i];
             if (!slot_live(w) || slot_tag(w) != tag || slot_in_sec(w)) continue;
@@ -231,21 +223,11 @@ static int thread_step(int tid) {
             op_r[tid] = 2; op[tid] = T_IDLE; return 0; /* NOT_FOUND */
         }
 
-        if (pc[tid] == 0) {
-            /* Step 1: flags = DELETED */
-            rec_flags[found_idx] = 1;
-            lock_release();
-            pc[tid] = 1;
-            return 1; /* more work */
-        }
-
-        if (pc[tid] == 1) {
-            /* Step 2: clear slot */
-            if (found_slot_type == 0) buckets[p].slots[found_i] = 0;
-            else if (found_slot_type == 1) buckets[s].slots[found_i] = 0;
-            else stash[found_i] = 0;
-            op_r[tid] = 0; op[tid] = T_IDLE; return 0;
-        }
+        pending_slot = found_slot_type == 0 ? &buckets[p].slots[found_i] :
+                       found_slot_type == 1 ? &buckets[s].slots[found_i] :
+                                              &stash[found_i];
+        rec_flags[found_idx] = 1;
+        return 1;
     }
 
     if (op[tid] == T_FIND) {
@@ -262,10 +244,9 @@ static int thread_step(int tid) {
 static int global_lock = 0;
 
 static void lock_acquire(void) {
-    /* CBMC doesn't support __atomic_exchange_n.  Use nondet assumption
-     * to model the lock — CBMC will explore all possible states. */
 #ifdef __CBMC__
-    __CPROVER_assume(global_lock == 0);
+    /* Model steps are indivisible and no second writer races a removal. */
+    assert(global_lock == 0);
     global_lock = 1;
 #else
     while (__atomic_exchange_n(&global_lock, 1, __ATOMIC_ACQUIRE))
@@ -281,22 +262,29 @@ static void lock_release(void) {
 #endif
 }
 
-/* ─── Nondeterministic scheduler with bounded steps ────────────── */
-static void schedule(void) {
-    for (int step = 0; step < 12; step++) {
-        int t0_active = (op[0] != T_IDLE);
-        int t1_active = (op[1] != T_IDLE);
-        if (!t0_active && !t1_active) break;
-
-        int pick;
 #ifdef __CBMC__
-        pick = nondet_uint() % 2;
-#else
-        pick = 0;
-#endif
-        if (pick == 0 && t0_active) thread_step(0);
-        else if (pick == 1 && t1_active) thread_step(1);
+/* Skipping idle picks preserves every order of observable steps. Each race
+ * needs at most three active steps (two for removal, one for find). Check
+ * the abstract state independently of the physical scan at each find. */
+static void schedule(bool present) {
+    op_r[0] = op_r[1] = -1;
+    for (int step = 0; step < 3; step++) {
+        if (op[0] == T_IDLE && op[1] == T_IDLE) break;
+        unsigned tid = op[0] == T_IDLE ? 1u :
+                       op[1] == T_IDLE ? 0u : nondet_uint() % 2u;
+        int action = op[tid];
+        thread_step(tid);
+        if (action == T_FIND) {
+            __CPROVER_assert(op_r[tid] == (present ? 0 : 2),
+                             "find observes the scheduled membership");
+        } else if (action == T_INSERT) {
+            present = true;
+        } else if (action == T_REMOVE) {
+            present = false;
+        }
     }
+    assert(op[0] == T_IDLE && op[1] == T_IDLE);
+    assert(!pending_slot && !global_lock);
 }
 
 /* ─── Utility: count live copies of a hash ────────────────────── */
@@ -307,94 +295,47 @@ static int count_live(uint64_t h) {
     return n;
 }
 
-/* ─── CBMC harness ────────────────────────────────────────────── */
-#ifdef __CBMC__
-int main(void) {
-    uint64_t h1 = 10, h2 = 20;
-
-    /* ─── Race 1: insert(H) || find(H) ─────────────────────── */
-    /* The model explores all interleavings of insert vs find.
-     * Safety: no crash, no corrupted state. */
-
+static void reset_model(void) {
     memset(buckets, 0, sizeof(buckets));
     memset(stash, 0, sizeof(stash));
     memset(id_hash, 0, sizeof(id_hash));
     memset(rec_flags, 0, sizeof(rec_flags));
     used = 0;
-    pc[0] = 0; pc[1] = 0;
+    op[0] = op[1] = T_IDLE;
+}
+
+int main(void) {
+    const uint64_t h1 = 10, h2 = 20;
+    reset_model();
     op[0] = T_INSERT; op_h[0] = h1;
     op[1] = T_FIND;   op_h[1] = h1;
-    schedule();
+    schedule(false);
+    assert(op_r[0] == 0 && used == 1 && count_live(h1) == 1);
 
-    /* Basic safety: no corrupted counters */
-    assert(used >= 0);
-    assert(used <= MAX_RECORDS);
+    /* Reuse the completed insert. Find has no side effects on the table. */
+    op[0] = T_REMOVE; op_h[0] = h1;
+    op[1] = T_FIND;   op_h[1] = h1;
+    schedule(true);
+    assert(op_r[0] == 0 && count_live(h1) == 0);
+    for (unsigned b = 0; b < NUM_BUCKETS; b++)
+        for (unsigned i = 0; i < BUCKET_SLOTS; i++)
+            assert(slot_empty(buckets[b].slots[i]));
+    for (unsigned i = 0; i < STASH_MAX; i++) assert(slot_empty(stash[i]));
 
-    /* ─── Race 2: remove(H) || find(H) ─────────────────────── */
-    memset(buckets, 0, sizeof(buckets));
-    memset(stash, 0, sizeof(stash));
-    memset(id_hash, 0, sizeof(id_hash));
-    memset(rec_flags, 0, sizeof(rec_flags));
-    used = 0;
-    pc[0] = 0; pc[1] = 0;
-
-    /* Insert H first */
-    op[0] = T_INSERT; op_h[0] = h1; schedule();
-    if (op_r[0] != 0) return 0; /* skip if insert failed */
-
-    /* Now race remove vs find */
-    op[0] = T_REMOVE; op_h[0] = h1; pc[0] = 0;
-    op[1] = T_FIND;   op_h[1] = h1; pc[1] = 0;
-
-    schedule();
-
-    /* Safety: count_live never exceeds 1 (no duplicate identity_hash) */
-    assert(count_live(h1) <= 1);
-
-    /* The exact final count depends on interleaving timing which CBMC
-     * explores exhaustively.  The key invariants are:
-     *   - no out-of-bounds access (checked by --bounds-check)
-     *   - no duplicate identity_hash (count_live <= 1)
-     *   - no crash (all pointer dereferences valid) */
-
-    /* ─── Safety: remove/find never returns DELETED ─────────── */
-    /* The model's remove sets flags=DELETED before clearing slot.
-     * A find that runs between these steps must not return value.
-     * The step-ordered model guarantees this because find always
-     * checks rec_flags[idx] == 0.  This is verified by construction. */
-
-    /* ─── Race 3: insert(H) || insert(H) (same hash) ───────── */
-    memset(buckets, 0, sizeof(buckets));
-    memset(stash, 0, sizeof(stash));
-    memset(id_hash, 0, sizeof(id_hash));
-    memset(rec_flags, 0, sizeof(rec_flags));
-    used = 0;
-    pc[0] = 0; pc[1] = 0;
-
+    reset_model();
     op[0] = T_INSERT; op_h[0] = h1;
     op[1] = T_INSERT; op_h[1] = h1;
-    schedule();
+    schedule(false);
+    assert((op_r[0] == 0 && op_r[1] == 1) ||
+           (op_r[0] == 1 && op_r[1] == 0));
+    assert(count_live(h1) == 1);
 
-    /* Under the lock, duplicate check prevents two copies.
-     * At most one live copy should exist. */
-    assert(count_live(h1) <= 1);
-
-    /* ─── Race 4: insert(H1) || insert(H2) separate ────────── */
-    memset(buckets, 0, sizeof(buckets));
-    memset(stash, 0, sizeof(stash));
-    memset(id_hash, 0, sizeof(id_hash));
-    memset(rec_flags, 0, sizeof(rec_flags));
-    used = 0;
-    pc[0] = 0; pc[1] = 0;
-
+    reset_model();
     op[0] = T_INSERT; op_h[0] = h1;
     op[1] = T_INSERT; op_h[1] = h2;
-    schedule();
-
-    /* Separate hashes don't interfere */
-    assert(count_live(h1) <= 1);
-    assert(count_live(h2) <= 1);
-
+    schedule(false);
+    assert(op_r[0] == 0 && op_r[1] == 0);
+    assert(count_live(h1) == 1 && count_live(h2) == 1);
     return 0;
 }
 #else
