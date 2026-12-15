@@ -113,6 +113,34 @@ static void test_cqf_expand(void) {
     printf("\n=== CQF expand: PASS ===\n");
 }
 
+static void test_cqf_merge_growth(void) {
+    cqf_filter_t *a = cqf_filter_create(64, 8);
+    cqf_filter_t *b = cqf_filter_create(64, 8);
+    assert(a && b);
+
+    /* Each input uses six quotient bits. Set the seventh bit in every
+     * original hash so growth exposes the difference from the stored key. */
+    for (uint64_t i = 0; i < 66; ++i) {
+        uint64_t hash = make_fp(64 + i % 64, 1 + i / 64, 8);
+        cqf_err_t status = cqf_filter_insert(i % 2 ? a : b, hash);
+        assert(status == CQF_OK);
+    }
+    cqf_filter_t *merged = cqf_filter_merge(a, b);
+    assert(merged && cqf_filter_capacity(merged) == 128);
+    assert(cqf_filter_validate(merged));
+    assert(cqf_filter_count(merged) == 66);
+    for (uint64_t i = 0; i < 66; ++i) {
+        uint64_t fp = make_fp(i % 64, 1 + i / 64, 8);
+        uint64_t hash = fp | (UINT64_C(64) << 8);
+        assert(cqf_filter_lookup(i % 2 ? a : b, hash));
+        assert(cqf_filter_count_occurrences(merged, fp) == 1);
+        assert(!cqf_filter_lookup(merged, hash));
+    }
+    cqf_filter_destroy(merged);
+    cqf_filter_destroy(b);
+    cqf_filter_destroy(a);
+}
+
 /* ====================================================================
  * CQF merge hang test (merged from test_cqf_merge_hang.c)
  * ==================================================================== */
@@ -751,6 +779,7 @@ int run_cqf_tests(void) {
 
     test_cqf_expand();
     test_cqf_merge_hang();
+    test_cqf_merge_growth();
     test_cqf_mutation();
 
     printf("\ncqf PASS\n");

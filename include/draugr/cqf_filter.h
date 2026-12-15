@@ -35,11 +35,13 @@
  *   - Requires same compat_version, remainder_bits AND num_slots.
  *   - Hash domain NOT tracked; merge treats fingerprints as-is.
  *
+ * Merge starts at the input capacity and may grow to fit the combined
+ * population. As with resize, it preserves stored fingerprints and their
+ * multiplicities. If the slot count changes, a lookup by the original
+ * hash may miss because the quotient now uses a different number of bits.
+ *
  * Resize:
- *   - Exact multiset preservation (stored-fingerprint domain).
- *     After resize, lookup by original hash may differ because the
- *     quotient split changed (rbits preserved, num_slots changed).
- *     Use enumerated fingerprints for post-resize queries.
+ *   - Preserves the stored fingerprint multiset and remainder width.
  *   - Failure-atomic: old filter survives allocation or capacity failure.
  *   - Down-resize returns NULL on insufficient capacity.
  */
@@ -102,7 +104,8 @@ cqf_err_t cqf_filter_delete(cqf_filter_t *cf, uint64_t hash);
 /* CQF-specific: get count for an item */
 uint64_t cqf_filter_count_occurrences(const cqf_filter_t *cf, uint64_t hash);
 
-/* Merge two CQFs into a new one. Neither input filter is modified. */
+/* Merge without modifying either input. If the output grows, query it
+ * with the stored fingerprints from the inputs (see above). */
 cqf_filter_t *cqf_filter_merge(const cqf_filter_t *cf1, const cqf_filter_t *cf2);
 
 /* Resize: create new CQF with different capacity, returns new filter.
