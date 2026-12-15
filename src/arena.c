@@ -99,15 +99,8 @@ static int bitmap_find_nonfull_word(const uint64_t *bitmap) {
 static struct arena_slab *slab_create(int size_class, uint8_t freq) {
     size_t total = slab_total_size(size_class);
 
-    void *base = mmap(NULL, total,
-                      PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB,
-                      -1, 0);
-    if (base == MAP_FAILED) {
-        base = mmap(NULL, total,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    }
+    void *base = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return NULL;
 
     struct arena_slab *slab = base;
@@ -503,15 +496,8 @@ static void sys_free(void *ptr, size_t size) {
 static struct arena_segment *seg_create(uint8_t freq, uint8_t sc) {
     size_t seg_size = ARENA_SEG_SIZE;
 
-    void *base = mmap(NULL, seg_size,
-                      PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB,
-                      -1, 0);
-    if (base == MAP_FAILED) {
-        base = mmap(NULL, seg_size,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    }
+    void *base = mmap(NULL, seg_size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return NULL;
 
 	struct arena_segment *seg = base;
