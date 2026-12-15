@@ -19,7 +19,13 @@ if(ENABLE_ASAN)
 endif()
 
 if(ENABLE_UBSAN)
-    list(APPEND DRAUGR_SANITIZER_COMPILE_FLAGS -fsanitize=undefined)
+    # A sanitizer run must stop at the first invalid operation. Enforce this
+    # in the generated checks, not only through UBSAN_OPTIONS: recoverable
+    # null-pointer reports can otherwise leave invalid continuation paths that
+    # GCC diagnoses during LTO (including subsequent atomic byte accesses).
+    # All undefined-behavior checks remain enabled; release code is unchanged.
+    list(APPEND DRAUGR_SANITIZER_COMPILE_FLAGS
+        -fsanitize=undefined -fno-sanitize-recover=undefined)
     list(APPEND DRAUGR_SANITIZER_LINK_FLAGS -fsanitize=undefined)
     set(DRAUGR_SANITIZER_ENABLED ON)
 endif()
