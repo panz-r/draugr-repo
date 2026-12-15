@@ -516,6 +516,10 @@ set_tests_properties(
 
 set(CBMC_RUNNER ${CMAKE_SOURCE_DIR}/tests/cbmc_test_runner.sh)
 
+add_test(NAME cbmc_runner_verdicts
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_cbmc_runner.sh ${CBMC_RUNNER})
+set_tests_properties(cbmc_runner_verdicts PROPERTIES LABELS "unit-fast")
+
 set(CBMC_TESTS_DISABLED OFF)
 if(NOT CBMC_EXECUTABLE OR "${CBMC_EXECUTABLE}" MATCHES "NOTFOUND")
     set(CBMC_TESTS_DISABLED ON)
