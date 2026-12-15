@@ -15,7 +15,7 @@ membership filters, and compact data structures.
   key-value wrapper `htc_kv`, which compares full keys to resolve hash collisions
 - **Caches**: `ht_cache` and `ht_ecrd`, a byte-bounded cache with
   cost-based admission and eviction
-- **Filters**: Cuckoo, Bloom, vacuum, RSQF, CQF, Infinifilter,
+- **Filters**: Breadcrumb, cuckoo, Bloom, vacuum, RSQF, CQF, Infinifilter,
   and Memento
 - **Testing**: unit, differential, property, fuzz, sanitizer, concurrency,
   and bounded CBMC verification

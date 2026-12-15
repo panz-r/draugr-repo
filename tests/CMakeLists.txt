@@ -3,13 +3,15 @@ include("${CMAKE_SOURCE_DIR}/cmake/TestPipeline.cmake")
 find_program(CBMC_EXECUTABLE cbmc NO_CACHE)
 
 # ─── Helper ─────────────────────────────────────────────────────────
-# dr_add_test(NAME <test_name> SRCS ...)
-#   Creates an executable (test_<name>), applies -UNDEBUG, and registers
-#   with CTest (name without test_ prefix).
-function(dr_add_test NAME)
+# Build a test program without registering a no-argument invocation.
+function(dr_add_test_program NAME)
     cmake_parse_arguments(TEST "NO_DRAUGR" "" "SRCS;COMPILE_OPTS;LINK_OPTS" ${ARGN})
     add_executable(test_${NAME} ${TEST_SRCS})
     target_compile_options(test_${NAME} PRIVATE -UNDEBUG)
+    if(NAME MATCHES "^bcf")
+        target_compile_options(test_${NAME} PRIVATE
+            -Wall -Wextra -Wunused -Werror -pedantic)
+    endif()
     if(DRAUGR_USE_MALLOC)
         target_compile_definitions(test_${NAME} PRIVATE DRAUGR_USE_MALLOC)
     endif()
@@ -27,6 +29,10 @@ function(dr_add_test NAME)
     if(NOT TEST_NO_DRAUGR)
         target_link_libraries(test_${NAME} draugr)
     endif()
+endfunction()
+
+function(dr_add_test NAME)
+    dr_add_test_program(${NAME} ${ARGN})
     add_test(NAME ${NAME} COMMAND test_${NAME})
 endfunction()
 
@@ -865,6 +871,8 @@ set_tests_properties(cbmc_cqf_encode_decode PROPERTIES LABELS "filters;verificat
 # See tests/cbmc_quarantine/cbmc_cqf_rem_zero.c.
 
 endif()  # NOT CBMC_TESTS_DISABLED
+
+include(BCFTests.cmake)
 
 # ─── Pipeline Wiring ────────────────────────────────────────────────
 # HT pipeline: fast → large

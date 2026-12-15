@@ -1,0 +1,12 @@
+diff --git a/include/PartitionQuotientFilter.hpp b/include/PartitionQuotientFilter.hpp
+--- a/include/PartitionQuotientFilter.hpp
++++ b/include/PartitionQuotientFilter.hpp
+@@ -16,1 +16,5 @@
+ namespace PQF {
++    /* Benchmark-only injection: the upstream merge otherwise seeds its
++     * shuffle from random_device, preventing paired trial reproduction. */
++    inline std::uint64_t benchmarkMergeSeed = 0;
++
+@@ -495,1 +499,1 @@
+-                auto generator = std::mt19937_64(std::random_device()());
++                auto generator = std::mt19937_64(benchmarkMergeSeed);

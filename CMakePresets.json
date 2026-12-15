@@ -113,6 +113,36 @@
         "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG -march=native -fomit-frame-pointer",
         "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON"
       }
+    },
+    {
+      "name": "bcf-report",
+      "displayName": "BCF report benchmarks",
+      "description": "Production-code BCF report timing build",
+      "inherits": "benchmark",
+      "cacheVariables": {
+        "BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "bcf-report-instrumented",
+      "displayName": "BCF report component instrumentation",
+      "description": "Separate diagnostic build for BCF lock, growth, and merge counters",
+      "inherits": "benchmark",
+      "cacheVariables": {
+        "BUILD_TESTS": "OFF",
+        "DRAUGR_BCF_LOCK_BENCHMARK": "ON",
+        "DRAUGR_BCF_GROWTH_BENCHMARK": "ON",
+        "DRAUGR_BCF_MERGE_BENCHMARK": "ON"
+      }
+    },
+    {
+      "name": "bcf-report-reference",
+      "displayName": "BCF reference comparison",
+      "description": "Explicitly fetch and build the pinned authors' BCF artifact",
+      "inherits": "bcf-report",
+      "cacheVariables": {
+        "DRAUGR_BCF_FETCH_REFERENCE": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -151,6 +181,18 @@
     {
       "name": "benchmark",
       "configurePreset": "benchmark"
+    },
+    {
+      "name": "bcf-report",
+      "configurePreset": "bcf-report"
+    },
+    {
+      "name": "bcf-report-instrumented",
+      "configurePreset": "bcf-report-instrumented"
+    },
+    {
+      "name": "bcf-report-reference",
+      "configurePreset": "bcf-report-reference"
     }
   ],
   "testPresets": [

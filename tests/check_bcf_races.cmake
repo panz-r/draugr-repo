@@ -1,0 +1,21 @@
+# Each variant must initialize the dispatcher in a fresh process.
+if(MODE STREQUAL "constructor")
+    set(selector --constructor-race)
+    set(variants BCF53 BCF36 BCF52T BCF53X BCF36X BCF52TX)
+    set(timeout 120)
+elseif(MODE STREQUAL "dispatch")
+    set(selector --dispatch-init-race)
+    set(variants BCF53 BCF36 BCF52T)
+    set(timeout 30)
+else()
+    message(FATAL_ERROR "Unknown BCF race mode '${MODE}'")
+endif()
+
+foreach(variant IN LISTS variants)
+    message(STATUS "Running ${selector} ${variant}")
+    execute_process(COMMAND ${EMULATOR} "${PROGRAM}" "${selector}" "${variant}"
+        TIMEOUT ${timeout} RESULT_VARIABLE status)
+    if(NOT status STREQUAL "0")
+        message(FATAL_ERROR "${selector} ${variant} failed (${status})")
+    endif()
+endforeach()

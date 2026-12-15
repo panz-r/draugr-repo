@@ -18,6 +18,7 @@ __pycache__/
 *.pyc
 commitmsgstyle.md
 CMakePresets_test.json
+/benchmarks/bcf/reference/fetch/
 tests/test_arena
 tests/test_arena_concurrent
 tests/test_ht_wrap_combined

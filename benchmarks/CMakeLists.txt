@@ -100,5 +100,7 @@ if(BUILD_TESTS)
                    FIXTURES_REQUIRED ecrd_unit_gate)
 endif()
 
+add_subdirectory(bcf)
+
 # ── Register run target ──
 run_all_benchmarks()
