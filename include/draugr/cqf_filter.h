@@ -13,9 +13,6 @@
  * **Performance:**
  *   - Rank: O(1) via block-level occ prefix sums.
  *   - Select: O(log num_blocks) via binary search on run prefix sums.
- *   - Merge: COMPAT_VERSION and rbits/num_slots checked.
- *     Hash domain NOT tracked — operates on stored fingerprints as-is.
- *     Use only for filters constructed with the same hash function/seed.
  *
  * Counter encoding (Scheme 4.1, Table 3):
  *   C=1:         x
@@ -32,8 +29,10 @@
  *   - Counter overflow at UINT64_MAX: returns CQF_ERR_OVERFLOW.
  *
  * Merge compatibility:
- *   - Requires same compat_version, remainder_bits AND num_slots.
- *   - Hash domain NOT tracked; merge treats fingerprints as-is.
+ *   - Both inputs must have the same compat_version, remainder_bits,
+ *     num_slots and hash_seed. Zero denotes an unknown seed and matches
+ *     only zero. The caller must ensure both filters use the same hash
+ *     function and seed even when the recorded identifiers agree.
  *
  * Merge starts at the input capacity and may grow to fit the combined
  * population. As with resize, it preserves stored fingerprints and their
@@ -43,7 +42,8 @@
  * Resize:
  *   - Preserves the stored fingerprint multiset and remainder width.
  *   - Failure-atomic: old filter survives allocation or capacity failure.
- *   - Down-resize returns NULL on insufficient capacity.
+ *   - Shrinking fails if any stored quotient would exceed the new
+ *     slot range, even when the records would otherwise fit.
  */
 
 #ifndef DRAUGR_CQF_FILTER_H
@@ -108,8 +108,8 @@ uint64_t cqf_filter_count_occurrences(const cqf_filter_t *cf, uint64_t hash);
  * with the stored fingerprints from the inputs (see above). */
 cqf_filter_t *cqf_filter_merge(const cqf_filter_t *cf1, const cqf_filter_t *cf2);
 
-/* Resize: create new CQF with different capacity, returns new filter.
- * The input filter is destroyed. */
+/* Resize consumes the input on success. On failure it returns NULL
+ * and leaves the input intact. */
 cqf_filter_t *cqf_filter_resize(cqf_filter_t *cf, size_t new_capacity);
 
 /* Statistics */

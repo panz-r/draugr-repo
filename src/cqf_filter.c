@@ -1618,7 +1618,11 @@ cqf_filter_t *cqf_filter_merge(const cqf_filter_t *cf1, const cqf_filter_t *cf2)
     /* Count pairs */
     uint64_t n1 = enumerate_pairs(cf1, NULL, NULL, 0);
     uint64_t n2 = enumerate_pairs(cf2, NULL, NULL, 0);
-    if (n1 == 0 && n2 == 0) return cqf_filter_create(64, cf1->remainder_bits);
+    if (n1 == 0 && n2 == 0) {
+        cqf_filter_t *empty = cqf_filter_create(cf1->num_slots, cf1->remainder_bits);
+        if (empty) empty->hash_seed = cf1->hash_seed;
+        return empty;
+    }
     if (n1 > UINT64_MAX - n2) return NULL;
     uint64_t total_distinct = n1 + n2;
 
@@ -1689,7 +1693,8 @@ cqf_filter_t *cqf_filter_resize(cqf_filter_t *cf, size_t new_capacity)
 
     if (n == 0) {
         cqf_filter_t *new_cf = cqf_filter_create(new_capacity, rbits);
-        if (new_cf) new_cf->hash_seed = cf->hash_seed;
+        if (!new_cf) return NULL;
+        new_cf->hash_seed = cf->hash_seed;
         cqf_filter_destroy(cf);
         return new_cf;
     }
@@ -1714,6 +1719,14 @@ cqf_filter_t *cqf_filter_resize(cqf_filter_t *cf, size_t new_capacity)
     if (!out) {
         free(fps); free(cnts);
         return NULL; /* cf is still intact */
+    }
+    /* Enumeration visits quotients in ascending order. The largest must
+     * fit the rounded slot count or insertion would mask off its high bits. */
+    if ((fps[n - 1] >> rbits) >= out->num_slots) {
+        cqf_filter_destroy(out);
+        free(fps);
+        free(cnts);
+        return NULL;
     }
     out->hash_seed = cf->hash_seed;
 

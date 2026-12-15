@@ -19,6 +19,48 @@ static uint64_t make_fp(uint64_t q, uint64_t rem, uint8_t rbits) {
     return (q << rbits) | rem;
 }
 
+static void test_cqf_rebuild_contracts(void) {
+    cqf_filter_t *a = cqf_filter_create(128, 8);
+    cqf_filter_t *b = cqf_filter_create(128, 8);
+    assert(a && b);
+    a->hash_seed = b->hash_seed = 73;
+
+    cqf_filter_t *empty = cqf_filter_merge(a, b);
+    assert(empty && empty->num_slots == 128 && empty->hash_seed == 73);
+    assert(empty->count == 0 && empty->remainder_bits == 8);
+    cqf_filter_t *again = cqf_filter_merge(empty, a);
+    assert(again && cqf_filter_validate(again));
+    cqf_filter_destroy(again);
+    cqf_filter_destroy(empty);
+    cqf_filter_destroy(b);
+
+    /* Force creation of the replacement to fail on the empty path. */
+    assert(cqf_filter_resize(a, 0) == NULL);
+    assert(a->num_slots == 128 && a->hash_seed == 73 && cqf_filter_validate(a));
+    const uint64_t low = make_fp(0, 7, 8);
+    const uint64_t high = make_fp(64, 7, 8);
+    assert(cqf_filter_insert(a, low) == CQF_OK);
+    assert(cqf_filter_insert(a, high) == CQF_OK);
+    assert(cqf_filter_resize(a, 64) == NULL);
+    assert(cqf_filter_validate(a) && a->distinct_count == 2);
+    assert(cqf_filter_count_occurrences(a, low) == 1);
+    assert(cqf_filter_count_occurrences(a, high) == 1);
+
+    /* A request for 65 slots rounds up to 128 and retains quotient 64. */
+    a = cqf_filter_resize(a, 65);
+    assert(a && a->num_slots == 128 && a->hash_seed == 73);
+    assert(cqf_filter_delete(a, high) == CQF_OK);
+    const uint64_t last = make_fp(63, 7, 8);
+    assert(cqf_filter_insert(a, last) == CQF_OK);
+    assert(cqf_filter_insert(a, last) == CQF_OK);
+    a = cqf_filter_resize(a, 64);
+    assert(a && a->num_slots == 64 && a->hash_seed == 73);
+    assert(cqf_filter_validate(a) && a->distinct_count == 2);
+    assert(cqf_filter_count_occurrences(a, low) == 1);
+    assert(cqf_filter_count_occurrences(a, last) == 2);
+    cqf_filter_destroy(a);
+}
+
 /* ====================================================================
  * CQF expand tests (merged from test_cqf_expand.c)
  * ==================================================================== */
@@ -777,6 +819,7 @@ int run_cqf_tests(void) {
         cqf_filter_destroy(cf_rl2);
     }
 
+    test_cqf_rebuild_contracts();
     test_cqf_expand();
     test_cqf_merge_hang();
     test_cqf_merge_growth();
