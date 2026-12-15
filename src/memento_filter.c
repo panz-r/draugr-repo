@@ -108,10 +108,14 @@ static void update_offsets_from(memento_filter_t *f, uint64_t first_block) {
 }
 static uint64_t run_start(const memento_filter_t *f, uint64_t k) { if(k==1)return 0; return (select_run(f,k-1)+1)%f->num_slots; }
 
-static bool find_run(const memento_filter_t *f, uint64_t q, uint64_t *start, uint64_t *end) {
-    const uint64_t *occ=occ_bits_const(f), *run=run_bits_const(f); uint64_t ns=f->num_slots;
-    if(!test_bit(occ,q)){if(!test_bit(run,q))return false;uint64_t rk=rank_occ(f,q);if(rk==0)rk=rank_occ(f,ns-1);*end=select_run(f,rk);*start=run_start(f,rk);return true;}
-    *end=rank_select(f,q);*start=run_start(f,rank_occ(f,q));return true;
+static bool find_run(const memento_filter_t *f, uint64_t q,
+                     uint64_t *start, uint64_t *end)
+{
+    /* A run ending at physical slot q can belong to an earlier quotient. */
+    if (!test_bit(occ_bits_const(f), q)) return false;
+    *end = rank_select(f, q);
+    *start = run_start(f, rank_occ(f, q));
+    return true;
 }
 
 typedef struct { uint64_t first_slot, num_slots, mem_count, len_slots, fp, m_min, m_max; } keepsake_box_t;
@@ -256,7 +260,6 @@ memento_filter_err_t memento_filter_insert(memento_filter_t *f, uint64_t key) {
     uint64_t pfx,mem; key_to_parts(key,f->memento_bits,&pfx,&mem);
     uint64_t q,fp; hash_prefix(pfx,f->quotient_bits,f->fp_bits,f->num_slots,&q,&fp);
     uint64_t rs,re; if(!find_run(f,q,&rs,&re))return create_run(f,q,encode_slot(f,fp,mem));
-    if(!test_bit(occ_bits_const(f),q))return create_run(f,q,encode_slot(f,fp,mem));
     uint64_t *tbl_w=slot_table(f); uint8_t sb=slot_bits(f); uint64_t mask=f->slot_mask,ns=f->num_slots;
     uint64_t sl=(re>=rs)?re-rs+1:ns-rs+re+1,pos=rs;
     for(uint64_t step=0;step<sl;){
@@ -304,7 +307,6 @@ bool memento_filter_point_query(const memento_filter_t *f, uint64_t key) {
     uint64_t pfx,mem; key_to_parts(key,f->memento_bits,&pfx,&mem);
     uint64_t q,fp; hash_prefix(pfx,f->quotient_bits,f->fp_bits,f->num_slots,&q,&fp);
     uint64_t rs,re; if(!find_run(f,q,&rs,&re)) { return false; }
-    if(!test_bit(occ_bits_const(f),q)) { return false; }
     const uint64_t *tbl=slot_table_const(f); uint8_t sb=slot_bits(f); uint64_t mask=f->slot_mask,ns=f->num_slots;
     uint64_t sl=(re>=rs)?re-rs+1:ns-rs+re+1,pos=rs;
     for(uint64_t step=0;step<sl;){

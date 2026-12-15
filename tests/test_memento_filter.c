@@ -74,6 +74,27 @@ static void test_point_nonexistent(void) {
     memento_filter_destroy(f);
     PASS();
 }
+static void test_unoccupied_run_end(void) {
+    TEST("a physical run end does not own the corresponding quotient");
+    memento_filter_t *f = memento_filter_create(64, 2, 8);
+    assert(f);
+    assert(memento_filter_insert(f, 0) == MEMENTO_FILTER_OK);
+    assert(memento_filter_insert(f, 1) == MEMENTO_FILTER_OK);
+
+    /* Quotient zero's run ends at slot one. Prefix 261 hashes to the
+     * unoccupied quotient one with the same fingerprint as prefix zero. */
+    const uint64_t key = UINT64_C(261) << 8;
+    assert(!memento_filter_point_query(f, key));
+    assert(!memento_filter_range_query(f, key, key));
+    assert(!memento_filter_range_query(f, key - 1, key));
+    assert(!memento_filter_range_query(f, key, key + 256));
+    assert(memento_filter_delete(f, key) == MEMENTO_FILTER_ERR_NOT_FOUND);
+    assert(memento_filter_range_query(f, 0, 0));
+    assert(memento_filter_range_query(f, 1, 1));
+    memento_filter_destroy(f);
+    PASS();
+}
+
 static void test_range_single_partition(void) {
     TEST("range query single partition");
     memento_filter_t *f = memento_filter_create(1024, 8, 8);
@@ -512,6 +533,7 @@ int main(void) {
     test_insert_point_one();
     test_insert_point_multiple();
     test_point_nonexistent();
+    test_unoccupied_run_end();
     test_range_single_partition();
     test_range_two_partitions();
     test_range_empty_filter();
