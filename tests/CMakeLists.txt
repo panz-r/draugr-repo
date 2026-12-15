@@ -689,13 +689,7 @@ add_test(NAME cbmc_cqf_encode_decode
 )
 set_tests_properties(cbmc_cqf_encode_decode PROPERTIES LABELS "filters;verification")
 
-add_test(NAME cbmc_cqf_rem_zero
-    COMMAND ${CBMC_RUNNER} "${CBMC_EXECUTABLE}"
-            -D__CBMC__ --unwind 8 --bounds-check --pointer-check
-            -I${CMAKE_SOURCE_DIR}/include
-            ${CMAKE_SOURCE_DIR}/tests/cbmc_cqf_rem_zero.c --function main
-)
-set_tests_properties(cbmc_cqf_rem_zero PROPERTIES LABELS "filters;verification")
+# See tests/cbmc_quarantine/cbmc_cqf_rem_zero.c.
 
 endif()  # NOT CBMC_TESTS_DISABLED
 

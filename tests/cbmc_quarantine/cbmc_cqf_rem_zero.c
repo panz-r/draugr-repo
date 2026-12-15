@@ -8,7 +8,7 @@
  *   4. rem=0 entries survive alongside rem!=0 entries
  *
  * Run: cbmc -D__CBMC__ --unwind 8 --bounds-check --pointer-check \
- *      tests/cbmc_cqf_rem_zero.c --function main
+ *      tests/cbmc_quarantine/cbmc_cqf_rem_zero.c --function main
  */
 #ifdef __CBMC__
 #include <assert.h>
@@ -16,7 +16,7 @@
 #include <string.h>
 
 /* Include the full source to access static functions and struct layout */
-#include "../src/cqf_filter.c"
+#include "../../src/cqf_filter.c"
 
 void main(void)
 {

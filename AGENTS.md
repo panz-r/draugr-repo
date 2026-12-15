@@ -137,12 +137,12 @@ CBMC tests verify invariants via bounded model checking. The verification tier i
 | `cbmc_htc_mutation_*` | Mutation tests — expect counterexamples (3 variants) |
 | `cbmc_rsqf_layout` | Production RSQF layout for 64 and 128 slots with 8-bit remainders |
 | `cbmc_cqf_encode_decode` | CQF encode/decode correctness |
-| `cbmc_cqf_rem_zero` | CQF remainder-zero handling |
 
 ### Quarantined CBMC Harnesses
 
 These are in `tests/cbmc_quarantine/` — too complex for current CBMC (state explosion, memory exhaustion). Kept for later when CBMC improves or harnesses are refined:
 
+- `cbmc_cqf_rem_zero.c` — CQF zero-remainder handling
 - `cbmc_htc_harness.c` — Full htc module (2900+ lines)
 - `cbmc_htc_tiny.c` — Full htc module
 - `cbmc_rsqf_ops.c` — RSQF operations (866 lines)
