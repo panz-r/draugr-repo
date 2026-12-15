@@ -15,6 +15,30 @@ static uint64_t hash64(const char *s) {
     return h;
 }
 
+static void test_packed_set_count(void) {
+    /* A 32-bit remainder fills exactly half a word. At 2^20 slots the
+     * table needs one more set than a 16-bit count can represent. */
+    rsqf_filter_t *rf = rsqf_filter_create(1u << 20, 32);
+    assert(rf);
+    assert(rf->entries_per_set == 16);
+    assert(rf->num_sets == 65536);
+    rsqf_filter_destroy(rf);
+
+    /* 512 ten-bit remainders occupy exactly ten sets. Rounding each
+     * set down to 51 whole entries would incorrectly require eleven. */
+    rf = rsqf_filter_create(512, 10);
+    assert(rf);
+    assert(rf->entries_per_set == 51);
+    assert(rf->num_sets == 10);
+    rsqf_filter_destroy(rf);
+
+    /* A partially used final set still counts. */
+    rf = rsqf_filter_create(64, 10);
+    assert(rf);
+    assert(rf->num_sets == 2);
+    rsqf_filter_destroy(rf);
+}
+
 static void expect_validation(const rsqf_filter_t *rf, bool valid)
 {
     assert(rsqf_filter_validate(rf) == valid);
@@ -108,6 +132,7 @@ static void test_metadata_validation(void)
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_metadata_validation();
+    test_packed_set_count();
 
     printf("=== RSQF basic insert/lookup/delete test ===\n");
 

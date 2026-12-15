@@ -22,23 +22,19 @@
  *     Wraparound shifts fall back to full recompute.
  *     Staleness does not affect correctness.
  *
- * Augmentation vs. the canonical RSQF:
- *   The paper stores a per-block `used` flag (1 bit per 64-slot block) and
- *   disambiguates unused slots by testing whether the slot's remainder value
- *   is zero.  We instead store a per-slot physical occupancy bitvector
- *   (phys_occ, 1 bit/slot).  This removes the ambiguity entirely: every slot
- *   is independently tracked, and remainder=0 is treated as a valid
- *   fingerprint without special sentinel logic.  The memory cost is 1 extra
- *   bit/slot (~0.3 % of total filter size at 10-bit fingerprints).
+ * Physical occupancy:
+ *   The phys_occ bitmap tracks each slot independently, so zero is a valid
+ *   remainder. Its one bit per slot accounts for about 6.6% of the storage
+ *   at 10 remainder bits per slot (1 / 15.125, ignoring fixed overhead
+ *   and padding).
  *
- * Structure and invariants (matching the paper):
+ * Structure and invariants:
  *   - 64-slot blocks with occupieds + runends + prefix sums + offsets
- *   - Circular slot array (wraparound clusters FULLY supported)
- *   - Single hash function: fingerprint = (hash >> rbits) | (hash & mask)
- *   - Quotient = fingerprint >> rbits (top bits)
- *   - Remainder = fingerprint & remainder_mask (bottom rbits)
- *   - Sorted fingerprint order within each run (linear probing)
- *   - All fingerprint values supported, including remainder=0
+ *   - quotient = (hash >> remainder_bits) & (num_slots - 1)
+ *   - remainder = hash & remainder_mask
+ *   - fingerprint = (quotient << remainder_bits) | remainder
+ *   - Runs follow quotient order. Insertion appends to an existing run,
+ *     so lookup cannot assume that remainders within a run are sorted.
  *
  * Memory layout:
  *   rsqf_filter_t
@@ -114,9 +110,9 @@ typedef struct rsqf_filter {
     uint64_t  num_blocks;         /* num_slots / 64 */
     uint64_t  count;              /* items currently stored */
     uint8_t   remainder_bits;     /* r = fingerprint bits per remainder */
-    uint8_t   quotient_bits;      /* q = slots = 2^q */
-    uint16_t  entries_per_set;    /* remainders per 64-byte set */
-    uint16_t  num_sets;           /* total sets in table */
+    uint8_t   quotient_bits;      /* log2(num_slots) */
+    uint16_t  entries_per_set;    /* whole remainders that fit in 64 bytes */
+    uint64_t  num_sets;           /* 64-byte units of packed data, rounded up */
     uint64_t  remainder_mask;     /* (1 << remainder_bits) - 1 */
 } rsqf_filter_t;
 

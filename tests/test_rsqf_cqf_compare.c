@@ -955,29 +955,15 @@ static uint64_t select_bv_local(const uint64_t *bv, uint64_t nblocks, uint64_t k
     return limit;
 }
 
-/* ============================================================================
- * RSQF structural validator (slow, exhaustive)
- *
- * Reconstructs for every physical slot:
- *   run_id, owner quotient, run start, run end, fingerprint
- *
- * Checks:
- *   1. popcount(occ) == popcount(run)
- *   2. kth occupied quotient maps to kth runend
- *   3. Every physical slot belongs to exactly one run or is free
- *   4. Fingerprints are sorted within each run
- *   5. Each run's fingerprints match the oracle multiset
- * ============================================================================ */
-
+/* Check the packed runs independently of the rank indexes. The kth
+ * occupied quotient owns the kth run, with no gaps between runs.
+ * Remainders inside a run need not be sorted. */
 static bool rsqf_validate_structure_slow(const rsqf_filter_t *rf)
 {
     if (!rf) return false;
     const uint64_t *occ = (const uint64_t *)((const uint8_t *)(rf + 1));
     const uint64_t *run = occ + rf->num_blocks;
-    const uint64_t *tbl = (const uint64_t *)((const uint8_t *)(rf + 1) +
-        ((rf->num_blocks * (3 * sizeof(uint64_t) + sizeof(uint8_t)) + 7) & ~7ULL));
-    uint8_t rbits = rf->remainder_bits;
-    uint64_t mask = rf->remainder_mask;
+    const uint64_t *physical = run + rf->num_blocks;
     uint64_t ns = rf->num_slots;
 
     /* Check 1: popcount(occ) == popcount(run) */
@@ -988,52 +974,19 @@ static bool rsqf_validate_structure_slow(const rsqf_filter_t *rf)
     }
     if (occ_pop != run_pop) return false;
 
-    if (occ_pop == 0) return true;
-
-    /* Check 2: kth occupied maps to kth runend, verify each run's bounds */
-    uint64_t occ_count = 0;
-    uint64_t prev_runend = 0;
-    bool first_run = true;
-
-    for (uint64_t b = 0; b < ns; b++) {
-        if (!bit_test(occ, b)) continue;
-        occ_count++;
-
-        uint64_t rend = select_bv_local(run, rf->num_blocks, occ_count, ns - 1);
-        if (rend >= ns) return false;
-
-        uint64_t rstart = first_run ? 0 : (prev_runend + 1) % ns;
-
-        /* Verify slots in this run have valid remainder data */
-        if (rend >= rstart) {
-            for (uint64_t s = rstart; s <= rend; s++) {
-                uint64_t bp = s * rbits;
-                uint64_t v = (tbl[bp / 64] >> (bp % 64)) & mask;
-                if (bp % 64 + rbits > 64)
-                    v |= (tbl[bp / 64 + 1] << (64 - bp % 64)) & mask;
-                (void)v;
-            }
-        } else {
-            for (uint64_t s = rstart; s < ns; s++) {
-                uint64_t bp = s * rbits;
-                uint64_t v = (tbl[bp / 64] >> (bp % 64)) & mask;
-                if (bp % 64 + rbits > 64)
-                    v |= (tbl[bp / 64 + 1] << (64 - bp % 64)) & mask;
-                (void)v;
-            }
-            for (uint64_t s = 0; s <= rend; s++) {
-                uint64_t bp = s * rbits;
-                uint64_t v = (tbl[bp / 64] >> (bp % 64)) & mask;
-                if (bp % 64 + rbits > 64)
-                    v |= (tbl[bp / 64 + 1] << (64 - bp % 64)) & mask;
-                (void)v;
-            }
+    uint64_t rank = 0, next = 0;
+    for (uint64_t q = 0; q < ns; ++q) {
+        if (!bit_test(occ, q)) continue;
+        uint64_t end = select_bv_local(run, rf->num_blocks, ++rank, ns);
+        if (end < next || end >= ns) return false;
+        while (next <= end) {
+            if (!bit_test(physical, next)) return false;
+            ++next;
         }
-
-        prev_runend = rend;
-        first_run = false;
     }
-
+    if (next != rf->count) return false;
+    for (; next < ns; ++next)
+        if (bit_test(physical, next)) return false;
     return true;
 }
 

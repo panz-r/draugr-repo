@@ -10,7 +10,7 @@
  *
  *   - 64-slot blocks with occupieds + runends + phys_occ + prefix sums + offsets
  *   - ~5.125 bits/slot metadata overhead with prefix arrays
- *   - Circular slot array (wraparound clusters supported)
+ *   - Runs in quotient order with new remainders appended to each run
  *   - Rank: O(1) via occ prefix sums
  *   - Select: O(log num_blocks) via binary search on run prefix sums
  */
@@ -551,7 +551,8 @@ rsqf_filter_t *rsqf_filter_create(size_t capacity, uint8_t fp_bits)
     rf->remainder_bits = fp_bits;
     rf->quotient_bits = qb;
     rf->entries_per_set = (uint16_t)((RSQF_SET_BYTES * 8) / fp_bits);
-    rf->num_sets = (uint16_t)((num_slots + rf->entries_per_set - 1) / rf->entries_per_set);
+    /* Remainders can straddle set boundaries. Round the packed table once. */
+    rf->num_sets = tbl_bytes / RSQF_SET_BYTES + (tbl_bytes % RSQF_SET_BYTES != 0);
     rf->remainder_mask = (fp_bits >= 64) ? ~0ULL : (1ULL << fp_bits) - 1;
 
     memset(rf + 1, 0, meta_sz + tbl_bytes);
