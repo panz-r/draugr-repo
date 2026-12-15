@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.21)
 project(draugr VERSION 0.1.0 LANGUAGES C)
 
-# C standard is global; all other compile/link options are target-scoped.
+# Use the GCC/Clang C11 dialect with extensions on GNU/Linux. All other
+# compile/link options are target-scoped.
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS ON)
 
 # Allow subdirectories to include() cmake/*.cmake modules directly.
 set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake" ${CMAKE_MODULE_PATH})
@@ -11,7 +13,6 @@ set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake" ${CMAKE_MODULE_PATH})
 include(CheckCCompilerFlag)
 find_package(Threads REQUIRED)
 
-# ─── Library target ──────────────────────────────────────────────────
 option(ENABLE_ASAN "Enable Address Sanitizer" OFF)
 option(
     ENABLE_UBSAN
@@ -31,7 +32,6 @@ option(
     HT_ECRD_TELEMETRY
     "Enable optional E-CRD telemetry and formatting APIs"
     OFF)
-
 include(Sanitizer)
 
 # Warnings as errors — target-scoped so they don't leak to subdirectories
@@ -54,7 +54,7 @@ if(ENABLE_COVERAGE)
     target_link_options(draugr INTERFACE --coverage)
 endif()
 
-target_link_libraries(draugr PRIVATE m)
+target_link_libraries(draugr PRIVATE m Threads::Threads)
 
 # Compiler support alone does not establish the deployment CPU's ISA.
 option(DRAUGR_ARENA_AVX2 "Require AVX2 for the x86-64 arena bitmap scan" OFF)
@@ -107,7 +107,9 @@ if(DRAUGR_SANITIZER_ENABLED AND BUILD_BENCHMARKS)
         "Sanitized builds require BUILD_BENCHMARKS=OFF; benchmarks are not instrumented")
 endif()
 
-# Declare the test option before benchmarks register CTest entries.
+# ─── Test targets ────────────────────────────────────────────────────
+# Declared BEFORE add_subdirectory(benchmarks) so the benchmarks tree can
+# register its own CTest entries against the project's real option.
 option(BUILD_TESTS "Build tests" ON)
 if(BUILD_TESTS)
     enable_testing()
