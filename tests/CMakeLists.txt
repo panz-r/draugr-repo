@@ -598,6 +598,15 @@ set_tests_properties(
     ecrd_fault_injection
     PROPERTIES LABELS "ecrd;ht;unit-fast" FIXTURES_SETUP ecrd_unit_gate)
 
+# Keep calls to wrapped functions unresolved until the linker sees them.
+# Disable LTO only when compiling these tests. Clang still needs its LTO
+# link flags to read bitcode from the benchmark build of libdraugr.
+foreach(wrapper_test IN ITEMS test_ht_zombie test_ht_ecrd
+                              test_ht_wrap_combined test_ecrd_fault_injection)
+    target_compile_options(${wrapper_test} PRIVATE
+        $<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-fno-lto>)
+endforeach()
+
 # ─── CBMC Formal Verification ───────────────────────────────────────
 # Convert add_custom_target → add_test using the wrapper script.
 # The wrapper checks for "VERIFICATION SUCCESSFUL" / "VERIFICATION FAILED"

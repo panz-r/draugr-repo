@@ -5,9 +5,7 @@
     "minor": 21,
     "patch": 0
   },
-
   "configurePresets": [
-
     {
       "name": "base",
       "hidden": true,
@@ -18,7 +16,6 @@
         "BUILD_BENCHMARKS": "ON"
       }
     },
-
     {
       "name": "release",
       "displayName": "Release",
@@ -28,7 +25,6 @@
         "CMAKE_BUILD_TYPE": "Release"
       }
     },
-
     {
       "name": "debug",
       "displayName": "Debug",
@@ -38,7 +34,6 @@
         "CMAKE_BUILD_TYPE": "Debug"
       }
     },
-
     {
       "name": "asan",
       "displayName": "ASan",
@@ -51,7 +46,6 @@
         "BUILD_BENCHMARKS": "OFF"
       }
     },
-
     {
       "name": "malloc",
       "displayName": "Malloc",
@@ -62,7 +56,6 @@
         "DRAUGR_USE_MALLOC": "ON"
       }
     },
-
     {
       "name": "malloc-asan",
       "displayName": "Malloc+ASan",
@@ -76,7 +69,6 @@
         "BUILD_BENCHMARKS": "OFF"
       }
     },
-
     {
       "name": "tsan",
       "displayName": "TSan",
@@ -118,11 +110,11 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_C_FLAGS": "-O3 -DNDEBUG -flto -march=native -fomit-frame-pointer"
+        "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG -march=native -fomit-frame-pointer",
+        "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON"
       }
     }
   ],
-
   "buildPresets": [
     {
       "name": "release",
@@ -161,7 +153,6 @@
       "configurePreset": "benchmark"
     }
   ],
-
   "testPresets": [
     {
       "name": "release",

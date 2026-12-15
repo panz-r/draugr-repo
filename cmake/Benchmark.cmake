@@ -9,8 +9,11 @@
 #                    COMPILE_OPTS -DMY_SPECIAL_FLAG
 #                    LINK_OPTS my_lib)
 #
+# Per-executable defaults avoid host-specific ISA tuning. The benchmark preset
+# applies native tuning and IPO/LTO to both the library and benchmark drivers;
+# applying those flags only here would leave libdraugr unspecialized.
 # Default benchmark flags:
-#   -O3 -DNDEBUG -flto -march=native -fomit-frame-pointer
+#   -O3 -DNDEBUG -fomit-frame-pointer
 #   (No sanitizers, no debug symbols, no warnings-as-errors)
 #
 # Each benchmark can override any flag via COMPILE_OPTS / LINK_OPTS.
@@ -22,11 +25,7 @@
 
 # ─── Default benchmark flags ──────────────────────────────────────
 set(_BENCH_DEFAULT_COMPILE_FLAGS
-    -O3 -DNDEBUG -flto -march=native -fomit-frame-pointer
-)
-
-set(_BENCH_DEFAULT_LINK_FLAGS
-    -flto
+    -O3 -DNDEBUG -fomit-frame-pointer
 )
 
 # ─── Register a benchmark executable ──────────────────────────────
@@ -37,8 +36,6 @@ function(dr_add_benchmark NAME)
 
     # Apply default benchmark flags
     target_compile_options(${NAME} PRIVATE ${_BENCH_DEFAULT_COMPILE_FLAGS})
-    target_link_options(${NAME} PRIVATE ${_BENCH_DEFAULT_LINK_FLAGS})
-
     # Apply benchmark-specific overrides (append, so they take effect)
     if(BENCH_COMPILE_OPTS)
         target_compile_options(${NAME} PRIVATE ${BENCH_COMPILE_OPTS})
