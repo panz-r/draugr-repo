@@ -1500,7 +1500,7 @@ static bool cqf_decode_entry(const cqf_filter_t *cf,
                     return false;
 
                 /* Collect counter symbols between the 0 marker and terminator */
-                uint64_t enc_buf[CQF_ENC_BUF];
+                uint64_t enc_buf[CQF_ENC_BUF] = {0};
                 int n_enc = 0;
                 uint64_t k = (i + 1) % ns; /* first slot after 0 marker */
                 while (k != j) {
