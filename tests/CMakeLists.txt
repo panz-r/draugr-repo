@@ -27,6 +27,7 @@ add_test(NAME ht_stress_tests COMMAND test_ht_stress)
 
 # test_arena: only when arena is included (not DRAUGR_USE_MALLOC)
 if(NOT DRAUGR_USE_MALLOC)
+draugr_configure_arena_source()
 add_executable(test_arena test_arena.c)
 target_sources(test_arena PRIVATE ${CMAKE_SOURCE_DIR}/src/arena.c)
 target_include_directories(test_arena PRIVATE ${CMAKE_SOURCE_DIR}/include)

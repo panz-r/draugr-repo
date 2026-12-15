@@ -17,16 +17,25 @@ if(ENABLE_ASAN)
     add_link_options(-fsanitize=address)
 endif()
 
-# Enable SIMD extensions for arena slab bitmap scan
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    check_c_compiler_flag(-mavx2 HAS_AVX2)
-    if(HAS_AVX2)
-        add_compile_options(-mavx2)
-        message(STATUS "AVX2 enabled for slab bitmap scan")
+# Compiler support alone does not establish the deployment CPU's ISA.
+option(DRAUGR_ARENA_AVX2 "Require AVX2 for the x86-64 arena bitmap scan" OFF)
+if(DRAUGR_ARENA_AVX2)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        message(FATAL_ERROR "DRAUGR_ARENA_AVX2 requires an x86-64 target")
     endif()
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
-    message(STATUS "NEON available for slab bitmap scan (always on aarch64)")
+    check_c_compiler_flag(-mavx2 HAS_AVX2)
+    if(NOT HAS_AVX2)
+        message(FATAL_ERROR "DRAUGR_ARENA_AVX2 requires compiler support for -mavx2")
+    endif()
 endif()
+
+# Source properties are local to the directory that compiles arena.c.
+function(draugr_configure_arena_source)
+    if(DRAUGR_ARENA_AVX2)
+        set_property(SOURCE "${PROJECT_SOURCE_DIR}/src/arena.c" APPEND_STRING PROPERTY COMPILE_FLAGS " -mavx2")
+    endif()
+endfunction()
+draugr_configure_arena_source()
 
 # Determine source files based on mode
 if(DRAUGR_USE_MALLOC)
