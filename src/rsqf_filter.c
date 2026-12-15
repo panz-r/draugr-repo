@@ -869,66 +869,81 @@ double rsqf_filter_estimated_fpr(const rsqf_filter_t *rf)
     return 1.0 / (double)(1ULL << rf->remainder_bits);
 }
 
-/* ============================================================================
- * Validation
- *
- * Checks:
- *   1. popcount(occupieds) == popcount(runends)
- *   2. Every occupied quotient has a non-empty run
- *   3. Prefix sums match slow recomputation
- *   4. No orphaned runends without occupied quotient
- * ============================================================================ */
-
-bool rsqf_filter_validate(const rsqf_filter_t *rf)
+/* Validate the metadata from the raw bitmaps. In particular, find_run()
+ * consumes the offsets we are checking and cannot serve as the oracle. */
+static bool valid_counts(const uint64_t *bits, const uint64_t *counts, uint64_t blocks)
 {
-    if (!rf) return false;
-    const uint64_t *occ = occ_bits_const(rf);
-    const uint64_t *run = run_bits_const(rf);
-
-    uint64_t occ_pop = 0, run_pop = 0;
-    for (uint64_t i = 0; i < rf->num_blocks; i++) {
-        occ_pop += __builtin_popcountll(occ[i]);
-        run_pop += __builtin_popcountll(run[i]);
+    if (counts[0]) return false;
+    uint64_t expected = 0;
+    for (uint64_t i = 0; i < blocks; ++i) {
+        expected += (uint64_t)__builtin_popcountll(bits[i]);
+        if (counts[i + 1] != expected) return false;
     }
-    if (occ_pop != run_pop) return false;
-
-    for (uint64_t q = 0; q < rf->num_slots; q++) {
-        if (!test_bit(occ, q)) continue;
-        uint64_t rstart, rend;
-        if (!find_run(rf, q, &rstart, &rend)) return false;
-        if (rend >= rf->num_slots) return false;
-    }
-
     return true;
 }
 
-/* Debug validate — prints details on failure. Only available in debug builds. */
-bool rsqf_filter_validate_debug(const rsqf_filter_t *rf)
+static const char *validation_error(const rsqf_filter_t *rf)
 {
-    if (!rf) { fprintf(stderr, "validate: null\n"); return false; }
+    if (!rf) return "null filter";
+    if (!rf->num_slots || rf->num_slots % 64 ||
+        rf->num_blocks != rf->num_slots / 64 || rf->count > rf->num_slots)
+        return "invalid geometry or count";
+
     const uint64_t *occ = occ_bits_const(rf);
     const uint64_t *run = run_bits_const(rf);
+    const uint64_t *physical = phys_occ_bits_const(rf);
+    const uint8_t *offsets = off_array_const(rf);
+    if (!valid_counts(occ, occ_prefix_const(rf), rf->num_blocks) ||
+        !valid_counts(run, run_prefix_const(rf), rf->num_blocks))
+        return "bitmap counts disagree with the index";
 
-    uint64_t occ_pop = 0, run_pop = 0;
-    for (uint64_t i = 0; i < rf->num_blocks; i++) {
-        occ_pop += __builtin_popcountll(occ[i]);
-        run_pop += __builtin_popcountll(run[i]);
+    /* Occupied slots form a prefix. Its last slot must end the last run. */
+    uint64_t remaining = rf->count;
+    for (uint64_t b = 0; b < rf->num_blocks; ++b) {
+        uint64_t used = remaining < 64 ? remaining : 64;
+        uint64_t mask = used == 64 ? UINT64_MAX : (UINT64_C(1) << used) - 1;
+        if (physical[b] != mask || (run[b] & ~mask))
+            return "invalid physical occupancy or run end";
+        remaining -= used;
     }
-    if (occ_pop != run_pop) {
-        return false;
-    }
+    if (rf->count && !test_bit(run, rf->count - 1))
+        return "missing final run end";
 
-    for (uint64_t q = 0; q < rf->num_slots; q++) {
-        if (!test_bit(occ, q)) continue;
-        uint64_t rstart, rend;
-        if (!find_run(rf, q, &rstart, &rend)) {
-            return false;
+    /* Pair owners and run ends in rank order, consuming each end once.
+     * Only the first owner in each block determines the block offset. */
+    uint64_t word = 0, ends = run[0];
+    for (uint64_t b = 0; b < rf->num_blocks; ++b) {
+        uint64_t expected = 0;
+        for (uint64_t owners = occ[b]; owners; owners &= owners - 1) {
+            while (!ends) {
+                if (++word == rf->num_blocks) return "missing run end";
+                ends = run[word];
+            }
+            if (owners == occ[b]) {
+                uint64_t end = word * 64 + (uint64_t)__builtin_ctzll(ends);
+                uint64_t base = b * 64;
+                expected = end < base || end - base >= 255 ? 255 : end - base;
+            }
+            ends &= ends - 1;
         }
-        if (rend >= rf->num_slots) {
-            return false;
-        }
+        if (offsets[b] != expected) return "incorrect owner offset";
     }
-    return true;
+    if (ends) return "unowned run end";
+    while (++word < rf->num_blocks)
+        if (run[word]) return "unowned run end";
+    return NULL;
+}
+
+bool rsqf_filter_validate(const rsqf_filter_t *rf)
+{
+    return validation_error(rf) == NULL;
+}
+
+bool rsqf_filter_validate_debug(const rsqf_filter_t *rf)
+{
+    const char *error = validation_error(rf);
+    if (error) fprintf(stderr, "RSQF: %s\n", error);
+    return error == NULL;
 }
 
 /* ============================================================================

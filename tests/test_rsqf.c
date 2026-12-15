@@ -15,8 +15,99 @@ static uint64_t hash64(const char *s) {
     return h;
 }
 
+static void expect_validation(const rsqf_filter_t *rf, bool valid)
+{
+    assert(rsqf_filter_validate(rf) == valid);
+    assert(rsqf_filter_validate_debug(rf) == valid);
+}
+
+static void test_metadata_validation(void)
+{
+    rsqf_filter_t *rf = rsqf_filter_create(256, 8);
+    assert(rf);
+    const uint64_t blocks = rf->num_blocks;
+    uint64_t *owners = (uint64_t *)(rf + 1);
+    uint64_t *ends = owners + blocks;
+    uint64_t *physical = ends + blocks;
+    uint64_t *owner_counts = physical + blocks;
+    uint64_t *end_counts = owner_counts + blocks + 1;
+    uint8_t *offsets = (uint8_t *)(end_counts + blocks + 1);
+
+    expect_validation(rf, true);
+    assert(rsqf_filter_insert(rf, 1) == RSQF_OK);
+    assert(rsqf_filter_insert(rf, 2) == RSQF_OK);
+    expect_validation(rf, true);
+    assert(offsets[0] == 1);
+    offsets[0] = 0;
+    assert(!rsqf_filter_lookup(rf, 2));
+    expect_validation(rf, false);
+    assert(rsqf_filter_repair_offsets(rf) == 1);
+    assert(rsqf_filter_lookup(rf, 2));
+    expect_validation(rf, true);
+
+    /* Move the end within its word, preserving every bitmap population. */
+    ends[0] = 1;
+    offsets[0] = 0;
+    expect_validation(rf, false);
+    ends[0] = 2;
+    offsets[0] = 1;
+    physical[0] ^= 5; /* Move occupancy from slot zero to slot two. */
+    expect_validation(rf, false);
+    physical[0] ^= 5;
+    ++rf->count;
+    expect_validation(rf, false);
+    --rf->count;
+
+    /* The next owner lies in block two, but its run ends in block zero. */
+    assert(rsqf_filter_insert(rf, UINT64_C(128) << 8) == RSQF_OK);
+    assert(offsets[2] == 255);
+    expect_validation(rf, true);
+    offsets[2] = 0;
+    expect_validation(rf, false);
+    offsets[2] = 255;
+    offsets[1] = 1;
+    expect_validation(rf, false);
+    offsets[1] = 0;
+
+    for (uint64_t i = 0; i <= blocks; ++i) {
+        owner_counts[i] ^= 1;
+        expect_validation(rf, false);
+        owner_counts[i] ^= 1;
+        end_counts[i] ^= 1;
+        expect_validation(rf, false);
+        end_counts[i] ^= 1;
+    }
+    expect_validation(rf, true);
+    rsqf_filter_destroy(rf);
+
+    /* With one block, keep the index totals consistent while changing
+     * only the number of run ends relative to the number of owners. */
+    rf = rsqf_filter_create(64, 8);
+    assert(rf);
+    assert(rsqf_filter_insert(rf, 1) == RSQF_OK);
+    assert(rsqf_filter_insert(rf, 2) == RSQF_OK);
+    owners = (uint64_t *)(rf + 1);
+    ends = owners + 1;
+    owner_counts = owners + 3;
+    end_counts = owner_counts + 2;
+    offsets = (uint8_t *)(end_counts + 2);
+    ends[0] = 3;
+    end_counts[1] = 2;
+    offsets[0] = 0;
+    expect_validation(rf, false);
+    owners[0] = 3;
+    owner_counts[1] = 2;
+    expect_validation(rf, true);
+    ends[0] = 2;
+    end_counts[1] = 1;
+    offsets[0] = 1;
+    expect_validation(rf, false);
+    rsqf_filter_destroy(rf);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    test_metadata_validation();
 
     printf("=== RSQF basic insert/lookup/delete test ===\n");
 

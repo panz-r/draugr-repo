@@ -172,8 +172,9 @@ bool rsqf_filter_lookup(const rsqf_filter_t *rf, uint64_t hash);
 
 /**
  * Validate internal RSQF invariants.
- * Checks metadata consistency, run structure, and occupied/runend correspondence.
- * Returns true if the filter passes all checks.
+ * Check bitmap counts, packed occupancy, run boundaries and owner offsets
+ * without relying on lookup. Both variants require a live filter with its
+ * original allocation geometry. The debug variant reports errors to stderr.
  */
 bool rsqf_filter_validate(const rsqf_filter_t *rf);
 bool rsqf_filter_validate_debug(const rsqf_filter_t *rf);
