@@ -70,8 +70,14 @@ function(register_test_pipeline COMPONENT)
         string(REPLACE "_" "-" _label "${_label}")
         set(_full_label "${COMPONENT};${_label}")
 
-        # Apply label
-        set_tests_properties(${_test_name} PROPERTIES LABELS "${_full_label}")
+        # Preserve semantic labels assigned at registration time (for example
+        # "merge" or "concurrent") while adding pipeline selection labels.
+        # Replacing LABELS here made `ctest -L merge` silently omit every
+        # merge test that also participated in a component pipeline.
+        get_property(_existing_labels TEST ${_test_name} PROPERTY LABELS)
+        set(_labels ${_existing_labels} ${COMPONENT} ${_label})
+        list(REMOVE_DUPLICATES _labels)
+        set_tests_properties(${_test_name} PROPERTIES LABELS "${_labels}")
 
         # Chain to previous tier if it exists
         if(_previous)
