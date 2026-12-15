@@ -218,12 +218,12 @@ static inline void infinifilter_set_expansion_pct(infinifilter_t *filt,
  * ============================================================================ */
 
 /**
- * Rejuvenate: lengthen the longest matching fingerprint in the target run.
- * This shrinks the age counter and increases fingerprint bits.
+ * Use the original insertion hash to select the longest matching fingerprint.
+ * An age-one match is restored to full length. An age-zero match is already
+ * at full length and remains unchanged. Both cases return INFINIFILTER_OK.
  *
- * The caller must provide the original hash (the same hash used for
- * insert/lookup).  Returns INFINIFILTER_OK if a matching entry was
- * rejuvenated, INFINIFILTER_ERR_NOT_FOUND if no matching fingerprint found.
+ * Return INFINIFILTER_ERR_NOT_FOUND without modifying the filter if no
+ * fingerprint matches or if the youngest match is older than age one.
  */
 infinifilter_err_t infinifilter_rejuvenate(infinifilter_t *filt,
                                             uint64_t hash);

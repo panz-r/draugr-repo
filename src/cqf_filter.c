@@ -7,7 +7,7 @@
  * Counter encoding (Table 3, Pandey et al. SIGMOD 2017):
  *   C=1:         x                  (just the remainder)
  *   C=2:         x, x               (two copies)
- *   C>2 (x>0):   x, c_a..c_0, x    (base 2^r-2 encoding of C-3)
+ *   C>2 (x>0):   x, 0, c_a..c_0, x (base 2^r-2 encoding of C-3)
  *   C=3 (x=0):   0, 0, 0
  *   C>3 (x=0):   0, c_a..c_0, 0, 0 (base 2^r-1 encoding of C-4)
  *
@@ -292,7 +292,7 @@ static bool find_run(const cqf_filter_t *cf, uint64_t q,
  * Encoding scheme for remainder x > 0:
  *   C=1:    [x]
  *   C=2:    [x, x]
- *   C>2:    [x, c_a..c_0, x]  — C-3 in base (2^r-2), symbols skip 0 and x
+ *   C>2:    [x, 0, c_a..c_0, x]  — C-3 in base (2^r-2), symbols skip 0 and x
  *
  * For x == 0:
  *   C=1:    [0]

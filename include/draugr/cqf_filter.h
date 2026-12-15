@@ -20,7 +20,7 @@
  * Counter encoding (Scheme 4.1, Table 3):
  *   C=1:         x
  *   C=2:         x, x
- *   C>2 (x>0):   x, enc, x        (base 2^r-2, symbols skip 0 and x)
+ *   C>2 (x>0):   x, 0, enc, x     (base 2^r-2, symbols skip 0 and x)
  *   C=3 (x=0):   0, 0, 0
  *   C>3 (x=0):   0, enc, 0, 0    (base 2^r-1)
  *
