@@ -20,6 +20,8 @@ membership filters, and compact data structures.
 - **Testing**: unit, differential, property, fuzz, sanitizer, concurrency,
   and bounded CBMC verification
 
+[Breadcrumb Filter (BCF): Design and Implementation](docs/draugr-breadcrumb-filter-variable-width.pdf)
+
 ## Build and Test
 
 The release preset requires Python 3 for the test suite. Install CBMC
