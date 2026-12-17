@@ -1,0 +1,15 @@
++ date -Iseconds
+2026-12-17T01:43:40+01:00
++ git -C benchmarks/bcf/reference/fetch/BreadcrumbFilter rev-parse HEAD
+01e651db5bfd8478c28be62247bb58d7b82386c6
++ c++ --version
++ head -1
+c++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0
++ sed 's/bcf53/bcf52t/g;s/PQF_8_53/PQF_8_52_T/g' benchmarks/bcf/reference/bcf_reference_benchmark.cpp
++ cc -O3 -DNDEBUG -march=native -std=gnu11 -flto=1 -Ibenchmarks/bcf -c benchmarks/bcf/bcf_benchmark_pmu.c -o /w/draugr-repo/build-bcf-pick-check/release-dec17/bcf52t-pmu.o
++ c++ -std=gnu++20 -O3 -DNDEBUG -flto=1 -mavx2 -mbmi2 -mpopcnt -mlzcnt -DBCF_REFERENCE_DETERMINISTIC_MERGE -Ibenchmarks/bcf -Ibenchmarks/bcf/reference -Ibuild-bcf-report-reference/benchmarks/bcf/bcf-reference/include /w/draugr-repo/build-bcf-pick-check/release-dec17/bcf52t-smoke.cpp /w/draugr-repo/build-bcf-pick-check/release-dec17/bcf52t-pmu.o -o /w/draugr-repo/build-bcf-pick-check/release-dec17/bcf52t-smoke
+lto-wrapper: warning: using serial compilation of 2 LTRANS jobs
+lto-wrapper: note: see the ‘-flto’ option documentation for more information
++ timeout 20 /w/draugr-repo/build-bcf-pick-check/release-dec17/bcf52t-smoke --variant bcf52t --operation delete --query-set present --slots 4096 --items 3112 --operations 3112 --trials 1 --seed 17508623272401722600 --trial-offset 0
+*** buffer overflow detected ***: terminated
+/w/draugr-repo/build-bcf-pick-check/release-dec17/run52: line 10:    28 Aborted                    (core dumped) timeout 20 "$TMPDIR/bcf52t-smoke" --variant bcf52t --operation delete --query-set present --slots 4096 --items 3112 --operations 3112 --trials 1 --seed 17508623272401722600 --trial-offset 0
