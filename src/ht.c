@@ -2325,11 +2325,10 @@ static bool ranges_overlap(const void *a, size_t a_len,
     if (a_len == 0 || b_len == 0) return false;
     uintptr_t a_begin = (uintptr_t)a;
     uintptr_t b_begin = (uintptr_t)b;
-    /* A wrapping range cannot be a valid object range. Treat it as aliased
-     * so replacement takes the allocation-and-copy path. */
-    if (a_begin > UINTPTR_MAX - a_len || b_begin > UINTPTR_MAX - b_len)
-        return true;
-    return a_begin < b_begin + b_len && b_begin < a_begin + a_len;
+    /* Nonempty ranges overlap if the later start falls inside the earlier
+     * range. Subtract the smaller address to avoid forming either end. */
+    return a_begin <= b_begin ? b_begin - a_begin < a_len
+                              : a_begin - b_begin < b_len;
 }
 
 static bool entry_input_aliases(const ht_entry_t *e,

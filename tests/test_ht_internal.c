@@ -1440,6 +1440,27 @@ static void test_upsert_replaces_key_representation(void) {
     ht_destroy(t);
 }
 
+static void test_upsert_borrowed_key_suffix(void) {
+    ht_table_t *t = ht_create(NULL, folded_key_hash, folded_key_equal, NULL);
+    assert(t);
+    assert(ht_insert(t, "Alpha!", 6, "first", 5) == HT_INSERT_OK);
+
+    ht_iter_t iter = ht_iter_begin(t);
+    const void *key, *value;
+    size_t key_len, value_len;
+    assert(ht_iter_next(t, &iter, &key, &key_len, NULL, NULL));
+    /* Only the value aliases the entry. Rewriting the key in place would
+     * change the borrowed suffix from "lpha!" to "LPHA!" before copying it. */
+    assert(ht_upsert(t, "ALPHA!", 6, (const char *)key + 1, 5) ==
+           HT_INSERT_UPDATE);
+    iter = ht_iter_begin(t);
+    assert(ht_iter_next(t, &iter, &key, &key_len, &value, &value_len));
+    assert(key_len == 6 && memcmp(key, "ALPHA!", 6) == 0);
+    assert(value_len == 5 && memcmp(value, "lpha!", 5) == 0);
+    assert(ht_size(t) == 1 && ht_check_invariants(t) == NULL);
+    ht_destroy(t);
+}
+
 static void test_shrink_hysteresis_and_empty_floors(void) {
     ht_config_t conflicting = {.initial_capacity = 256,
         .max_load_factor = .30, .min_load_factor = .80};
@@ -2633,6 +2654,7 @@ int run_ht_internal_tests(void) {
     test_lazy_overflow_stash_residency();
     test_cap_matched_entry_reserve();
     test_upsert_replaces_key_representation();
+    test_upsert_borrowed_key_suffix();
     test_shrink_hysteresis_and_empty_floors();
     test_delete_maintenance_interval();
     test_bare_find_all_callback_mutation();
