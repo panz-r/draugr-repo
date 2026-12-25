@@ -1,9 +1,5 @@
 # Incremental ordered Zombie rebuilding
 
-Zombie maintenance is mandatory so deletion churn cannot leave a physically
-saturated directory.
-Explicit repacking still seeds primitive tombstones.
-
 The implementation follows the ordered, in-place interval design in Section 4
 of [Zombie Hashing](https://www2.cs.utah.edu/~jeffp/papers/zombieht.pdf).
 Deleted entries retain a tombstone's logical home. A step compacts the runs
@@ -22,10 +18,29 @@ run boundary or its pushing tombstones can rarely scan much farther, including
 the full directory. Capping that scan could make a displaced live record
 unreachable. Under the paper's hashing assumptions, interval work plus the
 expected pushing-tombstone population is `O(x)`.
-Each successful main-table insertion advances at least one interval; a
-physically saturated directory may first advance one extra interval to recover
-an empty slot. A public removal that creates main-table tombstones advances at
-most one interval when it does not instead rebuild while shrinking.
+
+## Why deletions advance the cursor
+
+The paper schedules an interval after each insertion. Draugr intentionally
+also advances the same cursor when a deletion leaves main-directory
+tombstones. This keeps redistribution moving during a run of deletions,
+even if no more insertions arrive. The step processes the next scheduled
+interval, so a newly deleted slot may still hold a tombstone afterward.
+
+Both `ht_bare` and `ht_table` charge one step per such operation, even when
+it removes many duplicates. A successful shrink rebuild replaces that step.
+Spill-only and overflow-only removals create no main-directory tombstones
+and schedule no step.
+
+The trade-off is extra work on deletion. With no resize or saturation
+recovery, a main-directory deletion followed by a main-directory insertion
+advances two intervals instead of the paper's one. That shortens the time
+between visits measured in insertions. The effect on total probe work and
+the expected cost of this schedule require separate analysis.
+
+Each successful main-table insertion advances at least one interval. A
+physically saturated directory may first advance an extra interval to recover
+an empty slot. Explicit repacking seeds primitive tombstones.
 Reinsertion while rebuilding does not recursively schedule maintenance. Clear
 and repacking reset the cursor. Immediate backward-shift deletion is absent so
 it cannot prematurely destroy primitive tombstones.

@@ -18,6 +18,8 @@
  *   c_b*x slots; a saturated directory may need an extra interval to recover
  *   an empty slot. Spill-only inserts do not advance maintenance.
  *   (Chesetti, Shi, Phillips, Pandey, SIGMOD 2025)
+ *   Draugr also advances one interval per operation that leaves main-lane
+ *   deletion tombstones, unless a shrink rebuild replaces that work.
  *
  * Traversal and duplicate-match order are unspecified in both layers and
  * may change after any mutation, including removal from a packed lane.

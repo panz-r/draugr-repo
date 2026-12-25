@@ -1351,6 +1351,8 @@ static void bare_finish_delete(ht_bare_t *t, size_t directory_removed,
     if (spill_removed || (directory_removed && t->spill_len == 0))
         (void)bare_maybe_shrink_spill(t);
     if (rebuilt || !main_deleted) return;
+    /* Keep redistribution moving during deletion-only runs. Advance the
+     * shared cursor once per operation, even for a bulk removal. */
     bare_zombie_step(t);
 }
 
@@ -3641,6 +3643,8 @@ static bool ht_finish_delete(ht_table_t *t, size_t removed,
         }
         (void)ht_maybe_shrink_spill(t);
     }
+    /* Match bare_finish_delete: a tombstone schedules the next interval,
+     * regardless of which interval contains the deleted slot. */
     if (removed && !rebuilt && main_tomb != SIZE_MAX)
         bare_zombie_step(&t->bare);
     return rebuilt;
