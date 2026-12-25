@@ -1877,11 +1877,11 @@ static bool commit_path_locked(htc_table_t *t, htc_table_gen_t *gen,
             htc_remap_inc(&gen->meta[(uint32_t)(nph & gen->bucket_mask)], ntag);
     }
 
-    /* End seq busy */
+    /* Updates scan mutable slots. Keep them behind the same commit point
+     * as readers of the immutable bucket images. */
+    htc_read_tx_finish(tx, true);
     for (uint8_t i = 0; i < tn; i++)
         htc_bucket_seq_end(&gen->meta[touched[i]], guards[i]);
-
-    htc_read_tx_finish(tx, true);
 
     return true;
 }
@@ -3284,9 +3284,10 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
                 if (htc_atomic_cas(&(buckets + b1)->slot[si], &exp, slot_word,
                                    HTC_MO_RELEASE, HTC_MO_ACQUIRE)) {
                     htc_ctrl_set(meta + b1, si, p8);
+                    /* Publish to find before admitting updates to the slot. */
+                    htc_read_tx_finish(direct_tx, true);
                     htc_bucket_seq_end(meta + b1, g1);
                     if (b2 != b1) htc_bucket_seq_end(meta + b2, g2);
-                    htc_read_tx_finish(direct_tx, true);
                     htc_witness_record(HTC_WIT_INSERT_CAS, hash, idx, (uint16_t)b1, (uint8_t)si, 0, 0);
                     goto insert_done;
                 }
@@ -3309,9 +3310,9 @@ htc_error_t htc_insert(htc_table_t *t, uint64_t hash, uint64_t value)
                 if (htc_atomic_cas(&(buckets + b2)->slot[si], &exp, sw,
                                    HTC_MO_RELEASE, HTC_MO_ACQUIRE)) {
                     htc_ctrl_set(meta + b2, si, p8);
+                    htc_read_tx_finish(direct_tx, true);
                     htc_bucket_seq_end(meta + b1, g1);
                     if (b2 != b1) htc_bucket_seq_end(meta + b2, g2);
-                    htc_read_tx_finish(direct_tx, true);
                     htc_witness_record(HTC_WIT_INSERT_CAS, hash, idx, (uint16_t)b2, (uint8_t)si, 1, 0);
                     goto insert_done;
                 }
@@ -3682,6 +3683,10 @@ retry:
     uint32_t secondary_seq = atomic_load_explicit(&gen->meta[b2].seq,
                                                    HTC_MO_ACQUIRE);
     if ((primary_seq | secondary_seq) & HTC_SEQ_BUSY) {
+#ifdef DRAUGR_HTC_TEST_READ_TX_HOOK
+        extern void htc_test_update_busy(void);
+        htc_test_update_busy();
+#endif
         htc_cpu_relax();
         goto retry;
     }
