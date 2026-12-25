@@ -25,9 +25,8 @@ int main(void) {
   const uint64_t primary = htc_slot_pack(0u, tag, HTC_STATE_LIVE, false);
   const uint64_t secondary = htc_slot_pack(0u, tag, HTC_STATE_LIVE, true);
 
-  atomic_init(&block.next, NULL);
-  atomic_init(&arena.head, &block);
-  arena.tail = &block;
+  atomic_init(&arena.first, &block);
+  arena.block_count = 1;
   atomic_init(&arena.count, 1u);
   atomic_init(&block.recs[0].identity_hash, identity_hash);
   block.recs[0].placement_hash = identity_hash;

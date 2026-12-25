@@ -481,14 +481,12 @@ static void test_arena_alloc_free(void) {
     htc_arena_free(&ha, idx1);
     htc_arena_free(&ha, idx2);
 
-    { htc_arena_block_t *b = ha.head; while (b) { htc_arena_block_t *n = b->next; free(b); b = n; } }
-    free(ha.free_idx);
+    htc_arena_destroy(&ha);
     PASS();
 }
 
 static void test_stash_overflow(void) {
     TEST("stash overflow");
-    htc_arena_t ha = {0};
 
     htc_stash_t s = {0};
 
@@ -509,9 +507,6 @@ static void test_stash_overflow(void) {
     uint64_t new_slot = htc_slot_pack(100, 0x42, HTC_STATE_LIVE, 0);
     int ret = htc_stash_insert(&s, new_slot);
     assert(ret == 0);
-
-    { htc_arena_block_t *b = ha.head; while (b) { htc_arena_block_t *n = b->next; free(b); b = n; } }
-    free(ha.free_idx);
     PASS();
 }
 

@@ -374,15 +374,28 @@ typedef struct {
 #define HTC_ARENA_BLOCK_MASK   (HTC_ARENA_BLOCK_SIZE - 1)
 
 typedef struct htc_arena_block {
-    _Atomic(struct htc_arena_block *) next;
-    htc_record_t                     recs[HTC_ARENA_BLOCK_SIZE];
+    htc_record_t recs[HTC_ARENA_BLOCK_SIZE];
 } htc_arena_block_t;
-_Static_assert(sizeof(htc_arena_block_t) == 8 + HTC_ARENA_BLOCK_SIZE * sizeof(htc_record_t),
-               "htc_arena_block_t layout changed");
+
+/* Split the remaining index bits equally between directory levels.
+ * Block zero has a direct pointer so small tables need no directory. */
+#define HTC_ARENA_LEVEL_SHIFT ((32u - HTC_ARENA_BLOCK_SHIFT) / 2u)
+#define HTC_ARENA_FANOUT (1u << HTC_ARENA_LEVEL_SHIFT)
+_Static_assert(2 * HTC_ARENA_LEVEL_SHIFT + HTC_ARENA_BLOCK_SHIFT == 32,
+               "arena directory must cover all record indices");
 
 typedef struct {
-    _Atomic(htc_arena_block_t *) head;  /* first block in linked list */
-    htc_arena_block_t              *tail;  /* written under lock */
+    _Atomic(htc_arena_block_t *) blocks[HTC_ARENA_FANOUT];
+} htc_arena_leaf_t;
+
+typedef struct {
+    _Atomic(htc_arena_leaf_t *) leaves[HTC_ARENA_FANOUT];
+} htc_arena_root_t;
+
+typedef struct {
+    _Atomic(htc_arena_block_t *) first;
+    _Atomic(htc_arena_root_t *) root;
+    uint32_t                        block_count; /* retained across clear */
     _Atomic uint32_t                 count;
     uint32_t                       *free_idx;
     uint32_t                        free_count;
@@ -901,6 +914,7 @@ static inline uint32_t htc_arena_next_free_capacity(uint32_t current) {
     if (next > limit) next = limit;
     return (uint32_t)next;
 }
+void          htc_arena_destroy(htc_arena_t *a);
 void          htc_arena_free(htc_arena_t *a, uint32_t idx);
 htc_record_t *htc_arena_ptr(htc_arena_t *a, uint32_t idx);
 /* Caller excludes all operations, including epoch collection. The table must

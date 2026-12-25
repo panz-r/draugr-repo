@@ -4,13 +4,70 @@
 #include <pthread.h>
 #include <stdio.h>
 
+static void *append_records(void *arg) {
+    htc_arena_t *arena = arg;
+    for (uint32_t i = 1; i <= 3 * HTC_ARENA_BLOCK_SIZE; ++i)
+        assert(htc_arena_alloc(arena, i, i, i + 1) == i);
+    return NULL;
+}
+
+static void test_indexed_arena_growth(void) {
+    htc_table_t *table = htc_create(NULL);
+    assert(table);
+    htc_arena_t *arena = table->arena;
+    size_t empty = htc_owned_bytes_quiescent(table);
+    assert(htc_arena_alloc(arena, 0, 0, 1) == 0);
+    htc_record_t *first = htc_arena_ptr(arena, 0);
+    assert(first && !atomic_load(&arena->root));
+    assert(htc_owned_bytes_quiescent(table) == empty + sizeof(htc_arena_block_t));
+
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, append_records, arena) == 0);
+    for (uint32_t i = 1; i <= 3 * HTC_ARENA_BLOCK_SIZE; ++i) {
+        while (atomic_load_explicit(&arena->count, memory_order_acquire) <= i)
+            htc_cpu_relax();
+        htc_record_t *record = htc_arena_ptr(arena, i);
+        assert(record && atomic_load(&record->identity_hash) == i);
+        assert(atomic_load(&record->user_value) == i + 1);
+        assert(htc_arena_ptr(arena, 0) == first);
+    }
+    assert(pthread_join(writer, NULL) == 0);
+    size_t grown = empty + 4 * sizeof(htc_arena_block_t)
+        + sizeof(htc_arena_root_t) + sizeof(htc_arena_leaf_t);
+    assert(htc_owned_bytes_quiescent(table) == grown);
+
+    htc_record_t *second = htc_arena_ptr(arena, HTC_ARENA_BLOCK_SIZE);
+    htc_arena_free(arena, HTC_ARENA_BLOCK_SIZE);
+    assert(htc_arena_alloc(arena, 10, 11, 12) == HTC_ARENA_BLOCK_SIZE);
+    assert(htc_arena_ptr(arena, HTC_ARENA_BLOCK_SIZE) == second);
+    assert(atomic_load(&second->user_value) == 12);
+    size_t retained = htc_owned_bytes_quiescent(table);
+    htc_clear(table);
+    assert(atomic_load(&arena->count) == 0 && arena->block_count == 4);
+    assert(htc_arena_alloc(arena, 0, 0, 1) == 0);
+    append_records(arena);
+    assert(htc_arena_ptr(arena, HTC_ARENA_BLOCK_SIZE) == second);
+    assert(htc_owned_bytes_quiescent(table) == retained);
+    htc_destroy(table);
+}
+
 static void test_arena_index_and_free_capacity_limits(void) {
     static htc_arena_t arena;
     static htc_arena_block_t block;
-    atomic_init(&arena.head, &block);
-    arena.tail = &block;
+    /* Exercise the highest directory and leaf offsets without allocating
+     * the intervening record blocks. UINT32_MAX itself is reserved. */
+    static htc_arena_root_t root;
+    static htc_arena_leaf_t leaf;
+    static htc_arena_block_t last;
+    atomic_init(&root.leaves[HTC_ARENA_FANOUT - 1], &leaf);
+    atomic_init(&leaf.blocks[HTC_ARENA_FANOUT - 1], &last);
+    atomic_init(&arena.root, &root);
+    assert(htc_arena_ptr(&arena, UINT32_MAX - 1) ==
+           &last.recs[HTC_ARENA_BLOCK_SIZE - 2]);
+    assert(!htc_arena_ptr(&arena, UINT32_MAX - HTC_ARENA_BLOCK_SIZE));
+    atomic_init(&arena.first, &block);
+    arena.block_count = HTC_ARENA_FANOUT * HTC_ARENA_FANOUT;
     atomic_init(&arena.count, UINT32_MAX);
-    atomic_init(&block.next, NULL);
     atomic_init(&block.recs[0].generation, 1);
     assert(htc_arena_alloc(&arena, 11, 12, 13) == UINT32_MAX);
     assert(atomic_load(&arena.count) == UINT32_MAX);
@@ -313,6 +370,7 @@ static void test_zero_hash_is_a_live_record(void) {
 
 int main(void) {
     test_arena_index_and_free_capacity_limits();
+    test_indexed_arena_growth();
     test_scan_token_identity_under_reuse();
     test_clear_retired_index();
     test_clear_after_lazy_generation();

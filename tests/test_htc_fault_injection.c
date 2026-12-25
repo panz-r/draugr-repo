@@ -190,6 +190,32 @@ static void test_a3_arena_block_oom(void) {
 
 /* ─── Main ───────────────────────────────────────────────────────── */
 
+static void test_arena_directory_oom(void) {
+    alloc_mock_reset();
+    alloc_mock_begin_accounting();
+    htc_arena_t arena = {0};
+    for (uint32_t i = 0; i < HTC_ARENA_BLOCK_SIZE; ++i)
+        assert(htc_arena_alloc(&arena, i, i, i) == i);
+    htc_record_t *first = htc_arena_ptr(&arena, 0);
+    size_t before = alloc_mock_get_live_bytes();
+
+    /* The second block needs a record block, a root and a leaf. */
+    for (int step = 1; step <= 3; ++step) {
+        alloc_mock_set_alloc_num_to_fail(alloc_mock_get_count() + step);
+        assert(htc_arena_alloc(&arena, 7, 8, 9) == UINT32_MAX);
+        assert(atomic_load(&arena.count) == HTC_ARENA_BLOCK_SIZE);
+        assert(arena.block_count == 1 && !atomic_load(&arena.root));
+        assert(htc_arena_ptr(&arena, 0) == first);
+        assert(!htc_arena_ptr(&arena, HTC_ARENA_BLOCK_SIZE));
+        assert(alloc_mock_get_live_bytes() == before);
+    }
+    alloc_mock_set_alloc_num_to_fail(-1);
+    assert(htc_arena_alloc(&arena, 7, 8, 9) == HTC_ARENA_BLOCK_SIZE);
+    htc_arena_destroy(&arena);
+    alloc_mock_end_accounting();
+    alloc_mock_reset();
+}
+
 int run_htc_fault_injection_tests(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("fault injection tests:\n");
@@ -198,6 +224,7 @@ int run_htc_fault_injection_tests(void) {
     test_a1_grow_bitmap_oom();
     test_a2_bare_repack_oom();
     test_a3_arena_block_oom();
+    test_arena_directory_oom();
 
     printf("fault injection PASS\n");
     return 0;

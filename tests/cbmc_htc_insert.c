@@ -43,9 +43,8 @@ static htc_arena_block_t arena_block;
 static htc_epoch_ctl_t epoch;
 
 int main(void) {
-  atomic_init(&arena_block.next, NULL);
-  atomic_init(&arena.head, &arena_block);
-  arena.tail = &arena_block;
+  atomic_init(&arena.first, &arena_block);
+  arena.block_count = 1;
   atomic_init(&arena.count, 0u);
   atomic_init(&epoch.global_epoch, 1u);
   atomic_init(&epoch.retire_head, NULL);

@@ -1,7 +1,7 @@
 /**
  * Draugr Concurrent Cuckoo Hash Table
  *
- * Flat-arena allocator, SWAR bucket-scan, simple cuckoo placement
+ * Indexed record arena, SWAR bucket-scan, simple cuckoo placement
  * (primary → secondary → stash), and bounded incremental growth.
  *
  * Uses DRAUGR_ALLOC/DRAUGR_CALLOC/DRAUGR_FREE macros throughout,
@@ -93,19 +93,69 @@ _Thread_local htc_witness_log_t htc_witness_log = {0};
 #endif
 
 /* =========================================================================
- * Arena — flat array of records + free-list
+ * Arena — indexed record blocks + free-list
  * ========================================================================= */
 
-/* Record pointer via block-linked arena: find the block containing idx
- * and return the slot.  Blocks are never moved or freed while the
- * arena is alive, so this is safe without the arena lock. */
-htc_record_t *htc_arena_ptr(htc_arena_t *a, uint32_t idx) {
-    uint32_t bi = idx >> HTC_ARENA_BLOCK_SHIFT;
-    uint32_t si = idx & HTC_ARENA_BLOCK_MASK;
-    htc_arena_block_t *b = atomic_load_explicit(&a->head, HTC_MO_ACQUIRE);
-    for (uint32_t i = 0; b && i < bi; i++)
-        b = atomic_load_explicit(&b->next, HTC_MO_ACQUIRE);
-    return b ? &b->recs[si] : NULL;
+/* Directory links are published once and survive until quiescent destroy.
+ * Readers need no arena lock, including while another block is appended. */
+static htc_arena_block_t *htc_arena_block(htc_arena_t *a, uint32_t bi)
+{
+    if (!bi) return atomic_load_explicit(&a->first, HTC_MO_ACQUIRE);
+    htc_arena_root_t *root = atomic_load_explicit(&a->root, HTC_MO_ACQUIRE);
+    if (!root) return NULL;
+    htc_arena_leaf_t *leaf = atomic_load_explicit(
+        &root->leaves[bi >> HTC_ARENA_LEVEL_SHIFT], HTC_MO_ACQUIRE);
+    if (!leaf) return NULL;
+    return atomic_load_explicit(&leaf->blocks[bi & (HTC_ARENA_FANOUT - 1)],
+                                HTC_MO_ACQUIRE);
+}
+
+htc_record_t *htc_arena_ptr(htc_arena_t *a, uint32_t idx)
+{
+    htc_arena_block_t *block = htc_arena_block(a, idx >> HTC_ARENA_BLOCK_SHIFT);
+    return block ? &block->recs[idx & HTC_ARENA_BLOCK_MASK] : NULL;
+}
+
+/* Called with the allocation lock held. Reserve the entire missing path
+ * before publishing any part of it so allocation failure is retryable. */
+static htc_arena_block_t *htc_arena_append(htc_arena_t *a)
+{
+    uint32_t bi = a->block_count;
+    htc_arena_block_t *block = DRAUGR_CALLOC(a->allocator, 1, sizeof(*block));
+    if (!block) return NULL;
+    if (!bi) {
+        atomic_store_explicit(&a->first, block, HTC_MO_RELEASE);
+    } else {
+        uint32_t ri = bi >> HTC_ARENA_LEVEL_SHIFT;
+        htc_arena_root_t *root = atomic_load_explicit(&a->root, memory_order_relaxed);
+        bool new_root = !root;
+        if (new_root) {
+            root = DRAUGR_ALLOC(a->allocator, sizeof(*root));
+            if (!root) goto fail;
+            for (uint32_t i = 0; i < HTC_ARENA_FANOUT; ++i)
+                atomic_init(&root->leaves[i], NULL);
+        }
+        htc_arena_leaf_t *leaf = atomic_load_explicit(&root->leaves[ri],
+                                                       memory_order_relaxed);
+        if (!leaf) {
+            leaf = DRAUGR_ALLOC(a->allocator, sizeof(*leaf));
+            if (!leaf) {
+                if (new_root) DRAUGR_FREE(a->allocator, root, sizeof(*root));
+                goto fail;
+            }
+            for (uint32_t i = 0; i < HTC_ARENA_FANOUT; ++i)
+                atomic_init(&leaf->blocks[i], NULL);
+            atomic_store_explicit(&root->leaves[ri], leaf, HTC_MO_RELEASE);
+        }
+        atomic_store_explicit(&leaf->blocks[bi & (HTC_ARENA_FANOUT - 1)],
+                              block, HTC_MO_RELEASE);
+        if (new_root) atomic_store_explicit(&a->root, root, HTC_MO_RELEASE);
+    }
+    a->block_count++;
+    return block;
+fail:
+    DRAUGR_FREE(a->allocator, block, sizeof(*block));
+    return NULL;
 }
 
 /* Helper: zero a record's fields.  Caller must hold a->lock. */
@@ -153,29 +203,14 @@ uint32_t htc_arena_alloc(htc_arena_t *a, uint64_t identity_hash,
         return UINT32_MAX;
     }
     uint32_t bi = count >> HTC_ARENA_BLOCK_SHIFT;
-    uint32_t needed = bi + 1;
-    uint32_t have = 0;
-    {
-        htc_arena_block_t *b = atomic_load_explicit(
-            &a->head, memory_order_relaxed);
-        while (b) {
-            have++;
-            b = atomic_load_explicit(&b->next, memory_order_relaxed);
-        }
-    }
-    while (have < needed) {
-        htc_arena_block_t *nb = (htc_arena_block_t *)DRAUGR_CALLOC(a->allocator, 1, sizeof(htc_arena_block_t));
-        if (!nb) { htc_spin_unlock(&a->lock); return UINT32_MAX; }
-        atomic_init(&nb->next, NULL);
-        if (a->tail)
-            atomic_store_explicit(&a->tail->next, nb, HTC_MO_RELEASE);
-        else
-            atomic_store_explicit(&a->head, nb, HTC_MO_RELEASE);
-        a->tail = nb;
-        have++;
+    htc_arena_block_t *block = bi == a->block_count
+        ? htc_arena_append(a) : htc_arena_block(a, bi);
+    if (!block) {
+        htc_spin_unlock(&a->lock);
+        return UINT32_MAX;
     }
     uint32_t idx = count;
-    r = htc_arena_ptr(a, idx);
+    r = &block->recs[idx & HTC_ARENA_BLOCK_MASK];
     atomic_init(&r->identity_hash, identity_hash);
     r->placement_hash = placement_hash;
     atomic_init(&r->generation, 0);
@@ -213,14 +248,26 @@ void htc_arena_free(htc_arena_t *a, uint32_t idx)
     htc_spin_unlock(&a->lock);
 }
 
+static uint32_t htc_arena_leaf_count(const htc_arena_t *a)
+{
+    if (a->block_count <= 1) return 0;
+    return 1 + ((a->block_count - 1) >> HTC_ARENA_LEVEL_SHIFT);
+}
+
 void htc_arena_destroy(htc_arena_t *a)
 {
-    htc_arena_block_t *b = atomic_load_explicit(&a->head, memory_order_relaxed);
-    while (b) {
-        htc_arena_block_t *next = atomic_load_explicit(
-            &b->next, memory_order_relaxed);
-        DRAUGR_FREE(a->allocator, b, sizeof(htc_arena_block_t));
-        b = next;
+    for (uint32_t i = 0; i < a->block_count; ++i) {
+        htc_arena_block_t *block = htc_arena_block(a, i);
+        DRAUGR_FREE(a->allocator, block, sizeof(*block));
+    }
+    htc_arena_root_t *root = atomic_load_explicit(&a->root, memory_order_relaxed);
+    if (root) {
+        for (uint32_t i = 0; i < htc_arena_leaf_count(a); ++i) {
+            htc_arena_leaf_t *leaf = atomic_load_explicit(&root->leaves[i],
+                                                           memory_order_relaxed);
+            DRAUGR_FREE(a->allocator, leaf, sizeof(*leaf));
+        }
+        DRAUGR_FREE(a->allocator, root, sizeof(*root));
     }
     DRAUGR_FREE(a->allocator, a->free_idx, (size_t)a->free_cap * sizeof(uint32_t));
     memset(a, 0, sizeof(*a));
@@ -230,10 +277,9 @@ void htc_arena_destroy(htc_arena_t *a)
  * and free_idx allocated.  Safe for subsequent htc_arena_alloc calls. */
 static void htc_arena_clear(htc_arena_t *a)
 {
-    htc_arena_block_t *b = atomic_load_explicit(&a->head, memory_order_relaxed);
-    while (b) {
-        memset(b->recs, 0, sizeof(b->recs));
-        b = atomic_load_explicit(&b->next, memory_order_relaxed);
+    for (uint32_t i = 0; i < a->block_count; ++i) {
+        htc_arena_block_t *block = htc_arena_block(a, i);
+        memset(block->recs, 0, sizeof(block->recs));
     }
     atomic_store_explicit(&a->count, 0, HTC_MO_RELEASE);
     a->free_count = 0;
@@ -497,10 +543,10 @@ size_t htc_owned_bytes_quiescent(const htc_table_t *t)
         !htc_bytes_add(&total, 1, sizeof(*t->epoch)) ||
         !htc_bytes_add_aligned(&total, t->shard_count, sizeof(*t->shards),
                                 _Alignof(htc_shard_t))) return SIZE_MAX;
-    for (htc_arena_block_t *block = atomic_load_explicit(
-             &t->arena->head, memory_order_relaxed); block;
-         block = atomic_load_explicit(&block->next, memory_order_relaxed))
-        if (!htc_bytes_add(&total, 1, sizeof(*block))) return SIZE_MAX;
+    if (!htc_bytes_add(&total, t->arena->block_count, sizeof(htc_arena_block_t)) ||
+        !htc_bytes_add(&total, t->arena->block_count > 1, sizeof(htc_arena_root_t)) ||
+        !htc_bytes_add(&total, htc_arena_leaf_count(t->arena),
+                       sizeof(htc_arena_leaf_t))) return SIZE_MAX;
     if (!htc_bytes_add(&total, t->arena->free_cap,
                        sizeof(*t->arena->free_idx))) return SIZE_MAX;
     if (!htc_generation_bytes(&total, atomic_load_explicit(
@@ -2057,6 +2103,8 @@ htc_table_t *htc_create_with_arena(const htc_config_t *cfg,
         DRAUGR_FREE(alloc, t, sizeof(htc_table_t));
         return NULL;
     }
+    atomic_init(&t->arena->first, NULL);
+    atomic_init(&t->arena->root, NULL);
     t->arena->allocator = alloc;
 
     /* Phase 2: shards and epoch control */
@@ -2222,10 +2270,7 @@ void htc_clear(htc_table_t *t)
     htc_table_gen_t *old = atomic_exchange_explicit(
         &gen->old, NULL, memory_order_acq_rel);
     htc_generation_chain_free(t->allocator, old);
-    /* Reset arena records without freeing blocks so subsequent operations
-     * can reuse them.  htc_arena_destroy would free the blocks, leaving
-     * gen->arena pointing at a struct whose head is NULL — which happens
-     * to work for fresh allocations but is semantically wrong and fragile. */
+    /* Retain the block directory and record storage for reuse. */
     htc_arena_clear(t->arena);
     if (gen) {
         for (uint32_t i = 0; i < gen->shard_count; i++) {

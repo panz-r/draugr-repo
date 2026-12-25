@@ -27,9 +27,8 @@ int main(void) {
   const uint16_t tag = htc_tag16(placement);
   const uint32_t primary = (uint32_t)(placement & 3u);
 
-  atomic_init(&arena_block.next, NULL);
-  atomic_init(&arena.head, &arena_block);
-  arena.tail = &arena_block;
+  atomic_init(&arena.first, &arena_block);
+  arena.block_count = 1;
   atomic_init(&arena.count, 1u);
   atomic_init(&arena_block.recs[0].identity_hash, key);
   arena_block.recs[0].placement_hash = placement;
