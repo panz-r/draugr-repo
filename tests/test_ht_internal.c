@@ -2405,6 +2405,42 @@ static void test_entry_compaction_regrowth_cancels(void) {
     printf("  PASS\n");
 }
 
+static void test_spill_removal_during_overflow_compaction(void) {
+    ht_config_t cfg = {.initial_capacity = 256, .max_probe_dist = 1};
+    ht_table_t *table = ht_create(&cfg, fnv1a_hash, NULL, NULL);
+    assert(table);
+    /* Free the low indices together so every overflow reference needs
+     * remapping before shrinking the metadata array from 128 to 64. */
+    uint32_t victim = 0, tick = 1;
+    for (unsigned i = 0; i < 96; ++i)
+        assert(ht_insert_with_hash(table, 0, &victim, sizeof(victim),
+                                   &i, sizeof(i)) == HT_INSERT_OK);
+    for (uint32_t i = 1; i <= 32; ++i)
+        assert(ht_insert_with_hash(table, i <= 2 ? 1 : 2, &i, sizeof(i),
+                                   &i, sizeof(i)) == HT_INSERT_OK);
+    assert(ht_remove_with_hash(table, 0, &victim, sizeof(victim)) == 96);
+    assert(table->entry_cap == 128 && table->bare.overflow_len == 28);
+    size_t start = table->bare.capacity + table->bare.spill_len;
+    for (unsigned i = 0; i < 64 && table->entry_compact &&
+         table->entry_compact->lane_cursor < start; ++i)
+        assert(ht_upsert_with_hash(table, 1, &tick, sizeof(tick),
+                                   &tick, sizeof(tick)) == HT_INSERT_UPDATE);
+    assert(table->entry_compact && table->entry_compact->lane_cursor >= start &&
+           table->entry_compact->lane_cursor < start + table->bare.overflow_len);
+    uint32_t spill = 2;
+    assert(ht_remove_with_hash(table, 1, &spill, sizeof(spill)) == 1);
+    for (unsigned i = 0; i < 64 && table->entry_compact; ++i)
+        assert(ht_upsert_with_hash(table, 1, &tick, sizeof(tick),
+                                   &tick, sizeof(tick)) == HT_INSERT_UPDATE);
+    assert(!table->entry_compact && table->entry_cap == 64);
+    assert(ht_check_invariants(table) == NULL);
+    for (uint32_t i = 3; i <= 32; ++i) {
+        const uint32_t *value = ht_find_with_hash(table, 2, &i, sizeof(i), NULL);
+        assert(value && *value == i);
+    }
+    ht_destroy(table);
+}
+
 static void test_entry_compaction_aux_cursor_contraction(void) {
     printf("Test: entry compaction cursor follows auxiliary contraction...\n");
     ht_config_t cfg = {.initial_capacity = 256, .max_load_factor = .90,
@@ -2673,6 +2709,7 @@ int run_ht_internal_tests(void) {
     test_incremental_entry_compaction();
     test_entry_compaction_regrowth_cancels();
     test_entry_compaction_aux_cursor_contraction();
+    test_spill_removal_during_overflow_compaction();
     test_dump_all_lanes_and_full_hash();
     test_extended_invariant_diagnostics();
     test_next_pow2();

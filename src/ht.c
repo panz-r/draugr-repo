@@ -3629,7 +3629,18 @@ static bool ht_finish_delete(ht_table_t *t, size_t removed,
                              bool directory_lane, size_t main_tomb) {
     if (directory_lane) bare_debit_shrink_countdown(&t->bare, removed);
     bool rebuilt = ht_maybe_shrink(t, directory_lane && removed != 0);
-    if (removed && !directory_lane) (void)ht_maybe_shrink_spill(t);
+    if (removed && !directory_lane) {
+        /* Spill removal shifts the logical origin of every overflow slot.
+         * Preserve progress within overflow, or stop at its new start if
+         * the cursor was still scanning the removed spill suffix. */
+        struct ht_entry_compact_state *state = t->entry_compact;
+        size_t overflow_start = t->bare.capacity + t->bare.spill_len;
+        if (state && state->lane_cursor > overflow_start) {
+            size_t past = state->lane_cursor - overflow_start;
+            state->lane_cursor -= past < removed ? past : removed;
+        }
+        (void)ht_maybe_shrink_spill(t);
+    }
     if (removed && !rebuilt && main_tomb != SIZE_MAX)
         bare_zombie_step(&t->bare);
     return rebuilt;
